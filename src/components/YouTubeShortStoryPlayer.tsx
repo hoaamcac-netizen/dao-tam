@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useCallback } from 'react';
+import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import {
   Headphones,
   Lock,
@@ -9,13 +9,20 @@ import {
   Info,
   Youtube,
   CheckCircle2,
+  ListVideo,
 } from 'lucide-react';
-import { buildYouTubeEmbedUrl } from '../utils/youtube';
+import {
+  buildYouTubeEmbedUrl,
+  buildYouTubeShareUrl,
+  ResolvedYouTubeEpisode,
+} from '../utils/youtube';
 import { formatXu } from '../utils/rulesAndVoices';
 
 interface YouTubeShortStoryPlayerProps {
   novelTitle: string;
-  videoId: string;
+  videoId?: string;
+  episodes?: ResolvedYouTubeEpisode[];
+  isShortStory?: boolean;
   isYoutubeVipLocked?: boolean;
   canWatchLockedVideo: boolean;
   unlockPriceXu?: number;
@@ -31,13 +38,41 @@ interface WakeLockSentinelLike {
 
 export const YouTubeShortStoryPlayer: React.FC<YouTubeShortStoryPlayerProps> = ({
   novelTitle,
-  videoId,
+  videoId = '',
+  episodes,
+  isShortStory = true,
   isYoutubeVipLocked = false,
   canWatchLockedVideo,
   unlockPriceXu = 0,
   onRequestUnlock,
 }) => {
-  const cleanVideoId = (videoId || '').trim();
+  const effectiveEpisodes = useMemo<ResolvedYouTubeEpisode[]>(() => {
+    if (Array.isArray(episodes) && episodes.length > 0) {
+      return episodes.filter((ep) => ep && ep.videoId);
+    }
+    const cleanId = (videoId || '').trim();
+    if (!cleanId) return [];
+    return [
+      {
+        title: 'Tập 1',
+        url: buildYouTubeShareUrl(cleanId),
+        videoId: cleanId,
+      },
+    ];
+  }, [episodes, videoId]);
+
+  const [selectedIndex, setSelectedIndex] = useState(0);
+
+  const episodesKey = effectiveEpisodes.map((e) => e.videoId).join('|');
+  useEffect(() => {
+    setSelectedIndex(0);
+  }, [novelTitle, episodesKey]);
+
+  const safeIndex =
+    selectedIndex >= 0 && selectedIndex < effectiveEpisodes.length ? selectedIndex : 0;
+  const activeEpisode = effectiveEpisodes[safeIndex];
+  const cleanVideoId = activeEpisode?.videoId || '';
+
   const [keepScreenAwake, setKeepScreenAwake] = useState(false);
   const [wakeLockNote, setWakeLockNote] = useState<string | null>(null);
   const wakeLockRef = useRef<WakeLockSentinelLike | null>(null);
@@ -114,13 +149,14 @@ export const YouTubeShortStoryPlayer: React.FC<YouTubeShortStoryPlayerProps> = (
     };
   }, [acquireWakeLock, releaseWakeLock]);
 
-  if (!cleanVideoId) return null;
+  if (!cleanVideoId || effectiveEpisodes.length === 0) return null;
 
   const isPlayable = !isYoutubeVipLocked || canWatchLockedVideo;
+  const hasMultipleEpisodes = effectiveEpisodes.length >= 2;
 
   return (
     <section
-      aria-label="Audio và Video YouTube Truyện Ngắn"
+      aria-label="Audio và Video YouTube"
       className="bg-white dark:bg-slate-900 border border-pink-100/90 dark:border-slate-800 rounded-3xl p-4 sm:p-6 shadow-sm transition-colors overflow-hidden"
     >
       {/* Header row */}
@@ -131,10 +167,12 @@ export const YouTubeShortStoryPlayer: React.FC<YouTubeShortStoryPlayerProps> = (
           </div>
           <div className="min-w-0">
             <h2 className="text-sm sm:text-base font-extrabold text-slate-900 dark:text-white leading-snug">
-              Audio / Video Truyện Ngắn
+              {isShortStory ? 'Audio / Video Truyện Ngắn' : 'Audio / Video YouTube'}
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
-              {novelTitle}
+              {hasMultipleEpisodes
+                ? `${novelTitle} · ${activeEpisode.title} (${effectiveEpisodes.length} tập)`
+                : novelTitle}
             </p>
           </div>
         </div>
@@ -163,11 +201,12 @@ export const YouTubeShortStoryPlayer: React.FC<YouTubeShortStoryPlayerProps> = (
 
       {/* Responsive 16:9 YouTube Player or VIP Lock Screen */}
       {isPlayable ? (
-        <div className="space-y-3">
+        <div className="space-y-3.5">
           <div className="relative w-full aspect-video rounded-2xl overflow-hidden bg-slate-950 border border-slate-200 dark:border-slate-700 shadow-md">
             <iframe
+              key={`${cleanVideoId}-${safeIndex}`}
               src={buildYouTubeEmbedUrl(cleanVideoId)}
-              title={`Audio Truyện Ngắn - ${novelTitle}`}
+              title={`Audio YouTube - ${novelTitle} - ${activeEpisode.title}`}
               allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
               allowFullScreen
               loading="lazy"
@@ -175,6 +214,42 @@ export const YouTubeShortStoryPlayer: React.FC<YouTubeShortStoryPlayerProps> = (
               className="absolute inset-0 w-full h-full border-0"
             />
           </div>
+
+          {/* Multi-Episode Selector (hiển thị khi truyện có từ 2 tập trở lên) */}
+          {hasMultipleEpisodes && (
+            <div className="pt-1 space-y-2">
+              <div className="flex items-center justify-between gap-2 text-xs font-bold text-slate-700 dark:text-slate-200">
+                <span className="inline-flex items-center gap-1.5">
+                  <ListVideo className="w-4 h-4 text-pink-600 dark:text-pink-400 shrink-0" />
+                  <span>Chọn tập phát ({effectiveEpisodes.length} tập)</span>
+                </span>
+                <span className="text-[11px] font-semibold text-pink-700 dark:text-pink-300">
+                  Đang phát: {activeEpisode.title}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-3 sm:flex sm:flex-wrap gap-2 max-h-56 overflow-y-auto pr-0.5">
+                {effectiveEpisodes.map((ep, idx) => {
+                  const isActive = idx === safeIndex;
+                  return (
+                    <button
+                      key={`${ep.videoId}-${idx}`}
+                      type="button"
+                      onClick={() => setSelectedIndex(idx)}
+                      aria-pressed={isActive}
+                      className={`min-h-[44px] px-3 py-2 rounded-xl text-xs sm:text-[13px] border transition-colors cursor-pointer touch-manipulation truncate text-center ${
+                        isActive
+                          ? 'bg-pink-600 hover:bg-pink-700 !text-white border-pink-600 font-extrabold shadow-sm'
+                          : 'bg-slate-100 hover:bg-pink-50 text-slate-800 border-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 dark:text-slate-100 dark:border-slate-700 font-semibold'
+                      }`}
+                    >
+                      {ep.title || `Tập ${idx + 1}`}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
 
           {/* Wake lock button + Background browser tip */}
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 pt-1">
@@ -227,7 +302,7 @@ export const YouTubeShortStoryPlayer: React.FC<YouTubeShortStoryPlayerProps> = (
               Audio YouTube đang khóa VIP
             </h3>
             <p className="text-xs text-slate-300 leading-relaxed">
-              Tác giả / Quản trị viên đã bật khóa VIP cho phần Audio YouTube của truyện ngắn này. Hãy mở khóa truyện để nghe trọn bộ ngay.
+              Tác giả / Quản trị viên đã bật khóa VIP cho phần Audio YouTube của truyện này. Hãy mở khóa truyện để nghe trọn bộ ngay.
             </p>
           </div>
           {onRequestUnlock && (

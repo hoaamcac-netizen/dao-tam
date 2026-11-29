@@ -17,6 +17,7 @@ import { checkIsAdmin } from '../firebase/config';
 import { safeSetItem } from '../utils/safeStorage';
 import { useAudio } from '../contexts/AudioContext';
 import { YouTubeShortStoryPlayer } from './YouTubeShortStoryPlayer';
+import { resolveNovelYouTubeEpisodes } from '../utils/youtube';
 import { 
   BookOpen, 
   Heart, 
@@ -356,7 +357,11 @@ export const NovelDetail: React.FC<NovelDetailProps> = ({
     novel.fullBookDiscountPriceXu < novel.fullBookPriceXu
   ) ? Math.round(((novel.fullBookPriceXu - novel.fullBookDiscountPriceXu) / novel.fullBookPriceXu) * 100) : 0;
 
-  const shortStoryYoutubeId = (novel.youtubeVideoId || '').trim();
+  const resolvedYoutubeEpisodes = useMemo(
+    () => resolveNovelYouTubeEpisodes(novel),
+    [novel]
+  );
+  const shortStoryYoutubeId = resolvedYoutubeEpisodes[0]?.videoId || '';
   const shortStoryListedPrice =
     novel.fullBookPriceXu && novel.fullBookPriceXu > 0
       ? novel.fullBookPriceXu
@@ -833,10 +838,12 @@ export const NovelDetail: React.FC<NovelDetailProps> = ({
         
         {/* Left / Main Column */}
         <div className="lg:col-span-8 space-y-6">
-          {novel.isShortStory && shortStoryYoutubeId && (
+          {resolvedYoutubeEpisodes.length > 0 && (
             <YouTubeShortStoryPlayer
               novelTitle={novel.title}
               videoId={shortStoryYoutubeId}
+              episodes={resolvedYoutubeEpisodes}
+              isShortStory={Boolean(novel.isShortStory)}
               isYoutubeVipLocked={Boolean(novel.isYoutubeVipLocked)}
               canWatchLockedVideo={canWatchLockedYoutube}
               unlockPriceXu={shortStoryEffectivePrice}

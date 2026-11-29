@@ -1033,27 +1033,38 @@ export function doesNovelBelongToUser(
   novel: Partial<Novel> | any | null | undefined,
   user: any,
   firebaseUid?: string | null,
-  firebaseEmail?: string | null
+  firebaseEmail?: string | null,
+  extraNames?: Array<string | null | undefined>
 ): boolean {
   if (!novel || !user) return false;
 
   const uidCandidates = new Set<string>();
-  if (user.id && user.id !== 'guest') uidCandidates.add(String(user.id).trim());
-  if (firebaseUid && firebaseUid !== 'guest') uidCandidates.add(String(firebaseUid).trim());
+  const addUidCandidate = (rawVal: unknown) => {
+    if (typeof rawVal !== 'string') return;
+    const clean = rawVal.trim();
+    if (clean && clean.toLowerCase() !== 'guest') {
+      uidCandidates.add(clean.toLowerCase());
+    }
+  };
+  addUidCandidate(user.id);
+  addUidCandidate(user.uid);
+  addUidCandidate(firebaseUid);
 
-  const novelIdFields = [
-    novel.uploaderId,
-    novel.userId,
-    novel.authorId,
-    novel.creatorId,
-    novel.createdBy,
-    novel.submittedBy?.userId,
-  ];
-  for (const fieldVal of novelIdFields) {
-    if (typeof fieldVal === 'string') {
-      const clean = fieldVal.trim();
-      if (clean && uidCandidates.has(clean)) {
-        return true;
+  if (uidCandidates.size > 0) {
+    const novelIdFields = [
+      novel.uploaderId,
+      novel.userId,
+      novel.authorId,
+      novel.creatorId,
+      novel.createdBy,
+      novel.submittedBy?.userId,
+    ];
+    for (const fieldVal of novelIdFields) {
+      if (typeof fieldVal === 'string') {
+        const clean = fieldVal.trim().toLowerCase();
+        if (clean && uidCandidates.has(clean)) {
+          return true;
+        }
       }
     }
   }
@@ -1084,15 +1095,27 @@ export function doesNovelBelongToUser(
     }
   }
 
-  const cleanDisplayName =
-    typeof user.displayName === 'string' ? user.displayName.trim().toLowerCase() : '';
-  const isRealDisplayName =
-    Boolean(cleanDisplayName) && !PLACEHOLDER_UPLOADER_NAMES.has(cleanDisplayName);
+  const nameCandidates = new Set<string>();
+  const addNameCandidate = (rawVal: unknown) => {
+    if (typeof rawVal !== 'string') return;
+    const clean = rawVal.trim().toLowerCase();
+    if (clean && !PLACEHOLDER_UPLOADER_NAMES.has(clean)) {
+      nameCandidates.add(clean);
+    }
+  };
+  addNameCandidate(user.displayName);
+  addNameCandidate(user.name);
+  addNameCandidate(user.penName);
+  addNameCandidate(user.teamName);
+  if (Array.isArray(extraNames)) {
+    extraNames.forEach(addNameCandidate);
+  }
 
   const novelNameFields = [
     novel.uploaderName,
     novel.posterName,
     novel.creatorName,
+    novel.teamName,
     novel.authorName,
     novel.author,
     novel.editor,
@@ -1100,10 +1123,13 @@ export function doesNovelBelongToUser(
     novel.submittedBy?.userName,
   ];
 
-  if (isRealDisplayName) {
+  if (nameCandidates.size > 0) {
     for (const fieldVal of novelNameFields) {
-      if (typeof fieldVal === 'string' && fieldVal.trim().toLowerCase() === cleanDisplayName) {
-        return true;
+      if (typeof fieldVal === 'string') {
+        const clean = fieldVal.trim().toLowerCase();
+        if (clean && nameCandidates.has(clean)) {
+          return true;
+        }
       }
     }
   }

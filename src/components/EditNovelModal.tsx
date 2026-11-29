@@ -12,7 +12,12 @@ import {
   isChapterVisibleToReader,
   toDatetimeLocalInput,
 } from '../utils/rulesAndVoices';
-import { extractYouTubeVideoId, buildYouTubeShareUrl } from '../utils/youtube';
+import {
+  YouTubeEpisodeDraft,
+  novelToYouTubeEpisodeDrafts,
+  validateAndSerializeYouTubeEpisodes,
+} from '../utils/youtube';
+import { YouTubeEpisodesEditor } from './YouTubeEpisodesEditor';
 import { AdminChapterMp3Actions } from './AdminGitHubAudioManager';
 import { 
   fetchChaptersForNovel, 
@@ -94,11 +99,9 @@ export const EditNovelModal: React.FC<EditNovelModalProps> = ({
   const [isEditorRole, setIsEditorRole] = useState(novel.publisherRoles?.includes('editor') ?? !!novel.editor);
   const [isExclusive, setIsExclusive] = useState(!!novel.isExclusive);
   const [isShortStory, setIsShortStory] = useState(!!novel.isShortStory);
-  const [youtubeUrlInput, setYoutubeUrlInput] = useState<string>(() =>
-    novel.youtubeVideoId ? buildYouTubeShareUrl(novel.youtubeVideoId) : ''
+  const [youtubeEpisodesDraft, setYoutubeEpisodesDraft] = useState<YouTubeEpisodeDraft[]>(() =>
+    novelToYouTubeEpisodeDrafts(novel)
   );
-  const [youtubeVideoId, setYoutubeVideoId] = useState<string>(novel.youtubeVideoId || '');
-  const [youtubeError, setYoutubeError] = useState<string | null>(null);
   const [isYoutubeVipLocked, setIsYoutubeVipLocked] = useState<boolean>(
     Boolean(novel.isYoutubeVipLocked)
   );
@@ -169,9 +172,7 @@ export const EditNovelModal: React.FC<EditNovelModalProps> = ({
       setIsEditorRole(novel.publisherRoles?.includes('editor') ?? !!novel.editor);
       setIsExclusive(!!novel.isExclusive);
       setIsShortStory(!!novel.isShortStory);
-      setYoutubeUrlInput(novel.youtubeVideoId ? buildYouTubeShareUrl(novel.youtubeVideoId) : '');
-      setYoutubeVideoId(novel.youtubeVideoId || '');
-      setYoutubeError(null);
+      setYoutubeEpisodesDraft(novelToYouTubeEpisodeDrafts(novel));
       setIsYoutubeVipLocked(Boolean(novel.isYoutubeVipLocked));
       setMainCategory(novel.mainCategory || 'dam-my');
       setStatus(novel.status || 'Đang ra');
@@ -631,17 +632,15 @@ export const EditNovelModal: React.FC<EditNovelModalProps> = ({
       return;
     }
 
-    let finalYoutubeVideoId = '';
-    if (isShortStory && youtubeUrlInput.trim()) {
-      const ytRes = extractYouTubeVideoId(youtubeUrlInput);
-      if (!ytRes.videoId) {
-        const msg = ytRes.error || 'Link YouTube không hợp lệ.';
-        setYoutubeError(msg);
-        setSaveErrorMsg(msg);
-        return;
-      }
-      finalYoutubeVideoId = ytRes.videoId;
+    const ytValidation = validateAndSerializeYouTubeEpisodes(youtubeEpisodesDraft);
+    if (ytValidation.error) {
+      setSaveErrorMsg(ytValidation.error);
+      return;
     }
+    const finalYoutubeEpisodes = ytValidation.episodes;
+    const finalYoutubeVideoId = ytValidation.firstVideoId;
+    const finalYoutubeUrl = finalYoutubeEpisodes[0]?.url || '';
+    const hasAnyYoutube = finalYoutubeEpisodes.length > 0;
 
     const publisherRoles: StoryRole[] = [];
     if (isAuthorRole) publisherRoles.push('author');
@@ -681,8 +680,11 @@ export const EditNovelModal: React.FC<EditNovelModalProps> = ({
       publisherRoles,
       isExclusive,
       isShortStory,
-      youtubeVideoId: isShortStory ? finalYoutubeVideoId : '',
-      isYoutubeVipLocked: isShortStory ? isYoutubeVipLocked : false,
+      youtubeEpisodes: finalYoutubeEpisodes,
+      youtubeVideoId: finalYoutubeVideoId,
+      youtubeUrl: finalYoutubeUrl,
+      youtubeLink: finalYoutubeUrl,
+      isYoutubeVipLocked: hasAnyYoutube ? isYoutubeVipLocked : false,
       mainCategory,
       isOriginal: mainCategory === 'truyen-sang-tac',
       status,
@@ -836,9 +838,9 @@ export const EditNovelModal: React.FC<EditNovelModalProps> = ({
       {/* Success Alert Banner */}
       {saveSuccessMsg && (
         <div className="max-w-7xl mx-auto px-4 sm:px-8 mt-4">
-          <div className="px-5 py-3 bg-emerald-50 border border-emerald-200 rounded-xl text-emerald-800 text-xs font-bold flex items-center gap-2 animate-in fade-in">
-            <CheckCircle2 className="w-4 h-4 text-emerald-600 flex-shrink-0" />
-            <span>{saveSuccessMsg}</span>
+          <div className="light-green-notice px-5 py-3 bg-green-50 dark:bg-green-100 border border-green-300 dark:border-green-400 rounded-xl !text-[#166534] text-xs sm:text-sm font-bold flex items-center gap-2.5 animate-in fade-in shadow-xs">
+            <CheckCircle2 className="w-4 h-4 !text-[#166534] flex-shrink-0" />
+            <span className="!text-[#166534]">{saveSuccessMsg}</span>
           </div>
         </div>
       )}
@@ -1024,77 +1026,12 @@ export const EditNovelModal: React.FC<EditNovelModalProps> = ({
                   </div>
                 </div>
 
-                {isShortStory && (
-                  <div className="p-4 bg-rose-50/70 rounded-2xl border border-rose-200 space-y-3">
-                    <div className="flex items-center gap-2">
-                      <Youtube className="w-4 h-4 text-rose-600 shrink-0" />
-                      <span className="text-xs sm:text-sm font-extrabold text-slate-900">
-                        Audio / Video YouTube cho Truyện Ngắn
-                      </span>
-                    </div>
-
-                    <div>
-                      <label className="block text-xs font-bold text-slate-700 mb-1.5">
-                        Link chia sẻ YouTube (youtu.be/..., watch?v=..., shorts/..., embed/...)
-                      </label>
-                      <input
-                        type="text"
-                        value={youtubeUrlInput}
-                        onChange={(e) => {
-                          const val = e.target.value;
-                          setYoutubeUrlInput(val);
-                          if (!val.trim()) {
-                            setYoutubeVideoId('');
-                            setYoutubeError(null);
-                            return;
-                          }
-                          const res = extractYouTubeVideoId(val);
-                          if (res.videoId) {
-                            setYoutubeVideoId(res.videoId);
-                            setYoutubeError(null);
-                          } else {
-                            setYoutubeVideoId('');
-                            setYoutubeError(res.error || 'Link YouTube không hợp lệ.');
-                          }
-                        }}
-                        placeholder="https://youtu.be/... hoặc https://www.youtube.com/watch?v=..."
-                        className="w-full min-h-[44px] bg-white border border-slate-300 focus:border-rose-500 rounded-xl px-3.5 py-2 text-slate-900 text-xs sm:text-sm font-medium focus:outline-none"
-                      />
-                      {youtubeVideoId && !youtubeError && (
-                        <div className="mt-1.5 inline-flex items-center gap-1.5 text-[11px] font-bold text-emerald-700">
-                          <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                          <span>Đã trích xuất Video ID: {youtubeVideoId}</span>
-                        </div>
-                      )}
-                      {youtubeError && (
-                        <div className="mt-1.5 flex items-start gap-1.5 text-[11px] font-bold text-rose-600">
-                          <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-                          <span>{youtubeError}</span>
-                        </div>
-                      )}
-                    </div>
-
-                    <div className="flex items-center justify-between gap-3 pt-2 border-t border-rose-200/70">
-                      <div className="min-w-0">
-                        <span className="text-xs sm:text-sm font-bold text-slate-900 block">
-                          Khóa VIP Audio YouTube
-                        </span>
-                        <p className="text-[11px] text-slate-600">
-                          Mặc định TẮT (miễn phí cho mọi người nghe vì có quảng cáo YouTube; Admin/Tác giả có thể bật khóa VIP)
-                        </p>
-                      </div>
-                      <label className="relative inline-flex items-center cursor-pointer shrink-0">
-                        <input
-                          type="checkbox"
-                          checked={isYoutubeVipLocked}
-                          onChange={(e) => setIsYoutubeVipLocked(e.target.checked)}
-                          className="sr-only peer"
-                        />
-                        <div className="w-11 h-6 bg-slate-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-rose-600"></div>
-                      </label>
-                    </div>
-                  </div>
-                )}
+                <YouTubeEpisodesEditor
+                  episodes={youtubeEpisodesDraft}
+                  onChange={setYoutubeEpisodesDraft}
+                  isYoutubeVipLocked={isYoutubeVipLocked}
+                  onChangeVipLocked={setIsYoutubeVipLocked}
+                />
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                   <div>

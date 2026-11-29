@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { TopUpRequest, UserProfile, Novel, Chapter, NovelSubmission, WithdrawalRequest, NovelReport, Comment } from '../types';
+import { TopUpRequest, UserProfile, Novel, Chapter, NovelSubmission, WithdrawalRequest, NovelReport, Comment, YouTubeEpisode } from '../types';
 import { parseBatchChapters, calculateChapterVip, getNovelMp3Counts } from '../utils/rulesAndVoices';
 import { 
   fetchCommentsPageForAdmin,
@@ -26,7 +26,13 @@ import {
   fetchAllChaptersWithContent,
   type FinanceStats
 } from '../firebase/services';
-import { extractYouTubeVideoId, buildYouTubeShareUrl } from '../utils/youtube';
+import {
+  YouTubeEpisodeDraft,
+  novelToYouTubeEpisodeDrafts,
+  resolveNovelYouTubeEpisodes,
+  validateAndSerializeYouTubeEpisodes,
+} from '../utils/youtube';
+import { YouTubeEpisodesEditor } from './YouTubeEpisodesEditor';
 import { checkIsAdmin } from '../firebase/config';
 import type { QueryDocumentSnapshot, DocumentData } from 'firebase/firestore';
 import { AdminPendingNovelsList } from './AdminPendingNovelsList';
@@ -146,6 +152,8 @@ interface AdminDashboardModalProps {
     payload: {
       isShortStory: boolean;
       youtubeVideoId: string;
+      youtubeUrl?: string;
+      youtubeEpisodes: YouTubeEpisode[];
       isYoutubeVipLocked: boolean;
     }
   ) => void;
@@ -186,7 +194,7 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
   const [activeTab, setActiveTab] = useState<'requests' | 'submissions' | 'payouts' | 'reports' | 'novels' | 'batch' | 'comments' | 'tools' | 'users' | 'support_chat' | 'global_banner'>('requests');
   const [mp3ManagingNovel, setMp3ManagingNovel] = useState<Novel | null>(null);
   const [youtubeManagingNovel, setYoutubeManagingNovel] = useState<Novel | null>(null);
-  const [youtubeUrlInput, setYoutubeUrlInput] = useState<string>('');
+  const [youtubeEpisodesDraft, setYoutubeEpisodesDraft] = useState<YouTubeEpisodeDraft[]>([]);
   const [youtubeVipLockedInput, setYoutubeVipLockedInput] = useState<boolean>(false);
   const [youtubeIsShortStoryInput, setYoutubeIsShortStoryInput] = useState<boolean>(true);
   const [youtubeFormError, setYoutubeFormError] = useState<string | null>(null);
@@ -752,7 +760,7 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
   const openYoutubeManager = (novel: Novel) => {
     setYoutubeManagingNovel(novel);
     setYoutubeIsShortStoryInput(Boolean(novel.isShortStory));
-    setYoutubeUrlInput(novel.youtubeVideoId ? buildYouTubeShareUrl(novel.youtubeVideoId) : '');
+    setYoutubeEpisodesDraft(novelToYouTubeEpisodeDrafts(novel));
     setYoutubeVipLockedInput(Boolean(novel.isYoutubeVipLocked));
     setYoutubeFormError(null);
   };
@@ -761,32 +769,29 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
     e.preventDefault();
     if (!youtubeManagingNovel || isSavingYoutubeSettings) return;
 
-    const trimmedUrl = youtubeUrlInput.trim();
-    let resolvedVideoId = '';
-    if (trimmedUrl) {
-      const parsed = extractYouTubeVideoId(trimmedUrl);
-      if (!parsed.videoId) {
-        setYoutubeFormError(
-          parsed.error ||
-            'Link YouTube chưa đúng định dạng. Vui lòng dán link youtu.be/..., watch?v=..., shorts/... hoặc embed/...'
-        );
-        return;
-      }
-      resolvedVideoId = parsed.videoId;
+    const ytValidation = validateAndSerializeYouTubeEpisodes(youtubeEpisodesDraft);
+    if (ytValidation.error) {
+      setYoutubeFormError(ytValidation.error);
+      return;
     }
 
     setYoutubeFormError(null);
     setIsSavingYoutubeSettings(true);
     try {
       const nextIsShort = youtubeIsShortStoryInput;
-      const nextVideoId = nextIsShort ? resolvedVideoId : '';
-      const nextVipLocked = nextIsShort ? Boolean(youtubeVipLockedInput) : false;
+      const nextEpisodes = ytValidation.episodes;
+      const nextVideoId = ytValidation.firstVideoId;
+      const nextUrl = nextEpisodes[0]?.url || '';
+      const nextVipLocked = nextEpisodes.length > 0 ? Boolean(youtubeVipLockedInput) : false;
 
       await updateNovelMetadataInFirestore(
         youtubeManagingNovel.id,
         {
           isShortStory: nextIsShort,
+          youtubeEpisodes: nextEpisodes,
           youtubeVideoId: nextVideoId,
+          youtubeUrl: nextUrl,
+          youtubeLink: nextUrl,
           isYoutubeVipLocked: nextVipLocked,
         },
         { touchUpdatedAt: false }
@@ -795,6 +800,8 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
       onUpdateNovelYoutubeSettings?.(youtubeManagingNovel.id, {
         isShortStory: nextIsShort,
         youtubeVideoId: nextVideoId,
+        youtubeUrl: nextUrl,
+        youtubeEpisodes: nextEpisodes,
         isYoutubeVipLocked: nextVipLocked,
       });
 
@@ -3246,23 +3253,32 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
                               Truyện Ngắn
                             </span>
                           )}
-                          {novel.isShortStory && novel.youtubeVideoId && (
-                            <span
-                              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-bold border ${
-                                novel.isYoutubeVipLocked
-                                  ? 'bg-amber-50 text-amber-800 border-amber-200'
-                                  : 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                              }`}
-                            >
-                              <Youtube className="w-3 h-3" />
-                              {novel.isYoutubeVipLocked ? 'YouTube VIP' : 'YouTube FREE'}
-                            </span>
-                          )}
-                          {novel.isShortStory && !novel.youtubeVideoId && (
-                            <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold border bg-slate-100 text-slate-600 border-slate-200">
-                              Chưa có YouTube
-                            </span>
-                          )}
+                          {(() => {
+                            const ytEpisodes = resolveNovelYouTubeEpisodes(novel);
+                            if (ytEpisodes.length > 0) {
+                              return (
+                                <span
+                                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-bold border ${
+                                    novel.isYoutubeVipLocked
+                                      ? 'bg-amber-50 text-amber-800 border-amber-200'
+                                      : 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                  }`}
+                                >
+                                  <Youtube className="w-3 h-3" />
+                                  {novel.isYoutubeVipLocked ? 'YouTube VIP' : 'YouTube FREE'}
+                                  {ytEpisodes.length > 1 ? ` (${ytEpisodes.length} tập)` : ''}
+                                </span>
+                              );
+                            }
+                            if (novel.isShortStory) {
+                              return (
+                                <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold border bg-slate-100 text-slate-600 border-slate-200">
+                                  Chưa có YouTube
+                                </span>
+                              );
+                            }
+                            return null;
+                          })()}
                         </div>
                       </div>
                     </div>
@@ -3272,13 +3288,13 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
                         type="button"
                         onClick={() => openYoutubeManager(novel)}
                         className={`min-h-[38px] px-3 py-1.5 rounded-xl border text-xs font-bold flex items-center gap-1 cursor-pointer transition ${
-                          novel.isShortStory
+                          resolveNovelYouTubeEpisodes(novel).length > 0 || novel.isShortStory
                             ? 'bg-rose-50 hover:bg-rose-100 text-rose-700 border-rose-200'
                             : 'bg-slate-50 hover:bg-slate-100 text-slate-600 border-slate-200'
                         }`}
-                        title="Cài đặt link Audio/Video YouTube và khóa VIP cho Truyện Ngắn"
+                        title="Cài đặt danh sách tập Audio/Video YouTube và khóa VIP"
                       >
-                        <Youtube className={`w-3.5 h-3.5 ${novel.isShortStory ? 'text-rose-600' : 'text-slate-500'}`} />
+                        <Youtube className={`w-3.5 h-3.5 ${resolveNovelYouTubeEpisodes(novel).length > 0 || novel.isShortStory ? 'text-rose-600' : 'text-slate-500'}`} />
                         <span>YouTube</span>
                       </button>
 
@@ -5469,7 +5485,7 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
                     Phân loại là Truyện Ngắn
                   </span>
                   <span className="text-[11px] text-slate-500">
-                    Bật để hiển thị trình phát Audio YouTube nổi bật phía trên nội dung truyện chữ
+                    Đánh dấu truyện ngắn / đoản văn (tùy chọn độc lập với danh sách tập YouTube)
                   </span>
                 </div>
                 <input
@@ -5480,65 +5496,12 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
                 />
               </label>
 
-              {youtubeIsShortStoryInput && (
-                <>
-                  <div className="space-y-1.5">
-                    <label className="block text-xs font-bold text-slate-800">
-                      Link chia sẻ YouTube (youtu.be, watch?v=, shorts, embed)
-                    </label>
-                    <input
-                      type="text"
-                      value={youtubeUrlInput}
-                      onChange={(e) => {
-                        setYoutubeUrlInput(e.target.value);
-                        if (youtubeFormError) setYoutubeFormError(null);
-                      }}
-                      placeholder="https://youtu.be/... hoặc https://www.youtube.com/watch?v=..."
-                      className="w-full min-h-[44px] px-3 py-2 rounded-xl border border-slate-300 bg-white text-xs text-slate-900 focus:outline-none focus:border-pink-500"
-                    />
-                    {youtubeUrlInput.trim() && (() => {
-                      const previewParsed = extractYouTubeVideoId(youtubeUrlInput.trim());
-                      if (previewParsed.videoId) {
-                        return (
-                          <p className="text-[11px] font-semibold text-emerald-700 flex items-center gap-1">
-                            <CheckCircle2 className="w-3.5 h-3.5" />
-                            <span>Video ID hợp lệ: {previewParsed.videoId}</span>
-                          </p>
-                        );
-                      }
-                      if (previewParsed.error) {
-                        return (
-                          <p className="text-[11px] font-semibold text-amber-700 flex items-center gap-1">
-                            <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-                            <span>{previewParsed.error}</span>
-                          </p>
-                        );
-                      }
-                      return null;
-                    })()}
-                    <p className="text-[11px] text-slate-500">
-                      Để trống nếu muốn gỡ link YouTube khỏi truyện này.
-                    </p>
-                  </div>
-
-                  <label className="flex items-center justify-between gap-3 p-3 rounded-xl bg-amber-50/70 border border-amber-200 cursor-pointer">
-                    <div>
-                      <span className="text-xs font-bold text-slate-900 block">
-                        Khóa VIP Audio YouTube
-                      </span>
-                      <span className="text-[11px] text-slate-600">
-                        Mặc định TẮT (nghe miễn phí có quảng cáo YouTube). Bật nếu chỉ cho thành viên đã mở khóa/VIP nghe.
-                      </span>
-                    </div>
-                    <input
-                      type="checkbox"
-                      checked={youtubeVipLockedInput}
-                      onChange={(e) => setYoutubeVipLockedInput(e.target.checked)}
-                      className="w-5 h-5 accent-amber-600 rounded cursor-pointer shrink-0"
-                    />
-                  </label>
-                </>
-              )}
+              <YouTubeEpisodesEditor
+                episodes={youtubeEpisodesDraft}
+                onChange={setYoutubeEpisodesDraft}
+                isYoutubeVipLocked={youtubeVipLockedInput}
+                onChangeVipLocked={setYoutubeVipLockedInput}
+              />
 
               <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
                 <button

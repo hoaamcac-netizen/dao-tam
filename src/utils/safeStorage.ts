@@ -14,8 +14,13 @@
 
 export const NOVELS_CACHE_KEY = 'dao_tam_novels';
 export const NOVELS_CACHE_TS_KEY = 'dao_tam_novels_cached_at';
+export const NOVELS_CACHE_SCHEMA_KEY = 'dao_tam_novels_schema_ver';
+export const NOVELS_CACHE_SCHEMA_VERSION = 'v2';
+export const TOP10_DAILY_HOT_CACHE_KEY = 'dao_tam_top10_daily_hot';
+export const TOP10_DAILY_HOT_CACHE_TS_KEY = 'dao_tam_top10_daily_hot_cached_at';
 export const GENRES_CACHE_TS_KEY = 'dao_tam_genres_cached_at';
-export const NOVELS_CACHE_TTL_MS = 10 * 60 * 1000; // 10 phút
+export const NOVELS_CACHE_TTL_MS = 2.5 * 60 * 1000; // 2.5 phút (trong khung 2–3 phút)
+export const TOP10_DAILY_HOT_TTL_MS = 2.5 * 60 * 1000; // 2.5 phút (trong khung 2–3 phút)
 export const MAX_CACHED_CHAPTER_KEYS = 25;
 export const CHAPTER_CACHE_PREFIX = 'chapter_full_v4_';
 export const CHAPTER_CACHE_TS_PREFIX = 'chapter_full_ts_v4_';
@@ -58,6 +63,9 @@ export interface LightweightNovelStorage {
   isExclusive?: boolean;
   isShortStory?: boolean;
   youtubeVideoId?: string;
+  youtubeUrl?: string;
+  youtubeLink?: string;
+  youtubeEpisodes?: Array<{ title: string; url: string }>;
   isYoutubeVipLocked?: boolean;
   isHot?: boolean;
   isSensitive?: boolean;
@@ -68,6 +76,26 @@ export interface LightweightNovelStorage {
   mp3HangNgaCount?: number;
   latestPublishAt?: number;
   editor?: string;
+  translator?: string;
+  uploaderId?: string;
+  uploaderName?: string;
+  uploaderEmail?: string;
+  posterName?: string;
+  creatorId?: string;
+  creatorName?: string;
+  creatorEmail?: string;
+  createdBy?: string;
+  userId?: string;
+  authorId?: string;
+  authorEmail?: string;
+  authorName?: string;
+  teamName?: string;
+  email?: string;
+  submittedBy?: {
+    userId?: string;
+    userName?: string;
+    userEmail?: string;
+  };
 }
 
 export function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
@@ -357,8 +385,54 @@ export function stripNovelForStorage(novel: any): LightweightNovelStorage {
     ...(typeof novel?.youtubeVideoId === 'string' && novel.youtubeVideoId.trim()
       ? { youtubeVideoId: novel.youtubeVideoId.trim() }
       : {}),
+    ...(typeof novel?.youtubeUrl === 'string' && novel.youtubeUrl.trim()
+      ? { youtubeUrl: novel.youtubeUrl.trim() }
+      : {}),
+    ...(typeof novel?.youtubeLink === 'string' && novel.youtubeLink.trim()
+      ? { youtubeLink: novel.youtubeLink.trim() }
+      : {}),
+    ...(Array.isArray(novel?.youtubeEpisodes) && novel.youtubeEpisodes.length > 0
+      ? {
+          youtubeEpisodes: novel.youtubeEpisodes
+            .filter((ep: any) => ep && typeof ep.url === 'string' && ep.url.trim())
+            .map((ep: any, idx: number) => ({
+              title: typeof ep.title === 'string' && ep.title.trim() ? ep.title.trim() : `Tập ${idx + 1}`,
+              url: ep.url.trim(),
+            })),
+        }
+      : {}),
     ...(typeof novel?.isYoutubeVipLocked === 'boolean'
       ? { isYoutubeVipLocked: novel.isYoutubeVipLocked }
+      : {}),
+    ...(typeof novel?.translator === 'string' && novel.translator.trim() ? { translator: novel.translator.trim() } : {}),
+    ...(typeof novel?.uploaderId === 'string' && novel.uploaderId.trim() ? { uploaderId: novel.uploaderId.trim() } : {}),
+    ...(typeof novel?.uploaderName === 'string' && novel.uploaderName.trim() ? { uploaderName: novel.uploaderName.trim() } : {}),
+    ...(typeof novel?.uploaderEmail === 'string' && novel.uploaderEmail.trim() ? { uploaderEmail: novel.uploaderEmail.trim() } : {}),
+    ...(typeof novel?.posterName === 'string' && novel.posterName.trim() ? { posterName: novel.posterName.trim() } : {}),
+    ...(typeof novel?.creatorId === 'string' && novel.creatorId.trim() ? { creatorId: novel.creatorId.trim() } : {}),
+    ...(typeof novel?.creatorName === 'string' && novel.creatorName.trim() ? { creatorName: novel.creatorName.trim() } : {}),
+    ...(typeof novel?.creatorEmail === 'string' && novel.creatorEmail.trim() ? { creatorEmail: novel.creatorEmail.trim() } : {}),
+    ...(typeof novel?.createdBy === 'string' && novel.createdBy.trim() ? { createdBy: novel.createdBy.trim() } : {}),
+    ...(typeof novel?.userId === 'string' && novel.userId.trim() ? { userId: novel.userId.trim() } : {}),
+    ...(typeof novel?.authorId === 'string' && novel.authorId.trim() ? { authorId: novel.authorId.trim() } : {}),
+    ...(typeof novel?.authorEmail === 'string' && novel.authorEmail.trim() ? { authorEmail: novel.authorEmail.trim() } : {}),
+    ...(typeof novel?.authorName === 'string' && novel.authorName.trim() ? { authorName: novel.authorName.trim() } : {}),
+    ...(typeof novel?.teamName === 'string' && novel.teamName.trim() ? { teamName: novel.teamName.trim() } : {}),
+    ...(typeof novel?.email === 'string' && novel.email.trim() ? { email: novel.email.trim() } : {}),
+    ...(novel?.submittedBy && typeof novel.submittedBy === 'object'
+      ? {
+          submittedBy: {
+            ...(typeof novel.submittedBy.userId === 'string' && novel.submittedBy.userId.trim()
+              ? { userId: novel.submittedBy.userId.trim() }
+              : {}),
+            ...(typeof novel.submittedBy.userName === 'string' && novel.submittedBy.userName.trim()
+              ? { userName: novel.submittedBy.userName.trim() }
+              : {}),
+            ...(typeof novel.submittedBy.userEmail === 'string' && novel.submittedBy.userEmail.trim()
+              ? { userEmail: novel.submittedBy.userEmail.trim() }
+              : {}),
+          },
+        }
       : {}),
     isHot: novel?.isHot,
     isSensitive: novel?.isSensitive,
@@ -372,8 +446,8 @@ export function stripNovelForStorage(novel: any): LightweightNovelStorage {
 }
 
 /**
- * Lưu danh sách truyện tối ưu vào localStorage kèm dấu thời gian cache (10 phút).
- * CHỈ lưu khi mảng có dữ liệu thật (> 0); nếu rỗng sẽ tự động xóa key cache cũ.
+ * Lưu danh sách truyện tối ưu vào localStorage kèm dấu thời gian cache (2.5 phút).
+ * CHỈ lưu khi mảng có dữ liệu thật (> 0); giữ đủ toàn bộ danh sách metadata để không cắt mất truyện của tác giả.
  */
 export function saveNovelsToStorage(novels: any[]): void {
   if (typeof window === 'undefined') return;
@@ -381,6 +455,7 @@ export function saveNovelsToStorage(novels: any[]): void {
     if (!Array.isArray(novels) || novels.length === 0) {
       safeRemoveItem(NOVELS_CACHE_KEY);
       safeRemoveItem(NOVELS_CACHE_TS_KEY);
+      safeRemoveItem(NOVELS_CACHE_SCHEMA_KEY);
       return;
     }
     const minimalNovels: LightweightNovelStorage[] = novels
@@ -389,35 +464,121 @@ export function saveNovelsToStorage(novels: any[]): void {
     if (minimalNovels.length === 0) {
       safeRemoveItem(NOVELS_CACHE_KEY);
       safeRemoveItem(NOVELS_CACHE_TS_KEY);
+      safeRemoveItem(NOVELS_CACHE_SCHEMA_KEY);
       return;
     }
-    const saved = safeSetItem(NOVELS_CACHE_KEY, JSON.stringify(minimalNovels));
+    const serialized = JSON.stringify(minimalNovels);
+    let saved = safeSetItem(NOVELS_CACHE_KEY, serialized);
+    if (!saved) {
+      cleanHeavyStorageCache();
+      saved = safeSetItem(NOVELS_CACHE_KEY, serialized);
+    }
     if (saved) {
       safeSetItem(NOVELS_CACHE_TS_KEY, String(Date.now()));
-    } else if (minimalNovels.length > 150) {
-      const savedTrimmed = safeSetItem(
-        NOVELS_CACHE_KEY,
-        JSON.stringify(minimalNovels.slice(0, 150))
-      );
-      if (savedTrimmed) {
-        safeSetItem(NOVELS_CACHE_TS_KEY, String(Date.now()));
-      }
+      safeSetItem(NOVELS_CACHE_SCHEMA_KEY, NOVELS_CACHE_SCHEMA_VERSION);
     }
   } catch {}
+}
+
+export function clearTop10DailyHotStorageCache(): void {
+  safeRemoveItem(TOP10_DAILY_HOT_CACHE_KEY);
+  safeRemoveItem(TOP10_DAILY_HOT_CACHE_TS_KEY);
+}
+
+export function saveTop10DailyHotToStorage(novels: any[]): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if (!Array.isArray(novels) || novels.length === 0) {
+      clearTop10DailyHotStorageCache();
+      return;
+    }
+    const minimalTop10 = novels
+      .filter((n) => n && typeof n === 'object' && String(n.id || '').trim() && String(n.title || '').trim())
+      .slice(0, 10)
+      .map(stripNovelForStorage);
+    if (minimalTop10.length === 0) {
+      clearTop10DailyHotStorageCache();
+      return;
+    }
+    const saved = safeSetItem(TOP10_DAILY_HOT_CACHE_KEY, JSON.stringify(minimalTop10));
+    if (saved) {
+      safeSetItem(TOP10_DAILY_HOT_CACHE_TS_KEY, String(Date.now()));
+    }
+  } catch {}
+}
+
+export function getCachedTop10DailyHotIfFresh(ttlMs: number = TOP10_DAILY_HOT_TTL_MS): any[] | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = safeGetItem(TOP10_DAILY_HOT_CACHE_KEY);
+    if (!raw) {
+      safeRemoveItem(TOP10_DAILY_HOT_CACHE_TS_KEY);
+      return null;
+    }
+    const parsed = safeJsonParse<any[]>(raw, []);
+    const valid = Array.isArray(parsed)
+      ? parsed.filter((n) => n && typeof n === 'object' && String(n.id || '').trim() && String(n.title || '').trim())
+      : [];
+    if (valid.length === 0) {
+      clearTop10DailyHotStorageCache();
+      return null;
+    }
+    const tsRaw = safeGetItem(TOP10_DAILY_HOT_CACHE_TS_KEY);
+    if (!tsRaw) return null;
+    const cachedAt = Number(tsRaw);
+    if (!Number.isFinite(cachedAt) || Date.now() - cachedAt > ttlMs) {
+      clearTop10DailyHotStorageCache();
+      return null;
+    }
+    return valid;
+  } catch {
+    clearTop10DailyHotStorageCache();
+    return null;
+  }
 }
 
 export function clearNovelsStorageCache(): void {
   safeRemoveItem(NOVELS_CACHE_KEY);
   safeRemoveItem(NOVELS_CACHE_TS_KEY);
+  safeRemoveItem(NOVELS_CACHE_SCHEMA_KEY);
+  clearTop10DailyHotStorageCache();
+}
+
+let reloadCacheResetConsumed = false;
+
+/**
+ * Tự động xóa cache cũ đúng 1 lần khi người dùng bấm F5 / kéo làm mới trang (navigation type === 'reload')
+ */
+export function consumeReloadCacheReset(): void {
+  if (reloadCacheResetConsumed || typeof window === 'undefined') return;
+  reloadCacheResetConsumed = true;
+  try {
+    let isReload = false;
+    if (typeof performance !== 'undefined') {
+      const entries = performance.getEntriesByType?.('navigation') as PerformanceNavigationTiming[] | undefined;
+      if (entries && entries.length > 0 && entries[0]?.type === 'reload') {
+        isReload = true;
+      } else if ((performance as any).navigation?.type === 1) {
+        isReload = true;
+      }
+    }
+    if (isReload) {
+      clearNovelsStorageCache();
+    }
+  } catch {}
 }
 
 /**
- * Lấy danh sách truyện từ bộ nhớ đệm nếu còn hạn 10 phút và dữ liệu hợp lệ (tốn 0 lượt đọc máy chủ).
- * Tự động xóa key cache cũ nếu phát hiện dữ liệu lỗi / rỗng.
+ * Lấy danh sách truyện từ bộ nhớ đệm nếu còn hạn 2.5 phút và dữ liệu hợp lệ (tốn 0 lượt đọc máy chủ).
+ * Tự động xóa key cache cũ nếu hết hạn, sai phiên bản schema, hoặc phát hiện dữ liệu lỗi / rỗng.
  */
 export function getCachedNovelsIfFresh(ttlMs: number = NOVELS_CACHE_TTL_MS): any[] | null {
   if (typeof window === 'undefined') return null;
   try {
+    if (safeGetItem(NOVELS_CACHE_SCHEMA_KEY) !== NOVELS_CACHE_SCHEMA_VERSION) {
+      clearNovelsStorageCache();
+      return null;
+    }
     const rawNovels = safeGetItem(NOVELS_CACHE_KEY);
     if (!rawNovels) {
       safeRemoveItem(NOVELS_CACHE_TS_KEY);
@@ -435,6 +596,7 @@ export function getCachedNovelsIfFresh(ttlMs: number = NOVELS_CACHE_TTL_MS): any
     if (!tsRaw) return null;
     const cachedAt = Number(tsRaw);
     if (!Number.isFinite(cachedAt) || Date.now() - cachedAt > ttlMs) {
+      clearNovelsStorageCache();
       return null;
     }
     return valid;
@@ -446,6 +608,7 @@ export function getCachedNovelsIfFresh(ttlMs: number = NOVELS_CACHE_TTL_MS): any
 
 export function invalidateNovelsCache(): void {
   safeRemoveItem(NOVELS_CACHE_TS_KEY);
+  safeRemoveItem(TOP10_DAILY_HOT_CACHE_TS_KEY);
 }
 
 export function clearChapterAudioCache(

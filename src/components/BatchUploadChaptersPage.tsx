@@ -586,13 +586,13 @@ Nội dung chương 3 viết ở đây...`;
   return (
     <div className="w-full min-h-[90vh] bg-white text-slate-900 pb-20 animate-in fade-in duration-200">
       
-      {/* 1. Header Toolbar (Nền trắng, chữ đen sắc nét, viền hồng tinh tế) */}
-      <div className="border-b border-slate-200 bg-white px-4 sm:px-8 py-4 shadow-xs sticky top-16 z-30">
-        <div className="max-w-7xl mx-auto flex flex-col md:flex-row md:items-center justify-between gap-4">
+      {/* 1. Header Toolbar (Nền trắng, chữ đen sắc nét, viền hồng tinh tế — không bị Header che hoặc đè nội dung trên Mobile) */}
+      <div className="relative lg:sticky lg:top-[116px] z-30 border-b border-slate-200 bg-white px-4 sm:px-8 py-4 sm:py-5 shadow-xs">
+        <div className="max-w-7xl mx-auto flex flex-col lg:flex-row lg:items-center justify-between gap-4">
           
           {/* Breadcrumbs: Trang chủ > Tủ truyện > Truyện của bạn > Đăng nhiều chương */}
-          <div>
-            <div className="flex items-center gap-2 text-xs sm:text-sm font-semibold mb-1">
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs sm:text-sm font-semibold mb-2">
               <button
                 type="button"
                 onClick={onHomeClick || onClose}
@@ -621,20 +621,20 @@ Nội dung chương 3 viết ở đây...`;
               <span className="text-cyan-600 font-bold">Đăng nhiều chương</span>
             </div>
 
-            <div className="flex items-center gap-3">
+            <div className="flex items-start sm:items-center gap-3 min-w-0">
               <img
                 src={novel.coverImage || 'https://images.unsplash.com/photo-1544716278-ca5e3f4abd8c?auto=format&fit=crop&w=120&q=80'}
                 alt={novel.title}
-                className="w-10 h-14 object-cover rounded-lg border border-slate-200 shadow-xs hidden sm:block"
+                className="w-10 h-14 object-cover rounded-lg border border-slate-200 shadow-xs hidden sm:block shrink-0"
               />
-              <div>
-                <h1 className="text-lg sm:text-2xl font-black text-slate-900 flex items-center gap-2">
-                  <span className="px-2.5 py-0.5 rounded-lg bg-cyan-100 text-cyan-800 text-xs font-bold border border-cyan-300">
+              <div className="min-w-0 flex-1">
+                <h1 className="text-base sm:text-2xl font-black text-slate-900 flex flex-wrap items-center gap-2 leading-snug">
+                  <span className="light-pink-pill px-2.5 py-0.5 rounded-lg bg-cyan-100 text-cyan-800 text-xs font-bold border border-cyan-300 shrink-0">
                     Đăng nhiều chương
                   </span>
-                  <span className="truncate max-w-md">{novel.title}</span>
+                  <span className="break-words sm:truncate sm:max-w-md">{novel.title}</span>
                 </h1>
-                <p className="text-xs text-slate-500 mt-0.5">
+                <p className="text-xs text-slate-500 mt-1 leading-relaxed">
                   Tác giả: <strong className="text-slate-700">{novel.author}</strong> • Hiện có:{' '}
                   <strong className="text-pink-600">{existingCount} chương</strong> trong hệ thống
                 </p>
@@ -643,9 +643,9 @@ Nội dung chương 3 viết ở đây...`;
           </div>
 
           {/* Action Buttons & Status Toggle */}
-          <div className="flex flex-wrap items-center gap-3 self-end md:self-center">
+          <div className="w-full lg:w-auto flex flex-wrap items-center justify-start lg:justify-end gap-2.5 sm:gap-3 pt-1 lg:pt-0">
             {/* Toggle Hoàn Thành (Full bộ truyện) */}
-            <label className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-slate-50 hover:bg-slate-100 border border-slate-200 cursor-pointer select-none transition-all shadow-2xs">
+            <label className="min-h-[42px] flex items-center gap-2 px-3 py-1.5 rounded-xl bg-slate-50 hover:bg-slate-100 border border-slate-200 cursor-pointer select-none transition-all shadow-2xs">
               <input
                 type="checkbox"
                 checked={isCompletedNovel}
@@ -663,7 +663,7 @@ Nội dung chương 3 viết ở đây...`;
             <button
               type="button"
               onClick={onClose}
-              className="px-4 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs sm:text-sm flex items-center gap-1.5 transition cursor-pointer"
+              className="min-h-[42px] px-4 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs sm:text-sm flex items-center gap-1.5 transition cursor-pointer"
             >
               <ArrowLeft className="w-4 h-4" />
               <span>Quay lại</span>
@@ -738,48 +738,48 @@ Nội dung chương 3 viết ở đây...`;
 
       {/* Feedback Banner */}
       {feedbackMsg && (
-        <div className="max-w-7xl mx-auto px-4 sm:px-8 mt-4">
+        <div className="max-w-7xl mx-auto px-4 sm:px-8 mt-6">
           <div
-            className={`px-5 py-3 rounded-xl text-xs font-bold flex items-center gap-2 animate-in fade-in border ${
+            className={`px-5 py-3.5 rounded-xl text-xs sm:text-sm font-bold flex items-center gap-2.5 animate-in fade-in border shadow-xs ${
               feedbackMsg.type === 'success'
-                ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
-                : 'bg-rose-50 border-rose-200 text-rose-800'
+                ? 'light-green-notice bg-green-50 dark:bg-green-100 border-green-300 dark:border-green-400 !text-[#166534]'
+                : 'light-pink-pill bg-rose-50 dark:bg-rose-100 border-rose-200 !text-[#9D174D]'
             }`}
           >
             {feedbackMsg.type === 'success' ? (
-              <CheckCircle2 className="w-4 h-4 text-emerald-600 flex-shrink-0" />
+              <CheckCircle2 className="w-4 h-4 !text-[#166534] flex-shrink-0" />
             ) : (
-              <AlertCircle className="w-4 h-4 text-rose-600 flex-shrink-0" />
+              <AlertCircle className="w-4 h-4 !text-[#9D174D] flex-shrink-0" />
             )}
             <span>{feedbackMsg.text}</span>
           </div>
         </div>
       )}
 
-      {/* 2. Main Container */}
-      <div className="max-w-7xl mx-auto px-4 sm:px-8 py-6 space-y-6">
+      {/* 2. Main Container (Tăng khoảng đệm phía trên để tách biệt hoàn toàn với thanh tiêu đề ghim) */}
+      <div className="max-w-7xl mx-auto px-4 sm:px-8 pt-8 sm:pt-10 md:pt-12 pb-10 mt-3 sm:mt-4 space-y-6">
         
         {/* =========================================================================
             SECTION 1: HƯỚNG DẪN CẤU TRÚC & DÁN NỘI DUNG (CHỈ CẦN DÁN VÀO LÀ ĐƯỢC)
            ========================================================================= */}
         <div className="bg-white rounded-2xl border border-slate-200 p-5 sm:p-6 shadow-xs space-y-4">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-100 pb-3">
-            <div>
-              <h2 className="text-base sm:text-lg font-black text-slate-900 flex items-center gap-2">
-                <FileText className="w-5 h-5 text-cyan-600" />
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 border-b border-slate-100 pb-4">
+            <div className="min-w-0">
+              <h2 className="text-base sm:text-lg font-black text-slate-900 flex items-center gap-2 leading-snug">
+                <FileText className="w-5 h-5 text-cyan-600 shrink-0" />
                 <span>1. Cấu Trúc Đăng Nhiều Chương (Chỉ cần dán vào là được)</span>
               </h2>
-              <p className="text-xs text-slate-500 mt-0.5">
+              <p className="text-xs text-slate-500 mt-1">
                 Hệ thống tự động nhận diện tiêu đề và bóc tách từng chương một cách thông minh.
               </p>
             </div>
 
             {/* Quick Demo & Template Helpers */}
-            <div className="flex items-center gap-2 flex-wrap">
+            <div className="flex items-center gap-2.5 flex-wrap w-full lg:w-auto">
               <button
                 type="button"
                 onClick={handleCopyTemplate}
-                className="px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold flex items-center gap-1.5 transition cursor-pointer"
+                className="min-h-[38px] px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap"
                 title="Sao chép cấu trúc mẫu vào clipboard"
               >
                 {copiedTemplate ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
@@ -789,7 +789,7 @@ Nội dung chương 3 viết ở đây...`;
               <button
                 type="button"
                 onClick={() => handlePasteDemo(5)}
-                className="px-3 py-1.5 rounded-lg bg-cyan-50 hover:bg-cyan-100 text-cyan-700 border border-cyan-200 text-xs font-bold flex items-center gap-1.5 transition cursor-pointer"
+                className="light-pink-pill min-h-[38px] px-3 py-1.5 rounded-lg bg-cyan-50 hover:bg-cyan-100 text-cyan-700 border border-cyan-200 text-xs font-bold flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap"
               >
                 <Sparkles className="w-3.5 h-3.5" />
                 <span>+ 5 Chương mẫu thử</span>
@@ -798,13 +798,13 @@ Nội dung chương 3 viết ở đây...`;
               <button
                 type="button"
                 onClick={() => handlePasteDemo(20)}
-                className="px-3 py-1.5 rounded-lg bg-pink-50 hover:bg-pink-100 text-pink-700 border border-pink-200 text-xs font-bold flex items-center gap-1.5 transition cursor-pointer"
+                className="light-pink-pill min-h-[38px] px-3 py-1.5 rounded-lg bg-pink-50 hover:bg-pink-100 text-pink-700 border border-pink-200 text-xs font-bold flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap"
               >
                 <Sparkles className="w-3.5 h-3.5" />
                 <span>+ 20 Chương mẫu thử</span>
               </button>
 
-              <label className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-900 text-white text-xs font-bold flex items-center gap-1.5 transition cursor-pointer">
+              <label className="min-h-[38px] px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-900 text-white text-xs font-bold flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap">
                 <Upload className="w-3.5 h-3.5" />
                 <span>Tải file .txt</span>
                 <input

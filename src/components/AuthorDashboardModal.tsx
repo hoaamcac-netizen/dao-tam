@@ -93,7 +93,8 @@ export const AuthorDashboardModal: React.FC<AuthorDashboardModalProps> = ({
     const list = Array.isArray(novels) ? novels : [];
     const fbUid = auth.currentUser?.uid;
     const fbEmail = auth.currentUser?.email;
-    return list.filter((n) => doesNovelBelongToUser(n, user, fbUid, fbEmail));
+    const fbName = auth.currentUser?.displayName;
+    return list.filter((n) => doesNovelBelongToUser(n, user, fbUid, fbEmail, [fbName]));
   }, [novels, user]);
 
   // Hiển thị chính xác các tác phẩm của tác giả này (nếu chưa có thì trống)

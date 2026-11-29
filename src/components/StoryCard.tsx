@@ -108,7 +108,7 @@ export const StoryCard: React.FC<StoryCardProps> = ({
   return (
     <div
       onClick={() => onSelect?.(novel)}
-      className="group relative bg-white dark:bg-slate-800 rounded-xl overflow-hidden shadow-[0_2px_12px_-2px_rgba(236,72,153,0.06)] dark:shadow-lg dark:shadow-black/40 hover:shadow-xl hover:shadow-pink-600/15 dark:hover:shadow-black/60 transition-all duration-300 flex flex-col cursor-pointer lg:hover:-translate-y-1 border border-pink-100/80 dark:border-pink-950/60"
+      className="group relative w-full min-w-0 bg-white dark:bg-slate-800 rounded-xl overflow-hidden shadow-[0_2px_12px_-2px_rgba(236,72,153,0.06)] dark:shadow-lg dark:shadow-black/40 hover:shadow-xl hover:shadow-pink-600/15 dark:hover:shadow-black/60 transition-all duration-300 flex flex-col cursor-pointer lg:hover:-translate-y-1 border border-pink-100/80 dark:border-pink-950/60 touch-manipulation"
     >
       {/* Ảnh bìa */}
       <div className="relative aspect-[2/3] w-full overflow-hidden bg-slate-900">
@@ -210,19 +210,23 @@ export const StoryCard: React.FC<StoryCardProps> = ({
         </div>
       </div>
 
-      {/* 3. Bố cục thân thẻ & Footer 1 dòng chuẩn PC & Mobile */}
-      <div className="p-1.5 sm:p-2.5 flex-1 flex flex-col justify-between bg-white dark:bg-slate-800 transition-colors">
-        <div>
+      {/* 3. Bố cục thân thẻ & Footer 1 dòng chuẩn PC & Mobile (2 cột thoáng, không tràn lề) */}
+      <div className="p-2 sm:p-2.5 flex-1 min-w-0 flex flex-col justify-between bg-white dark:bg-slate-800 transition-colors">
+        <div className="min-w-0">
           <h3
-            className="novel-card-title font-bold text-[10.5px] sm:text-xs text-slate-900 dark:text-white group-hover:text-pink-600 dark:group-hover:text-pink-400 transition-colors line-clamp-2 leading-tight"
+            className={`novel-card-title font-bold ${
+              variant === 'featured' ? 'text-[10.5px] sm:text-xs' : 'text-xs sm:text-[13px]'
+            } text-slate-900 dark:text-white group-hover:text-pink-600 dark:group-hover:text-pink-400 transition-colors line-clamp-2 leading-snug break-words`}
             title={novel.title}
           >
             {novel.title}
           </h3>
         </div>
 
-        <div className="mt-1.5 pt-1.5 border-t border-pink-100/70 dark:border-slate-700/60 flex justify-between items-center w-full gap-1">
-          {renderGenreBadge(mainGenre, shortSuffix)}
+        <div className="mt-1.5 pt-1.5 border-t border-pink-100/70 dark:border-slate-700/60 flex justify-between items-center w-full min-w-0 gap-1.5 overflow-hidden">
+          <div className="min-w-0 flex-1 overflow-hidden">
+            {renderGenreBadge(mainGenre, shortSuffix)}
+          </div>
           <span className="flex items-center gap-0.5 text-[10px] md:text-xs font-semibold text-pink-500 shrink-0 whitespace-nowrap">
             🌸 {novel.flowerCount || 0}
           </span>

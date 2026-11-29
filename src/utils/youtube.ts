@@ -102,3 +102,197 @@ export function buildYouTubeEmbedUrl(videoId: string): string {
 export function buildYouTubeShareUrl(videoId: string): string {
   return `https://www.youtube.com/watch?v=${encodeURIComponent(videoId.trim())}`;
 }
+
+export interface YouTubeEpisodeItem {
+  title: string;
+  url: string;
+}
+
+export interface ResolvedYouTubeEpisode extends YouTubeEpisodeItem {
+  videoId: string;
+}
+
+export interface YouTubeEpisodeDraft {
+  id: string;
+  title: string;
+  url: string;
+}
+
+export function createEmptyYouTubeDraft(index: number): YouTubeEpisodeDraft {
+  return {
+    id: `yt-ep-${Date.now()}-${Math.random().toString(36).slice(2, 7)}-${index}`,
+    title: `Tập ${index}`,
+    url: '',
+  };
+}
+
+/**
+ * Chuẩn hóa danh sách tập YouTube của truyện, giữ tương thích ngược 100% với truyện cũ
+ * chỉ lưu 1 link đơn (`youtubeUrl`, `youtubeLink`, `youtubeVideoId`).
+ */
+export function resolveNovelYouTubeEpisodes(novel: {
+  youtubeEpisodes?: Array<{ title?: string; url?: string }> | null;
+  youtubeUrl?: string | null;
+  youtubeLink?: string | null;
+  youtubeVideoId?: string | null;
+} | null | undefined): ResolvedYouTubeEpisode[] {
+  if (!novel) return [];
+
+  if (Array.isArray(novel.youtubeEpisodes) && novel.youtubeEpisodes.length > 0) {
+    const resolved: ResolvedYouTubeEpisode[] = [];
+    novel.youtubeEpisodes.forEach((ep) => {
+      const rawUrl = typeof ep?.url === 'string' ? ep.url.trim() : '';
+      if (!rawUrl) return;
+      const parsed = extractYouTubeVideoId(rawUrl);
+      if (!parsed.videoId) return;
+      const cleanTitle =
+        typeof ep?.title === 'string' && ep.title.trim()
+          ? ep.title.trim()
+          : `Tập ${resolved.length + 1}`;
+      resolved.push({
+        title: cleanTitle,
+        url: /^[a-zA-Z][a-zA-Z\d+\-.]*:\/\//.test(rawUrl)
+          ? rawUrl
+          : buildYouTubeShareUrl(parsed.videoId),
+        videoId: parsed.videoId,
+      });
+    });
+    if (resolved.length > 0) return resolved;
+  }
+
+  // Tương thích ngược với truyện cũ lưu 1 link đơn lẻ (youtubeUrl / youtubeLink / youtubeVideoId)
+  const legacyCandidates = [novel.youtubeUrl, novel.youtubeLink, novel.youtubeVideoId];
+  for (const candidate of legacyCandidates) {
+    if (typeof candidate === 'string' && candidate.trim()) {
+      const raw = candidate.trim();
+      const parsed = extractYouTubeVideoId(raw);
+      if (parsed.videoId) {
+        return [
+          {
+            title: 'Tập 1',
+            url: /^[a-zA-Z][a-zA-Z\d+\-.]*:\/\//.test(raw)
+              ? raw
+              : buildYouTubeShareUrl(parsed.videoId),
+            videoId: parsed.videoId,
+          },
+        ];
+      }
+    }
+  }
+
+  return [];
+}
+
+/**
+ * Chuyển dữ liệu truyện sang danh sách dòng nhập liệu trong form Thêm / Chỉnh sửa truyện.
+ */
+export function novelToYouTubeEpisodeDrafts(novel: {
+  youtubeEpisodes?: Array<{ title?: string; url?: string }> | null;
+  youtubeUrl?: string | null;
+  youtubeLink?: string | null;
+  youtubeVideoId?: string | null;
+} | null | undefined): YouTubeEpisodeDraft[] {
+  const resolved = resolveNovelYouTubeEpisodes(novel);
+  if (resolved.length > 0) {
+    return resolved.map((ep, idx) => ({
+      id: `yt-ep-init-${idx}-${ep.videoId}`,
+      title: ep.title || `Tập ${idx + 1}`,
+      url: ep.url,
+    }));
+  }
+  return [];
+}
+
+/**
+ * Tách nhiều dòng link YouTube dán nhanh thành các tập ("Tập 1", "Tập 2", ...).
+ * Hỗ trợ mỗi dòng là 1 URL thuần hoặc dạng "Tên tập | URL".
+ */
+export function parseBatchYouTubeLinks(
+  rawText: string,
+  startingEpisodeNumber: number = 1
+): {
+  drafts: YouTubeEpisodeDraft[];
+  invalidLines: string[];
+} {
+  const lines = (rawText || '')
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+
+  const drafts: YouTubeEpisodeDraft[] = [];
+  const invalidLines: string[] = [];
+
+  lines.forEach((line) => {
+    let customTitle = '';
+    let candidateUrl = line;
+
+    const pipeIdx = line.indexOf('|');
+    if (pipeIdx > 0) {
+      const left = line.slice(0, pipeIdx).trim();
+      const right = line.slice(pipeIdx + 1).trim();
+      if (right) {
+        customTitle = left;
+        candidateUrl = right;
+      }
+    }
+
+    const parsed = extractYouTubeVideoId(candidateUrl);
+    if (!parsed.videoId) {
+      invalidLines.push(line);
+      return;
+    }
+
+    const epNumber = startingEpisodeNumber + drafts.length;
+    drafts.push({
+      id: `yt-batch-${Date.now()}-${epNumber}-${Math.random().toString(36).slice(2, 6)}`,
+      title: customTitle || `Tập ${epNumber}`,
+      url: /^[a-zA-Z][a-zA-Z\d+\-.]*:\/\//.test(candidateUrl)
+        ? candidateUrl
+        : buildYouTubeShareUrl(parsed.videoId),
+    });
+  });
+
+  return { drafts, invalidLines };
+}
+
+/**
+ * Kiểm tra hợp lệ và chuẩn hóa danh sách tập YouTube trước khi lưu vào Firestore.
+ */
+export function validateAndSerializeYouTubeEpisodes(drafts: YouTubeEpisodeDraft[]): {
+  episodes: YouTubeEpisodeItem[];
+  firstVideoId: string;
+  error: string | null;
+} {
+  const episodes: YouTubeEpisodeItem[] = [];
+  let firstVideoId = '';
+
+  for (let i = 0; i < (drafts || []).length; i++) {
+    const row = drafts[i];
+    const rawUrl = (row?.url || '').trim();
+    if (!rawUrl) continue;
+
+    const parsed = extractYouTubeVideoId(rawUrl);
+    if (!parsed.videoId) {
+      const label = (row?.title || '').trim() || `Tập ${i + 1}`;
+      return {
+        episodes: [],
+        firstVideoId: '',
+        error: `${label}: ${parsed.error || 'Link YouTube không hợp lệ.'}`,
+      };
+    }
+
+    if (!firstVideoId) {
+      firstVideoId = parsed.videoId;
+    }
+
+    episodes.push({
+      title: (row?.title || '').trim() || `Tập ${episodes.length + 1}`,
+      url: /^[a-zA-Z][a-zA-Z\d+\-.]*:\/\//.test(rawUrl)
+        ? rawUrl
+        : buildYouTubeShareUrl(parsed.videoId),
+    });
+  }
+
+  return { episodes, firstVideoId, error: null };
+}
+

@@ -1,7 +1,8 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { Novel, UserProfile } from '../types';
 import { doesNovelBelongToUser } from '../utils/rulesAndVoices';
-import { auth } from '../firebase/config';
+import { auth, db } from '../firebase/config';
+import { doc, getDoc } from 'firebase/firestore';
 import { fetchUserOwnedNovelsFromFirestore } from '../firebase/services';
 import {
   Search,
@@ -39,7 +40,7 @@ interface MyNovelsModalProps {
   }) => Promise<void> | void;
 }
 
-const ITEMS_PER_PAGE = 20;
+const ITEMS_PER_PAGE = 25;
 
 export const MyNovelsModal: React.FC<MyNovelsModalProps> = ({
   isOpen,
@@ -63,8 +64,11 @@ export const MyNovelsModal: React.FC<MyNovelsModalProps> = ({
   const [confirmDeleteNovel, setConfirmDeleteNovel] = useState<Novel | null>(null);
   const [fallbackOwnedNovels, setFallbackOwnedNovels] = useState<Novel[]>([]);
   const [isLoadingFallback, setIsLoadingFallback] = useState(false);
+  const [profileExtraNames, setProfileExtraNames] = useState<string[]>([]);
   const [lockingFlagKeys, setLockingFlagKeys] = useState<Set<string>>(new Set());
   const lockingFlagKeysRef = useRef<Set<string>>(new Set());
+  const fetchedProfileUidRef = useRef<string | null>(null);
+  const hasFetchedOwnedFallbackRef = useRef<string | null>(null);
   const [localFlags, setLocalFlags] = useState<{
     [novelId: string]: {
       isSensitive?: boolean;
@@ -75,27 +79,83 @@ export const MyNovelsModal: React.FC<MyNovelsModalProps> = ({
 
   const fbUid = auth.currentUser?.uid;
   const fbEmail = auth.currentUser?.email;
+  const fbDisplayName = auth.currentUser?.displayName;
 
-  // Khớp bộ lọc trên danh sách novels đã có sẵn trong RAM (0 Firestore Reads)
-  const matchedFromProps = useMemo(() => {
-    const safeList = Array.isArray(novels) ? novels : [];
-    return safeList.filter((n) => doesNovelBelongToUser(n, user, fbUid, fbEmail));
-  }, [novels, user, fbUid, fbEmail]);
+  const extraNameCandidates = useMemo(
+    () =>
+      Array.from(
+        new Set(
+          [fbDisplayName, ...profileExtraNames].filter(
+            (v): v is string => typeof v === 'string' && v.trim().length > 0
+          )
+        )
+      ),
+    [fbDisplayName, profileExtraNames]
+  );
 
-  // Truy vấn dự phòng (session-cached) CHỈ khi danh sách props chưa tìm thấy truyện của user
+  // Đọc đúng 1 lần tên hồ sơ từ collection `users` nếu chưa có (chống lặp vô hạn bằng ref)
   useEffect(() => {
     if (!isOpen) return;
-    if (matchedFromProps.length > 0) return;
+    const targetUid =
+      (fbUid && fbUid !== 'guest' ? fbUid : '') ||
+      (user?.id && user.id !== 'guest' ? user.id : '');
+    if (!targetUid || fetchedProfileUidRef.current === targetUid) return;
+    fetchedProfileUidRef.current = targetUid;
+
+    let active = true;
+    getDoc(doc(db, 'users', targetUid))
+      .then((snap) => {
+        if (!active || !snap.exists()) return;
+        const data = snap.data() as any;
+        const foundNames = [
+          data?.displayName,
+          data?.name,
+          data?.penName,
+          data?.teamName,
+        ].filter((v): v is string => typeof v === 'string' && v.trim().length > 0);
+        if (foundNames.length > 0) {
+          setProfileExtraNames(foundNames);
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      active = false;
+    };
+  }, [isOpen, fbUid, user?.id]);
+
+  // Lọc TRƯỚC trên toàn bộ danh sách metadata truyện dùng chung (0 Firestore Reads)
+  const matchedFromProps = useMemo(() => {
+    const safeList = Array.isArray(novels) ? novels : [];
+    return safeList.filter((n) =>
+      doesNovelBelongToUser(n, user, fbUid, fbEmail, extraNameCandidates)
+    );
+  }, [novels, user, fbUid, fbEmail, extraNameCandidates]);
+
+  // Truy vấn dự phòng (khóa ref đúng 1 lần/phiên tài khoản, không lặp, không onSnapshot)
+  useEffect(() => {
+    if (!isOpen) return;
+    const safePropsCount = Array.isArray(novels) ? novels.length : 0;
+    // Nếu kho metadata chung đã tải đầy đủ (> 0) và đã có truyện khớp thì không cần đọc thêm
+    if (safePropsCount > 0 && matchedFromProps.length > 0) return;
 
     const uidList = [user?.id, fbUid].filter((v): v is string => Boolean(v && v !== 'guest'));
     const emailList = [user?.email, fbEmail].filter((v): v is string => Boolean(v && v.trim()));
-    if (uidList.length === 0 && emailList.length === 0) return;
+    const nameList = [user?.displayName, ...extraNameCandidates].filter(
+      (v): v is string => Boolean(v && v.trim())
+    );
+    if (uidList.length === 0 && emailList.length === 0 && nameList.length === 0) return;
+
+    const fetchKey = `${uidList.join('|')}::${emailList.join('|')}::${nameList.join('|')}`;
+    if (hasFetchedOwnedFallbackRef.current === fetchKey) return;
+    hasFetchedOwnedFallbackRef.current = fetchKey;
 
     let active = true;
     setIsLoadingFallback(true);
     fetchUserOwnedNovelsFromFirestore({
       userIds: uidList,
       emails: emailList,
+      names: nameList,
     })
       .then((list) => {
         if (active && Array.isArray(list) && list.length > 0) {
@@ -110,19 +170,29 @@ export const MyNovelsModal: React.FC<MyNovelsModalProps> = ({
     return () => {
       active = false;
     };
-  }, [isOpen, matchedFromProps.length, user?.id, user?.email, fbUid, fbEmail]);
+  }, [isOpen, novels, matchedFromProps.length, user?.id, user?.email, user?.displayName, fbUid, fbEmail, extraNameCandidates]);
 
-  // Gộp không trùng lặp
+  // Hợp nhất không trùng lặp tất cả truyện thuộc tài khoản, sắp xếp mới cập nhật trước khi phân trang (25 bộ/trang)
   const userNovels = useMemo(() => {
-    if (matchedFromProps.length > 0) return matchedFromProps;
     const byId = new Map<string, Novel>();
+    for (const n of matchedFromProps) {
+      if (n?.id) byId.set(n.id, n);
+    }
     for (const n of fallbackOwnedNovels) {
-      if (n?.id && doesNovelBelongToUser(n, user, fbUid, fbEmail)) {
+      if (
+        n?.id &&
+        !byId.has(n.id) &&
+        doesNovelBelongToUser(n, user, fbUid, fbEmail, extraNameCandidates)
+      ) {
         byId.set(n.id, n);
       }
     }
-    return Array.from(byId.values());
-  }, [matchedFromProps, fallbackOwnedNovels, user, fbUid, fbEmail]);
+    return Array.from(byId.values()).sort(
+      (a, b) =>
+        Number(b.updatedAt || b.lastChapterUpdatedAt || b.createdAt || 0) -
+        Number(a.updatedAt || a.lastChapterUpdatedAt || a.createdAt || 0)
+    );
+  }, [matchedFromProps, fallbackOwnedNovels, user, fbUid, fbEmail, extraNameCandidates]);
 
   const filteredNovels = useMemo(() => {
     if (!searchTerm.trim()) return userNovels;
@@ -316,20 +386,21 @@ export const MyNovelsModal: React.FC<MyNovelsModalProps> = ({
                 return (
                   <div
                     key={novel.id}
-                    className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 shadow-xs space-y-3.5"
+                    className="w-full min-w-0 max-w-full overflow-hidden rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3.5 sm:p-4 shadow-xs space-y-3.5"
                   >
                     {/* Header Row: Cover + Info */}
-                    <div className="flex items-start gap-3">
+                    <div className="flex items-start gap-3 min-w-0">
                       <img
-                        src={novel.coverImage || 'https://images.unsplash.com/photo-1544716278-ca5e3f4abd8c?auto=format&fit=crop&w=200&q=80'}
+                        src={novel.coverImage || ''}
                         alt={novel.title}
-                        className="w-16 h-24 object-cover rounded-xl shadow-xs border border-slate-200 dark:border-slate-700 shrink-0"
+                        referrerPolicy="no-referrer"
+                        className="w-16 h-24 object-cover rounded-xl shadow-xs border border-slate-200 dark:border-slate-700 shrink-0 bg-slate-100 dark:bg-slate-800"
                         onError={(e) => {
-                          (e.target as HTMLImageElement).src = 'https://images.unsplash.com/photo-1544716278-ca5e3f4abd8c?auto=format&fit=crop&w=200&q=80';
+                          (e.currentTarget as HTMLImageElement).style.visibility = 'hidden';
                         }}
                       />
                       <div className="min-w-0 flex-1 space-y-1.5">
-                        <h3 className="font-bold text-slate-900 dark:text-white text-sm leading-snug line-clamp-2">
+                        <h3 className="font-bold text-slate-900 dark:text-white text-sm leading-snug line-clamp-2 break-words">
                           {novel.title}
                         </h3>
                         <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-500 dark:text-slate-400">

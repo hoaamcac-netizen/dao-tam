@@ -40,6 +40,11 @@ export interface Chapter {
   audioCache?: Record<string, Record<string, string>>;
 }
 
+export interface YouTubeEpisode {
+  title: string;
+  url: string;
+}
+
 export interface Novel {
   id: string;
   title: string;
@@ -69,10 +74,15 @@ export interface Novel {
   authorId?: string;
   authorEmail?: string;
   authorName?: string;
+  teamName?: string;
+  email?: string;
   isHot?: boolean;
   isOriginal?: boolean; // Đánh dấu truyện tự sáng tác chính chủ
   isShortStory?: boolean; // Đánh dấu truyện ngắn / đoản văn (thuộc tính Format bổ sung)
-  youtubeVideoId?: string; // Video ID YouTube cho Truyện Ngắn
+  youtubeVideoId?: string; // Video ID YouTube (tập 1 / legacy)
+  youtubeUrl?: string; // Link YouTube đơn lẻ cũ (tương thích ngược)
+  youtubeLink?: string; // Link YouTube đơn lẻ cũ (tương thích ngược)
+  youtubeEpisodes?: YouTubeEpisode[]; // Danh sách nhiều tập YouTube lưu trực tiếp trong document truyện
   isYoutubeVipLocked?: boolean; // Công tắc khóa VIP Audio YouTube (mặc định TẮT / false = miễn phí)
   isSensitive?: boolean; // Truyện có sử dụng một số từ ngữ nhạy cảm (bạo lực, kích thích,...)
   isExclusive?: boolean; // Đăng độc quyền tại Đạo Tâm (hưởng 90% doanh thu cho Editor, 95% cho Tác giả)
@@ -121,8 +131,14 @@ export interface NovelSubmission {
   royaltyRate?: number; // 95% cho tác giả, 90% cho editor độc quyền, 70% cho không độc quyền
   mainCategory: MainCategory;
   isShortStory?: boolean; // Đánh dấu truyện ngắn / đoản văn (thuộc tính Format bổ sung)
-  youtubeVideoId?: string; // Video ID YouTube cho Truyện Ngắn
+  youtubeVideoId?: string; // Video ID YouTube (tập 1 / legacy)
+  youtubeUrl?: string;
+  youtubeLink?: string;
+  youtubeEpisodes?: YouTubeEpisode[]; // Danh sách nhiều tập YouTube
   isYoutubeVipLocked?: boolean; // Công tắc khóa VIP Audio YouTube
+  uploaderId?: string;
+  uploaderName?: string;
+  uploaderEmail?: string;
   categories: string[];
   description: string;
   coverImage: string;

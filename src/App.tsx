@@ -179,6 +179,7 @@ import {
   makeChapterCacheKey,
   makeChapterCacheTsKey,
   clearNovelsStorageCache,
+  consumeReloadCacheReset,
 } from './utils/safeStorage';
 import { 
   checkHasActiveBanNotice, 
@@ -231,26 +232,23 @@ function DaoTamApp() {
   const [isCategoriesLoading, setIsCategoriesLoading] = useState(true);
   const [categoriesError, setCategoriesError] = useState<string | null>(null);
 
-  // Dynamic Novels State: Chỉ khởi tạo từ cache hợp lệ, tuyệt đối không dùng truyện mẫu
+  // Dynamic Novels State: Xóa cache cũ nếu vừa bấm F5/kéo làm mới, chỉ khởi tạo từ cache còn hạn 2.5 phút (không theo userId)
   const [novels, setNovels] = useState<Novel[]>(() => {
     try {
-      const stored = safeGetItem('dao_tam_novels');
-      if (stored) {
-        const parsed = JSON.parse(stored);
-        if (Array.isArray(parsed) && parsed.length > 0) {
-          const valid = parsed.filter(
-            (n: any) =>
-              n &&
-              typeof n.id === 'string' &&
-              n.id.trim().length > 0 &&
-              typeof n.title === 'string' &&
-              n.title.trim().length > 0 &&
-              !n.isDummy &&
-              !/^Bộ truyện #/i.test(n.title.trim())
-          );
-          if (valid.length > 0) return valid;
-        }
-        clearNovelsStorageCache();
+      consumeReloadCacheReset();
+      const fresh = getCachedNovelsIfFresh();
+      if (Array.isArray(fresh) && fresh.length > 0) {
+        const valid = fresh.filter(
+          (n: any) =>
+            n &&
+            typeof n.id === 'string' &&
+            n.id.trim().length > 0 &&
+            typeof n.title === 'string' &&
+            n.title.trim().length > 0 &&
+            !n.isDummy &&
+            !/^Bộ truyện #/i.test(n.title.trim())
+        );
+        if (valid.length > 0) return valid;
       }
     } catch {
       clearNovelsStorageCache();
@@ -258,9 +256,11 @@ function DaoTamApp() {
     return [];
   });
   const deletingNovelIdsRef = useRef<Set<string>>(new Set());
+  const isFetchingNovelsRef = useRef<boolean>(false);
+  const hasInitialNovelsFetchRef = useRef<boolean>(false);
   const [isNovelsLoading, setIsNovelsLoading] = useState(false);
   const [novelsError, setNovelsError] = useState<string | null>(null);
-  // Phân trang danh sách truyện (25 bộ/trang trên desktop 5 cột, 27 bộ/trang trên mobile 3 cột)
+  // Phân trang danh sách truyện (25 bộ/trang trên desktop 5 cột, 24 bộ/trang trên mobile 2 cột)
   const [currentNovelPage, setCurrentNovelPage] = useState<number>(1);
   const [isMobileViewport, setIsMobileViewport] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.innerWidth < 768 : false
@@ -711,9 +711,16 @@ function DaoTamApp() {
     };
   }, [activeUser?.id, activeUser?.isLoggedIn, isChatWidgetOpen]);
 
-  // Hàm đọc danh sách truyện (ưu tiên bộ nhớ đệm 10 phút để F5 tốn 0 Reads; forceRefresh=true khi Admin bấm Tải lại)
+  // Hàm đọc danh sách truyện (cùng 1 truy vấn + cùng 1 cache 2.5 phút cho mọi người dùng, có cờ khóa chống gọi đúp/lặp vô hạn)
   const reloadNovels = useCallback(async (forceRefresh: boolean = false) => {
-    if (!forceRefresh) {
+    if (isFetchingNovelsRef.current) {
+      return;
+    }
+
+    if (forceRefresh) {
+      clearNovelsStorageCache();
+    } else {
+      consumeReloadCacheReset();
       const cachedFresh = getCachedNovelsIfFresh();
       if (Array.isArray(cachedFresh) && cachedFresh.length > 0) {
         const filteredCached = cachedFresh.filter(
@@ -734,6 +741,7 @@ function DaoTamApp() {
       }
     }
 
+    isFetchingNovelsRef.current = true;
     setIsNovelsLoading(true);
     setNovelsError(null);
     try {
@@ -749,10 +757,8 @@ function DaoTamApp() {
       );
 
       if (filteredLive.length > 0) {
-        setNovels(() => {
-          saveNovelsToStorage(filteredLive);
-          return filteredLive;
-        });
+        saveNovelsToStorage(filteredLive);
+        setNovels(filteredLive);
 
         setSelectedNovel((curr) => {
           if (!curr) return null;
@@ -787,12 +793,16 @@ function DaoTamApp() {
       });
       setNovelsError('Không thể tải danh sách truyện lúc này, vui lòng thử lại');
     } finally {
+      isFetchingNovelsRef.current = false;
       setIsNovelsLoading(false);
     }
   }, []);
 
-  // Fetch novels & categories 1 lần khi mở trang (tôn trọng cache 10 phút, KHÔNG dùng onSnapshot toàn cục)
+  // Fetch novels & categories đúng 1 lần khi mở trang (chống tuyệt đối vòng lặp, KHÔNG dùng onSnapshot toàn cục)
   useEffect(() => {
+    if (hasInitialNovelsFetchRef.current) return;
+    hasInitialNovelsFetchRef.current = true;
+
     let isMounted = true;
 
     reloadNovels(false);
@@ -926,9 +936,7 @@ function DaoTamApp() {
     };
   }, [user?.role, user?.id, user?.email, isAuthLoading]);
 
-  useEffect(() => {
-    saveNovelsToStorage(novels);
-  }, [novels]);
+  // Lưu ý: KHÔNG gọi saveNovelsToStorage(novels) trong useEffect([novels]) để không làm mới TTL cache ngoài ý muốn hoặc gây vòng lặp
 
   // Persist dynamic genres
   useEffect(() => {
@@ -1205,9 +1213,13 @@ function DaoTamApp() {
       saveNovelsToStorage(updated);
       return updated;
     });
-    await updateNovelMetadataInFirestore(novelId, partialFlags).catch((err) =>
-      console.warn('Lỗi lưu cờ truyện vào Firestore:', err)
-    );
+    await updateNovelMetadataInFirestore(novelId, partialFlags)
+      .then(() => {
+        clearNovelsStorageCache();
+      })
+      .catch((err) =>
+        console.warn('Lỗi lưu cờ truyện vào Firestore:', err)
+      );
   };
 
   // Reading Progress auto-save: Lưu 100% trên localStorage thiết bị (0 Firestore writes khi đọc/lướt chương)
@@ -2014,6 +2026,7 @@ function DaoTamApp() {
         setBatchProgress((prev) => (prev ? { ...prev, saved, total } : null));
         if (onProgress) onProgress(saved, total);
       });
+      clearNovelsStorageCache();
       setBatchProgress(null);
       showGlobalBanner(`🎉 Đã tải lên và lưu thành công ${safeNewChapters?.length || 0} chương mới vào "${updatedNovelTarget.title}"!`, 'success');
     } catch (err: any) {
@@ -2095,15 +2108,36 @@ function DaoTamApp() {
 
   // Direct Publish novel by Author / Admin handler: Ghi thẳng vào collection novels bằng WriteBatch
   const handleDirectPublishNovel = async (newNovel: Novel) => {
-    const resolvedUid = newNovel.uploaderId || newNovel.authorId || newNovel.submittedBy?.userId || activeUser.id;
-    const resolvedEmail = newNovel.uploaderEmail || newNovel.authorEmail || newNovel.submittedBy?.userEmail || activeUser.email || '';
-    const resolvedName = getNovelUploaderName(newNovel) !== 'Người đăng truyện'
-      ? getNovelUploaderName(newNovel)
-      : (activeUser.displayName || newNovel.author || 'Người đăng truyện');
+    const resolvedUid =
+      newNovel.uploaderId ||
+      newNovel.authorId ||
+      newNovel.submittedBy?.userId ||
+      (auth.currentUser?.uid && auth.currentUser.uid !== 'guest' ? auth.currentUser.uid : '') ||
+      activeUser.id;
+    const resolvedEmail =
+      newNovel.uploaderEmail ||
+      newNovel.authorEmail ||
+      newNovel.submittedBy?.userEmail ||
+      auth.currentUser?.email ||
+      activeUser.email ||
+      '';
+    const accountDisplayName =
+      (activeUser?.displayName && activeUser.displayName !== 'Khách Độc Truyện'
+        ? activeUser.displayName.trim()
+        : '') ||
+      (auth.currentUser?.displayName ? auth.currentUser.displayName.trim() : '');
+    const resolvedName =
+      newNovel.uploaderName ||
+      accountDisplayName ||
+      (getNovelUploaderName(newNovel) !== 'Người đăng truyện'
+        ? getNovelUploaderName(newNovel)
+        : '') ||
+      newNovel.author ||
+      'Người đăng truyện';
 
-    newNovel.uploaderId = newNovel.uploaderId || resolvedUid;
-    newNovel.uploaderName = newNovel.uploaderName || resolvedName;
-    newNovel.uploaderEmail = newNovel.uploaderEmail || resolvedEmail;
+    newNovel.uploaderId = resolvedUid;
+    newNovel.uploaderName = resolvedName;
+    newNovel.uploaderEmail = resolvedEmail;
     newNovel.creatorId = newNovel.creatorId || resolvedUid;
     newNovel.creatorName = newNovel.creatorName || resolvedName;
     newNovel.creatorEmail = newNovel.creatorEmail || resolvedEmail;
@@ -2120,6 +2154,7 @@ function DaoTamApp() {
         await saveNovelToFirestore(newNovel, { syncChapters: false });
       }
       invalidateUserOwnedNovelsCache();
+      clearNovelsStorageCache();
       // Bắn thông báo cho độc giả đang theo dõi tác giả / nhà đăng truyện
       notifyFollowersOfNewNovel(newNovel.author, newNovel.title, newNovel.id, {
         creatorId: resolvedUid,
@@ -2196,9 +2231,22 @@ function DaoTamApp() {
         };
       });
 
-      const uploaderUid = sub.submittedBy?.userId || '';
-      const uploaderEmailVal = sub.submittedBy?.userEmail || '';
-      const uploaderDisplayName = sub.editor || sub.submittedBy?.userName || sub.author || 'Người đăng truyện';
+      const uploaderUid = sub.uploaderId || sub.submittedBy?.userId || '';
+      const uploaderEmailVal = sub.uploaderEmail || sub.submittedBy?.userEmail || '';
+      const uploaderDisplayName =
+        sub.uploaderName || sub.submittedBy?.userName || sub.editor || sub.author || 'Người đăng truyện';
+      const approvedYoutubeEpisodes = Array.isArray(sub.youtubeEpisodes)
+        ? sub.youtubeEpisodes
+            .filter((ep) => ep && typeof ep.url === 'string' && ep.url.trim())
+            .map((ep, idx) => ({
+              title: typeof ep.title === 'string' && ep.title.trim() ? ep.title.trim() : `Tập ${idx + 1}`,
+              url: ep.url.trim(),
+            }))
+        : [];
+      const hasAnyApprovedYoutube =
+        approvedYoutubeEpisodes.length > 0 ||
+        Boolean(typeof sub.youtubeVideoId === 'string' && sub.youtubeVideoId.trim()) ||
+        Boolean(typeof sub.youtubeUrl === 'string' && sub.youtubeUrl.trim());
 
       const approvedNovel: Novel = {
         id: novelId,
@@ -2213,11 +2261,13 @@ function DaoTamApp() {
         mainCategory: sub.mainCategory,
         isOriginal: sub.mainCategory === 'truyen-sang-tac',
         isShortStory: Boolean(sub.isShortStory),
+        youtubeEpisodes: approvedYoutubeEpisodes,
         youtubeVideoId:
-          sub.isShortStory && typeof sub.youtubeVideoId === 'string'
-            ? sub.youtubeVideoId.trim()
-            : '',
-        isYoutubeVipLocked: Boolean(sub.isShortStory && sub.isYoutubeVipLocked),
+          typeof sub.youtubeVideoId === 'string' ? sub.youtubeVideoId.trim() : '',
+        youtubeUrl:
+          approvedYoutubeEpisodes[0]?.url ||
+          (typeof sub.youtubeUrl === 'string' ? sub.youtubeUrl.trim() : ''),
+        isYoutubeVipLocked: Boolean(hasAnyApprovedYoutube && sub.isYoutubeVipLocked),
         status: 'Đang ra',
         publishStatus: 'published',
         isHot: true,
@@ -2253,6 +2303,7 @@ function DaoTamApp() {
       // Batch Write cho luật 5 chương: gom 1 thao tác ghi truyện, 5 thao tác ghi chương và cập nhật submission vào chung 1 luồng WriteBatch
       await saveNovelWithInitialChaptersBatch(approvedNovel, approvedChapters, submissionId);
       invalidateUserOwnedNovelsCache();
+      clearNovelsStorageCache();
 
       // Gửi thông báo cho tất cả độc giả đang theo dõi tác giả / nhà đăng truyện
       notifyFollowersOfNewNovel(sub.author, sub.title, approvedNovel.id, {
@@ -2396,6 +2447,7 @@ function DaoTamApp() {
 
     try {
       await toggleHideNovelInFirestore(novelId, nextHiddenState);
+      clearNovelsStorageCache();
       showGlobalBanner(
         nextHiddenState 
           ? `Đã ẩn truyện "${novelTitle}" khỏi trang chủ thành công!` 
@@ -2432,6 +2484,7 @@ function DaoTamApp() {
         totalChapters: targetNovel?.totalChapters,
       });
       invalidateUserOwnedNovelsCache();
+      clearNovelsStorageCache();
       showGlobalBanner(`Đã xóa vĩnh viễn "${novelTitle}" và toàn bộ dữ liệu chương thành công!`, 'success');
       setTimeout(() => {
         deletingNovelIdsRef.current.delete(novelId);
@@ -2690,6 +2743,7 @@ function DaoTamApp() {
         safeSetItem(makeChapterCacheTsKey(novelId, newChapter.id), tsStr);
       }
       await addSingleChapterToFirestore(novelId, newChapter, updatedNovelTarget);
+      clearNovelsStorageCache();
     } catch (err) {
       console.warn('Could not sync novel and new chapter:', err);
     }
@@ -3259,8 +3313,75 @@ function DaoTamApp() {
 
   // Lưu thông tin & danh sách chương sau khi Admin / Tác giả chỉnh sửa
   const handleSaveEditedNovel = async (updatedNovel: Novel) => {
+    const fbUid = auth.currentUser?.uid;
+    const fbEmail = auth.currentUser?.email;
+    const fbName = auth.currentUser?.displayName;
+    const currentAccountUid =
+      (fbUid && fbUid !== 'guest' ? fbUid.trim() : '') ||
+      (activeUser?.id && activeUser.id !== 'guest' ? activeUser.id.trim() : '');
+    const currentAccountEmail = (fbEmail || activeUser?.email || '').trim();
+    const currentAccountName =
+      (activeUser?.displayName && activeUser.displayName !== 'Khách Độc Truyện'
+        ? activeUser.displayName.trim()
+        : '') ||
+      (fbName ? fbName.trim() : '') ||
+      updatedNovel.uploaderName ||
+      updatedNovel.editor ||
+      updatedNovel.author ||
+      'Người đăng truyện';
+
+    const isAdminActor = checkIsAdmin(activeUser?.email) || checkIsAdmin(fbEmail);
+    const isCurrentOwner = doesNovelBelongToUser(
+      updatedNovel,
+      activeUser,
+      fbUid,
+      fbEmail,
+      [fbName]
+    );
+
+    const existingOwnerUid =
+      updatedNovel.uploaderId ||
+      updatedNovel.creatorId ||
+      updatedNovel.userId ||
+      updatedNovel.authorId ||
+      updatedNovel.createdBy ||
+      updatedNovel.submittedBy?.userId ||
+      '';
+    const existingOwnerEmail =
+      updatedNovel.uploaderEmail ||
+      updatedNovel.creatorEmail ||
+      updatedNovel.authorEmail ||
+      updatedNovel.submittedBy?.userEmail ||
+      updatedNovel.email ||
+      '';
+    const existingOwnerName =
+      updatedNovel.uploaderName ||
+      updatedNovel.posterName ||
+      updatedNovel.creatorName ||
+      updatedNovel.teamName ||
+      updatedNovel.submittedBy?.userName ||
+      updatedNovel.editor ||
+      updatedNovel.author ||
+      '';
+
+    const shouldSyncWithCurrentAccount =
+      !isAdminActor || isCurrentOwner || (!existingOwnerUid && !existingOwnerEmail);
+
+    const finalUploaderId = shouldSyncWithCurrentAccount
+      ? currentAccountUid || existingOwnerUid
+      : existingOwnerUid || currentAccountUid;
+    const finalUploaderEmail = shouldSyncWithCurrentAccount
+      ? currentAccountEmail || existingOwnerEmail
+      : existingOwnerEmail || currentAccountEmail;
+    const finalUploaderName = shouldSyncWithCurrentAccount
+      ? currentAccountName
+      : existingOwnerName || currentAccountName;
+
     const sanitizedNovel: Novel = {
       ...updatedNovel,
+      uploaderId: finalUploaderId,
+      uploaderEmail: finalUploaderEmail,
+      uploaderName: finalUploaderName,
       chapters: Array.isArray(updatedNovel.chapters)
         ? (updatedNovel.chapters || []).map((c) => ({ ...c, content: '' }))
         : (updatedNovel.chapters || []),
@@ -3275,6 +3396,8 @@ function DaoTamApp() {
     }
     try {
       await saveNovelToFirestore(sanitizedNovel, { syncChapters: false });
+      invalidateUserOwnedNovelsCache();
+      clearNovelsStorageCache();
       showGlobalBanner(`Đã lưu thay đổi cho bộ truyện "${sanitizedNovel.title}" thành công!`, 'success');
     } catch (err: any) {
       console.error('Could not save edited novel to Firestore:', err);
@@ -3531,49 +3654,33 @@ function DaoTamApp() {
     } catch {}
   };
 
-  // Đồng bộ ngay cấu hình YouTube Truyện Ngắn khi Admin cập nhật (0 Reads phát sinh)
+  // Đồng bộ ngay cấu hình YouTube nhiều tập khi Admin cập nhật (0 Reads phát sinh)
   const handleUpdateNovelYoutubeSettings = (
     novelId: string,
     payload: {
       isShortStory: boolean;
       youtubeVideoId: string;
+      youtubeUrl?: string;
+      youtubeEpisodes: Array<{ title: string; url: string }>;
       isYoutubeVipLocked: boolean;
     }
   ) => {
+    const patch = {
+      isShortStory: payload.isShortStory,
+      youtubeVideoId: payload.youtubeVideoId,
+      youtubeUrl: payload.youtubeUrl || '',
+      youtubeLink: payload.youtubeUrl || '',
+      youtubeEpisodes: payload.youtubeEpisodes || [],
+      isYoutubeVipLocked: payload.isYoutubeVipLocked,
+    };
     setNovels((prev) => {
-      const next = (prev || []).map((n) =>
-        n.id === novelId
-          ? {
-              ...n,
-              isShortStory: payload.isShortStory,
-              youtubeVideoId: payload.youtubeVideoId,
-              isYoutubeVipLocked: payload.isYoutubeVipLocked,
-            }
-          : n
-      );
+      const next = (prev || []).map((n) => (n.id === novelId ? { ...n, ...patch } : n));
       saveNovelsToStorage(next);
       return next;
     });
-    setSelectedNovel((prev) =>
-      prev && prev.id === novelId
-        ? {
-            ...prev,
-            isShortStory: payload.isShortStory,
-            youtubeVideoId: payload.youtubeVideoId,
-            isYoutubeVipLocked: payload.isYoutubeVipLocked,
-          }
-        : prev
-    );
-    setEditingNovel((prev) =>
-      prev && prev.id === novelId
-        ? {
-            ...prev,
-            isShortStory: payload.isShortStory,
-            youtubeVideoId: payload.youtubeVideoId,
-            isYoutubeVipLocked: payload.isYoutubeVipLocked,
-          }
-        : prev
-    );
+    clearNovelsStorageCache();
+    setSelectedNovel((prev) => (prev && prev.id === novelId ? { ...prev, ...patch } : prev));
+    setEditingNovel((prev) => (prev && prev.id === novelId ? { ...prev, ...patch } : prev));
   };
 
   // Cập nhật ngay 2 trường đếm mp3NamMinhCount & mp3HangNgaCount trên state danh sách (0 Reads phát sinh)
@@ -3982,27 +4089,35 @@ function DaoTamApp() {
       list = list.filter((novel) => novel.isShortStory === true);
     }
 
-    // 4. Tab filter & sorting (JavaScript phía client để không bỏ sót truyện cũ thiếu timestamp):
-    const getSortTime = (n: Novel) => n.updatedAt || n.createdAt || n.lastChapterUpdatedAt || 0;
+    // 4. Quy tắc sắp xếp ĐỒNG NHẤT cho mọi tài khoản (Admin, thành viên, khách):
+    const getSortTime = (n: Novel) => Number(n.updatedAt || n.lastChapterUpdatedAt || n.createdAt || 0);
+    const compareByLatestUpdated = (a: Novel, b: Novel) => {
+      const timeDiff = getSortTime(b) - getSortTime(a);
+      if (timeDiff !== 0) return timeDiff;
+      const chapDiff = Number(b.lastChapterUpdatedAt || b.createdAt || 0) - Number(a.lastChapterUpdatedAt || a.createdAt || 0);
+      if (chapDiff !== 0) return chapDiff;
+      return String(a.id || '').localeCompare(String(b.id || ''));
+    };
+
     if (currentTab === 'completed') {
       list = list
         .filter((n) => n.status === 'Hoàn thành' || n.status === 'Full')
-        .sort((a, b) => getSortTime(b) - getSortTime(a));
+        .sort(compareByLatestUpdated);
     } else if (currentTab === 'latest') {
-      list = list.sort((a, b) => getSortTime(b) - getSortTime(a));
+      list = list.sort(compareByLatestUpdated);
     } else if (currentTab === 'home') {
       list = list.sort((a, b) => {
-        const viewDiff = (b.views || 0) - (a.views || 0);
+        const viewDiff = Number(b.views || 0) - Number(a.views || 0);
         if (viewDiff !== 0) return viewDiff;
-        return getSortTime(b) - getSortTime(a);
+        return compareByLatestUpdated(a, b);
       });
     }
 
     return list;
-  }, [novels, selectedMainCategory, selectedGenre, searchQuery, currentTab, isShortStoryMode, user?.role]);
+  }, [novels, selectedMainCategory, selectedGenre, searchQuery, currentTab, isShortStoryMode]);
 
-  // Phân trang tự động theo màn hình: Desktop 5 cột -> 25 truyện/trang; Mobile 3 cột -> 27 truyện/trang
-  const NOVELS_PER_PAGE = isMobileViewport ? 27 : 25;
+  // Phân trang tự động theo màn hình: Desktop 5 cột -> 25 truyện/trang; Mobile 2 cột -> 24 truyện/trang
+  const NOVELS_PER_PAGE = isMobileViewport ? 24 : 25;
   const totalNovelPages = Math.max(1, Math.ceil((filteredAndSortedNovels?.length || 0) / NOVELS_PER_PAGE));
   const safeCurrentNovelPage = Math.min(currentNovelPage, totalNovelPages);
   const paginatedNovels = useMemo(() => {
@@ -4832,8 +4947,8 @@ function DaoTamApp() {
                   </div>
                 ) : (
                   <>
-                    {/* Lưới truyện khít màn hình: Mobile 3 cột (27 truyện/trang), Desktop 5 cột (25 truyện/trang) */}
-                    <div className="grid grid-cols-3 md:grid-cols-5 gap-2 sm:gap-4">
+                    {/* Lưới truyện khít màn hình: Mobile 2 cột đều nhau (24 truyện/trang), Desktop 5 cột (25 truyện/trang) */}
+                    <div className="grid grid-cols-2 md:grid-cols-5 gap-3 sm:gap-4">
                       {(paginatedNovels || []).map((novel) => (
                         <NovelCard
                           key={novel.id}
@@ -5335,20 +5450,32 @@ function DaoTamApp() {
 
       {/* Global Toast Notification Banner */}
       {globalBanner && (
-        <div className="fixed top-6 left-1/2 -translate-x-1/2 z-[9999] max-w-lg w-[92vw] px-4 py-3.5 rounded-2xl shadow-2xl flex items-center gap-3 backdrop-blur-md animate-in fade-in slide-in-from-top-4 duration-300 border border-pink-200 dark:border-slate-700 bg-white/95 dark:bg-slate-900/95 text-slate-900 dark:text-white">
+        <div
+          className={`fixed top-6 left-1/2 -translate-x-1/2 z-[9999] max-w-lg w-[92vw] px-4 py-3.5 rounded-2xl shadow-2xl flex items-center gap-3 backdrop-blur-md animate-in fade-in slide-in-from-top-4 duration-300 border ${
+            globalBanner.type === 'success'
+              ? 'light-green-notice bg-green-50/95 dark:bg-green-100/95 border-green-300 dark:border-green-400 !text-[#166534]'
+              : 'border-pink-200 dark:border-slate-700 bg-white/95 dark:bg-slate-900/95 text-slate-900 dark:text-white'
+          }`}
+        >
           <div className={`w-8 h-8 rounded-xl flex items-center justify-center flex-shrink-0 ${
-            globalBanner.type === 'success' ? 'bg-emerald-100 text-emerald-600' :
+            globalBanner.type === 'success' ? 'bg-green-100 dark:bg-green-200 !text-[#166534]' :
             globalBanner.type === 'error' ? 'bg-rose-100 text-rose-600' : 'bg-pink-100 text-pink-600'
           }`}>
-            {globalBanner.type === 'success' ? <CheckCircle2 className="w-5 h-5 text-emerald-600" /> :
+            {globalBanner.type === 'success' ? <CheckCircle2 className="w-5 h-5 !text-[#166534]" /> :
              globalBanner.type === 'error' ? <AlertCircle className="w-5 h-5 text-rose-600" /> : <Sparkles className="w-5 h-5 text-pink-600" />}
           </div>
-          <div className="flex-1 text-xs sm:text-sm font-semibold leading-relaxed">
+          <div className={`flex-1 text-xs sm:text-sm font-bold leading-relaxed ${
+            globalBanner.type === 'success' ? '!text-[#166534]' : ''
+          }`}>
             {globalBanner.message}
           </div>
           <button
             onClick={() => setGlobalBanner(null)}
-            className="p-1 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-white cursor-pointer"
+            className={`p-1 rounded-lg cursor-pointer ${
+              globalBanner.type === 'success'
+                ? '!text-[#166534] hover:bg-green-200/70'
+                : 'text-slate-400 hover:text-slate-700 dark:hover:text-white'
+            }`}
           >
             ✕
           </button>

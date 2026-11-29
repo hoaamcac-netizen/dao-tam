@@ -8,17 +8,17 @@ import {
   upgradeAuthorAndSendNotification
 } from '../firebase/services';
 import { checkIsAdmin, ADMIN_EMAILS } from '../firebase/config';
-import { 
-  CheckCircle2, 
-  XCircle, 
-  Eye, 
-  Trash2, 
-  EyeOff, 
-  AlertTriangle, 
-  Sparkles, 
-  Building2, 
-  FileText, 
-  Clock, 
+import {
+  CheckCircle2,
+  XCircle,
+  Eye,
+  Trash2,
+  EyeOff,
+  AlertTriangle,
+  Sparkles,
+  Building2,
+  FileText,
+  Clock,
   BookOpen,
   ChevronLeft,
   ChevronRight,
@@ -26,6 +26,7 @@ import {
   RefreshCw,
   Youtube
 } from 'lucide-react';
+import { resolveNovelYouTubeEpisodes } from '../utils/youtube';
 
 export interface AdminPendingNovelsListProps {
   currentUser: UserProfile;
@@ -351,18 +352,23 @@ export const AdminPendingNovelsList: React.FC<AdminPendingNovelsListProps> = ({
                       </span>
                     )}
 
-                    {novel.isShortStory && novel.youtubeVideoId && (
-                      <span
-                        className={`text-[10px] font-bold px-2.5 py-0.5 rounded-full border flex items-center gap-1 ${
-                          novel.isYoutubeVipLocked
-                            ? 'bg-amber-50 text-amber-800 border-amber-200'
-                            : 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                        }`}
-                      >
-                        <Youtube className="w-3 h-3" />
-                        {novel.isYoutubeVipLocked ? 'YouTube VIP' : 'YouTube FREE'}
-                      </span>
-                    )}
+                    {(() => {
+                      const ytCount = resolveNovelYouTubeEpisodes(novel).length;
+                      if (ytCount === 0) return null;
+                      return (
+                        <span
+                          className={`text-[10px] font-bold px-2.5 py-0.5 rounded-full border flex items-center gap-1 ${
+                            novel.isYoutubeVipLocked
+                              ? 'bg-amber-50 text-amber-800 border-amber-200'
+                              : 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                          }`}
+                        >
+                          <Youtube className="w-3 h-3" />
+                          {novel.isYoutubeVipLocked ? 'YouTube VIP' : 'YouTube FREE'}
+                          {ytCount > 1 ? ` (${ytCount} tập)` : ''}
+                        </span>
+                      );
+                    })()}
 
                     <span className="text-[10px] font-black px-2.5 py-0.5 rounded-full bg-amber-50 text-amber-800 border border-amber-300 flex items-center gap-1">
                       <Clock className="w-3 h-3 text-amber-600" />

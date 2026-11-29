@@ -68,6 +68,8 @@ import {
   safeJsonParse,
   trimChapterCacheEntries,
   saveNovelsToStorage,
+  getCachedTop10DailyHotIfFresh,
+  saveTop10DailyHotToStorage,
   invalidateNovelsCache,
   clearChapterAudioCache,
   syncChapterAudioInStorageCache,
@@ -3109,6 +3111,14 @@ function normalizeNovelDocMetadata(docSnap: { id: string; data: () => any }): No
 
   const audioFlags = computeNovelAudioFlags(lightweightChapters, novelData);
   const latestPublishAt = getNovelLatestPublishAt(novelData, lightweightChapters) || undefined;
+  const normalizedYoutubeEpisodes = Array.isArray((novelData as any).youtubeEpisodes)
+    ? (novelData as any).youtubeEpisodes
+        .filter((ep: any) => ep && typeof ep.url === 'string' && ep.url.trim())
+        .map((ep: any, idx: number) => ({
+          title: typeof ep.title === 'string' && ep.title.trim() ? ep.title.trim() : `Tập ${idx + 1}`,
+          url: ep.url.trim(),
+        }))
+    : undefined;
 
   return {
     ...novelData,
@@ -3116,9 +3126,18 @@ function normalizeNovelDocMetadata(docSnap: { id: string; data: () => any }): No
     categories: resolvedCategories,
     genres: Array.isArray((novelData as any).genres) ? (novelData as any).genres : resolvedCategories,
     isShortStory: Boolean(novelData.isShortStory),
+    ...(normalizedYoutubeEpisodes ? { youtubeEpisodes: normalizedYoutubeEpisodes } : {}),
     youtubeVideoId:
       typeof novelData.youtubeVideoId === 'string' && novelData.youtubeVideoId.trim()
         ? novelData.youtubeVideoId.trim()
+        : '',
+    youtubeUrl:
+      typeof (novelData as any).youtubeUrl === 'string' && (novelData as any).youtubeUrl.trim()
+        ? (novelData as any).youtubeUrl.trim()
+        : '',
+    youtubeLink:
+      typeof (novelData as any).youtubeLink === 'string' && (novelData as any).youtubeLink.trim()
+        ? (novelData as any).youtubeLink.trim()
         : '',
     isYoutubeVipLocked: Boolean(novelData.isYoutubeVipLocked),
     status: novelData.status || 'Đang ra',
@@ -3140,32 +3159,123 @@ function normalizeNovelDocMetadata(docSnap: { id: string; data: () => any }): No
   } as Novel;
 }
 
+let inflightNovelsPromise: Promise<Novel[]> | null = null;
+let inflightTop10DailyHotPromise: Promise<Novel[]> | null = null;
+
+export function sortNovelsByLatestUpdated(novels: Novel[]): Novel[] {
+  return [...(novels || [])].sort((a, b) => {
+    const timeB = Number(b.updatedAt || b.lastChapterUpdatedAt || b.createdAt || 0);
+    const timeA = Number(a.updatedAt || a.lastChapterUpdatedAt || a.createdAt || 0);
+    if (timeB !== timeA) return timeB - timeA;
+    const chapB = Number(b.lastChapterUpdatedAt || b.createdAt || 0);
+    const chapA = Number(a.lastChapterUpdatedAt || a.createdAt || 0);
+    if (chapB !== chapA) return chapB - chapA;
+    return String(a.id || '').localeCompare(String(b.id || ''));
+  });
+}
+
+export function sortNovelsByDailyViewsDesc(novels: Novel[]): Novel[] {
+  return [...(novels || [])].sort((a, b) => {
+    const dailyDiff = Number(b.dailyViews ?? 0) - Number(a.dailyViews ?? 0);
+    if (dailyDiff !== 0) return dailyDiff;
+    const viewsDiff = Number(b.views ?? 0) - Number(a.views ?? 0);
+    if (viewsDiff !== 0) return viewsDiff;
+    const timeDiff =
+      Number(b.updatedAt || b.lastChapterUpdatedAt || b.createdAt || 0) -
+      Number(a.updatedAt || a.lastChapterUpdatedAt || a.createdAt || 0);
+    if (timeDiff !== 0) return timeDiff;
+    return String(a.id || '').localeCompare(String(b.id || ''));
+  });
+}
+
 /**
- * Tải danh sách truyện từ Firestore (Metadata-Only)
- * Tuyệt đối không tải subcollection hay nội dung text của các chương để giảm 99% dung lượng và số lần đọc Firestore
+ * Tải đầy đủ danh sách metadata truyện từ Firestore (Metadata-Only, 1 lần getDocs, chống gọi trùng).
+ * Khi không truyền limitCount, tải toàn bộ metadata (không dùng limit() hay orderBy() loại mất truyện cũ)
+ * để Trang chủ và "Truyện của bạn" luôn có 100% dữ liệu trước khi lọc/phân trang.
  */
-export async function fetchNovelsFromFirestore(_limitCount?: number): Promise<Novel[]> {
-  const path = 'novels';
-  try {
-    const novelsCol = collection(db, path);
-    const snapshot = await getDocs(novelsCol);
-
-    if (snapshot.empty) {
-      return [];
-    }
-
-    const novels: Novel[] = (snapshot?.docs || []).map((docSnap) => normalizeNovelDocMetadata(docSnap));
-
-    novels.sort((a, b) => {
-      const timeB = b.updatedAt || b.createdAt || b.lastChapterUpdatedAt || 0;
-      const timeA = a.updatedAt || a.createdAt || a.lastChapterUpdatedAt || 0;
-      return timeB - timeA;
-    });
-    return novels;
-  } catch (error) {
-    console.warn('Không thể tải danh sách truyện từ máy chủ:', error);
-    throw new Error('Không thể tải danh sách truyện lúc này, vui lòng thử lại');
+export async function fetchNovelsFromFirestore(limitCount?: number): Promise<Novel[]> {
+  if (inflightNovelsPromise) {
+    return inflightNovelsPromise;
   }
+
+  const hasExplicitLimit = typeof limitCount === 'number' && Number.isFinite(limitCount) && limitCount > 0;
+  const safeLimit = hasExplicitLimit ? Math.max(20, Math.floor(limitCount!)) : null;
+  const path = 'novels';
+
+  inflightNovelsPromise = (async () => {
+    try {
+      const novelsCol = collection(db, path);
+      let snapshot;
+      if (safeLimit !== null) {
+        try {
+          snapshot = await getDocs(query(novelsCol, orderBy('updatedAt', 'desc'), limit(safeLimit)));
+          if (snapshot.empty) {
+            snapshot = await getDocs(query(novelsCol, limit(safeLimit)));
+          }
+        } catch {
+          snapshot = await getDocs(query(novelsCol, limit(safeLimit)));
+        }
+      } else {
+        snapshot = await getDocs(novelsCol);
+      }
+
+      if (snapshot.empty) {
+        return [];
+      }
+
+      const novels: Novel[] = (snapshot?.docs || []).map((docSnap) => normalizeNovelDocMetadata(docSnap));
+      return sortNovelsByLatestUpdated(novels);
+    } catch (error) {
+      console.warn('Không thể tải danh sách truyện từ máy chủ:', error);
+      throw new Error('Không thể tải danh sách truyện lúc này, vui lòng thử lại');
+    } finally {
+      inflightNovelsPromise = null;
+    }
+  })();
+
+  return inflightNovelsPromise;
+}
+
+/**
+ * Nguồn dữ liệu đồng nhất cho Bảng xếp hạng "TOP 10 HOT TRONG NGÀY":
+ * - Truy vấn 1 lần bằng getDocs (orderBy dailyViews desc, limit 20 để lọc truyện ẩn vẫn đủ 10 truyện công khai)
+ * - Cache chung 2.5 phút trong localStorage (không tách theo userId)
+ */
+export async function fetchTop10DailyHotNovelsFromFirestore(forceRefresh: boolean = false): Promise<Novel[]> {
+  if (!forceRefresh) {
+    const cached = getCachedTop10DailyHotIfFresh();
+    if (Array.isArray(cached) && cached.length > 0) {
+      return sortNovelsByDailyViewsDesc(
+        cached.filter((n) => n && !n.isHidden && n.publishStatus !== 'hidden')
+      ).slice(0, 10);
+    }
+  }
+
+  if (inflightTop10DailyHotPromise) {
+    return inflightTop10DailyHotPromise;
+  }
+
+  inflightTop10DailyHotPromise = (async () => {
+    try {
+      const novelsCol = collection(db, 'novels');
+      const snap = await getDocs(query(novelsCol, orderBy('dailyViews', 'desc'), limit(20)));
+      const normalized = (snap?.docs || [])
+        .map((docSnap) => normalizeNovelDocMetadata(docSnap))
+        .filter((n) => n && n.id && n.title && !n.isHidden && n.publishStatus !== 'hidden');
+      const top10 = sortNovelsByDailyViewsDesc(normalized).slice(0, 10);
+      if (top10.length > 0) {
+        saveTop10DailyHotToStorage(top10);
+      }
+      return top10;
+    } catch (error) {
+      console.warn('[fetchTop10DailyHotNovelsFromFirestore] Lỗi truy vấn Top 10 ngày:', error);
+      return [];
+    } finally {
+      inflightTop10DailyHotPromise = null;
+    }
+  })();
+
+  return inflightTop10DailyHotPromise;
 }
 
 // Bộ nhớ đệm theo phiên cho trang "Truyện của bạn" (tránh gọi lại Firestore khi chuyển qua lại)
@@ -3182,6 +3292,7 @@ export function invalidateUserOwnedNovelsCache(): void {
 export async function fetchUserOwnedNovelsFromFirestore(options: {
   userIds?: string[];
   emails?: string[];
+  names?: string[];
   forceRefresh?: boolean;
 }): Promise<Novel[]> {
   const cleanIds = Array.from(
@@ -3201,10 +3312,21 @@ export async function fetchUserOwnedNovelsFromFirestore(options: {
   const emailVariants = Array.from(
     new Set(rawEmails.flatMap((em) => [em, em.toLowerCase()]))
   );
+  const cleanNames = Array.from(
+    new Set(
+      (options.names || [])
+        .map((nm) => String(nm || '').trim())
+        .filter(
+          (nm) =>
+            Boolean(nm) &&
+            !['khách độc truyện', 'độc giả', 'admin', 'người đăng truyện'].includes(nm.toLowerCase())
+        )
+    )
+  );
 
-  if (cleanIds.length === 0 && emailVariants.length === 0) return [];
+  if (cleanIds.length === 0 && emailVariants.length === 0 && cleanNames.length === 0) return [];
 
-  const cacheKey = `${cleanIds.join('|')}::${emailVariants.join('|')}`;
+  const cacheKey = `${cleanIds.join('|')}::${emailVariants.join('|')}::${cleanNames.join('|')}`;
   if (!options.forceRefresh && userOwnedNovelsSessionCache.has(cacheKey)) {
     return userOwnedNovelsSessionCache.get(cacheKey) || [];
   }
@@ -3212,6 +3334,7 @@ export async function fetchUserOwnedNovelsFromFirestore(options: {
   const novelsCol = collection(db, 'novels');
   const idFieldNames = ['uploaderId', 'userId', 'authorId', 'creatorId', 'createdBy', 'submittedBy.userId'];
   const emailFieldNames = ['uploaderEmail', 'creatorEmail', 'authorEmail', 'submittedBy.userEmail', 'email'];
+  const nameFieldNames = ['uploaderName', 'posterName', 'creatorName', 'teamName', 'author', 'editor', 'submittedBy.userName'];
 
   const queries: Promise<Novel[]>[] = [];
 
@@ -3229,6 +3352,16 @@ export async function fetchUserOwnedNovelsFromFirestore(options: {
     for (const field of emailFieldNames) {
       queries.push(
         getDocs(query(novelsCol, where(field, '==', em)))
+          .then((snap) => snap.docs.map((d) => normalizeNovelDocMetadata(d)))
+          .catch(() => [])
+      );
+    }
+  }
+
+  for (const nm of cleanNames) {
+    for (const field of nameFieldNames) {
+      queries.push(
+        getDocs(query(novelsCol, where(field, '==', nm)))
           .then((snap) => snap.docs.map((d) => normalizeNovelDocMetadata(d)))
           .catch(() => [])
       );
@@ -3334,9 +3467,27 @@ export async function fetchNovelBySlugOrId(slugOrId: string): Promise<Novel | nu
       categories: resolvedCategories,
       genres: Array.isArray((novelData as any).genres) ? (novelData as any).genres : resolvedCategories,
       isShortStory: Boolean(novelData.isShortStory),
+      ...(Array.isArray((novelData as any).youtubeEpisodes)
+        ? {
+            youtubeEpisodes: (novelData as any).youtubeEpisodes
+              .filter((ep: any) => ep && typeof ep.url === 'string' && ep.url.trim())
+              .map((ep: any, idx: number) => ({
+                title: typeof ep.title === 'string' && ep.title.trim() ? ep.title.trim() : `Tập ${idx + 1}`,
+                url: ep.url.trim(),
+              })),
+          }
+        : {}),
       youtubeVideoId:
         typeof novelData.youtubeVideoId === 'string' && novelData.youtubeVideoId.trim()
           ? novelData.youtubeVideoId.trim()
+          : '',
+      youtubeUrl:
+        typeof (novelData as any).youtubeUrl === 'string' && (novelData as any).youtubeUrl.trim()
+          ? (novelData as any).youtubeUrl.trim()
+          : '',
+      youtubeLink:
+        typeof (novelData as any).youtubeLink === 'string' && (novelData as any).youtubeLink.trim()
+          ? (novelData as any).youtubeLink.trim()
           : '',
       isYoutubeVipLocked: Boolean(novelData.isYoutubeVipLocked),
       status: novelData.status || 'Đang ra',
@@ -3461,9 +3612,27 @@ export async function fetchShortStoriesFromFirestore(_limitCount?: number): Prom
         categories: resolvedCategories,
         genres: Array.isArray((novelData as any).genres) ? (novelData as any).genres : resolvedCategories,
         isShortStory: true,
+        ...(Array.isArray((novelData as any).youtubeEpisodes)
+          ? {
+              youtubeEpisodes: (novelData as any).youtubeEpisodes
+                .filter((ep: any) => ep && typeof ep.url === 'string' && ep.url.trim())
+                .map((ep: any, idx: number) => ({
+                  title: typeof ep.title === 'string' && ep.title.trim() ? ep.title.trim() : `Tập ${idx + 1}`,
+                  url: ep.url.trim(),
+                })),
+            }
+          : {}),
         youtubeVideoId:
           typeof novelData.youtubeVideoId === 'string' && novelData.youtubeVideoId.trim()
             ? novelData.youtubeVideoId.trim()
+            : '',
+        youtubeUrl:
+          typeof (novelData as any).youtubeUrl === 'string' && (novelData as any).youtubeUrl.trim()
+            ? (novelData as any).youtubeUrl.trim()
+            : '',
+        youtubeLink:
+          typeof (novelData as any).youtubeLink === 'string' && (novelData as any).youtubeLink.trim()
+            ? (novelData as any).youtubeLink.trim()
             : '',
         isYoutubeVipLocked: Boolean(novelData.isYoutubeVipLocked),
         status: novelData.status || 'Đang ra',
@@ -3650,9 +3819,27 @@ export async function queryNovelsWithFilters(
         categories: resolvedCategories,
         genres: Array.isArray((novelData as any).genres) ? (novelData as any).genres : resolvedCategories,
         isShortStory: Boolean(novelData.isShortStory),
+        ...(Array.isArray((novelData as any).youtubeEpisodes)
+          ? {
+              youtubeEpisodes: (novelData as any).youtubeEpisodes
+                .filter((ep: any) => ep && typeof ep.url === 'string' && ep.url.trim())
+                .map((ep: any, idx: number) => ({
+                  title: typeof ep.title === 'string' && ep.title.trim() ? ep.title.trim() : `Tập ${idx + 1}`,
+                  url: ep.url.trim(),
+                })),
+            }
+          : {}),
         youtubeVideoId:
           typeof novelData.youtubeVideoId === 'string' && novelData.youtubeVideoId.trim()
             ? novelData.youtubeVideoId.trim()
+            : '',
+        youtubeUrl:
+          typeof (novelData as any).youtubeUrl === 'string' && (novelData as any).youtubeUrl.trim()
+            ? (novelData as any).youtubeUrl.trim()
+            : '',
+        youtubeLink:
+          typeof (novelData as any).youtubeLink === 'string' && (novelData as any).youtubeLink.trim()
+            ? (novelData as any).youtubeLink.trim()
             : '',
         isYoutubeVipLocked: Boolean(novelData.isYoutubeVipLocked),
         status: novelData.status || 'Đang ra',
@@ -3969,8 +4156,20 @@ export async function saveNovelToFirestore(
     hasFemaleAudio: audioFlags.hasFemaleAudio,
     mp3NamMinhCount: audioFlags.mp3NamMinhCount,
     mp3HangNgaCount: audioFlags.mp3HangNgaCount,
+    youtubeEpisodes: Array.isArray(novel.youtubeEpisodes)
+      ? novel.youtubeEpisodes
+          .filter((ep) => ep && typeof ep.url === 'string' && ep.url.trim())
+          .map((ep, idx) => ({
+            title: typeof ep.title === 'string' && ep.title.trim() ? ep.title.trim() : `Tập ${idx + 1}`,
+            url: ep.url.trim(),
+          }))
+      : [],
     youtubeVideoId:
       typeof novel.youtubeVideoId === 'string' ? novel.youtubeVideoId.trim() : '',
+    youtubeUrl:
+      typeof novel.youtubeUrl === 'string' ? novel.youtubeUrl.trim() : '',
+    youtubeLink:
+      typeof novel.youtubeLink === 'string' ? novel.youtubeLink.trim() : '',
     isYoutubeVipLocked: Boolean(novel.isYoutubeVipLocked),
     latestPublishAt,
   };
@@ -4058,6 +4257,18 @@ export async function saveNovelWithInitialChaptersBatch(
     hasFemaleAudio: audioFlags.hasFemaleAudio,
     mp3NamMinhCount: audioFlags.mp3NamMinhCount,
     mp3HangNgaCount: audioFlags.mp3HangNgaCount,
+    youtubeEpisodes: Array.isArray(novel.youtubeEpisodes)
+      ? novel.youtubeEpisodes
+          .filter((ep) => ep && typeof ep.url === 'string' && ep.url.trim())
+          .map((ep, idx) => ({
+            title: typeof ep.title === 'string' && ep.title.trim() ? ep.title.trim() : `Tập ${idx + 1}`,
+            url: ep.url.trim(),
+          }))
+      : [],
+    youtubeVideoId: typeof novel.youtubeVideoId === 'string' ? novel.youtubeVideoId.trim() : '',
+    youtubeUrl: typeof novel.youtubeUrl === 'string' ? novel.youtubeUrl.trim() : '',
+    youtubeLink: typeof novel.youtubeLink === 'string' ? novel.youtubeLink.trim() : '',
+    isYoutubeVipLocked: Boolean(novel.isYoutubeVipLocked),
     latestPublishAt,
   });
 
