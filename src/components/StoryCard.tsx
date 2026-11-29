@@ -40,11 +40,11 @@ export function renderGenreBadge(
 
   return (
     <span
-      className={`genre-badge flex items-center gap-1 text-[10px] md:text-xs font-semibold ${config.badgeColorClass} min-w-0 leading-none`}
+      className={`genre-badge flex items-center gap-0.5 sm:gap-1 text-[9.5px] sm:text-xs font-semibold ${config.badgeColorClass} min-w-0 leading-none`}
       title={displayLabel}
     >
       <IconComponent
-        className={`w-3 h-3 md:w-3.5 md:h-3.5 shrink-0 ${
+        className={`w-2.5 h-2.5 sm:w-3.5 sm:h-3.5 shrink-0 ${
           config.iconFilled ? 'fill-current' : ''
         }`}
       />
@@ -108,7 +108,7 @@ export const StoryCard: React.FC<StoryCardProps> = ({
   return (
     <div
       onClick={() => onSelect?.(novel)}
-      className="group relative w-full min-w-0 bg-white dark:bg-slate-800 rounded-xl overflow-hidden shadow-[0_2px_12px_-2px_rgba(236,72,153,0.06)] dark:shadow-lg dark:shadow-black/40 hover:shadow-xl hover:shadow-pink-600/15 dark:hover:shadow-black/60 transition-all duration-300 flex flex-col cursor-pointer lg:hover:-translate-y-1 border border-pink-100/80 dark:border-pink-950/60 touch-manipulation"
+      className="group relative w-full min-w-0 bg-white dark:bg-slate-800 rounded-lg sm:rounded-xl overflow-hidden shadow-[0_2px_12px_-2px_rgba(236,72,153,0.06)] dark:shadow-lg dark:shadow-black/40 hover:shadow-xl hover:shadow-pink-600/15 dark:hover:shadow-black/60 transition-all duration-300 flex flex-col cursor-pointer lg:hover:-translate-y-1 border border-pink-100/80 dark:border-pink-950/60 touch-manipulation"
     >
       {/* Ảnh bìa */}
       <div className="relative aspect-[2/3] w-full overflow-hidden bg-slate-900">
@@ -124,8 +124,8 @@ export const StoryCard: React.FC<StoryCardProps> = ({
         />
 
         {/* Audio Badge: Góc trên bên trái */}
-        <div className="absolute top-2 left-2 z-10 pointer-events-none">
-          <span className="flex items-center gap-0.5 sm:gap-1 bg-gradient-to-r from-yellow-400 to-amber-500 rounded-full shadow-md shadow-black/20 text-slate-900 text-[8px] sm:text-[10px] font-bold px-1.5 sm:px-2 py-0.5 border border-white/60">
+        <div className="absolute top-1.5 left-1.5 sm:top-2 sm:left-2 z-10 pointer-events-none">
+          <span className="flex items-center gap-0.5 sm:gap-1 bg-gradient-to-r from-yellow-400 to-amber-500 rounded-full shadow-md shadow-black/20 text-slate-900 text-[8px] sm:text-[10px] font-bold px-1 sm:px-2 py-0.5 border border-white/60">
             <Headphones className="w-2.5 h-2.5 sm:w-3 sm:h-3 text-slate-900 shrink-0" />
             Audio
           </span>
@@ -133,7 +133,7 @@ export const StoryCard: React.FC<StoryCardProps> = ({
 
         {/* Huy hiệu thứ hạng (nếu là Bảng Vàng Đề Cử) hoặc tiến trình đọc / trạng thái ẩn */}
         {(typeof rank === 'number' || progress || novel.isHidden || novel.isOriginal) && (
-          <div className="absolute top-8 left-2 z-10 flex flex-col items-start gap-1 max-w-[60%] pointer-events-none">
+          <div className="absolute top-6.5 sm:top-8 left-1.5 sm:left-2 z-10 flex flex-col items-start gap-1 max-w-[60%] pointer-events-none">
             {typeof rank === 'number' &&
               (isTop1 ? (
                 <span className="px-1 sm:px-1.5 py-0.5 rounded-md bg-gradient-to-r from-amber-400 to-yellow-300 text-slate-950 font-black text-[8px] sm:text-[11px] shadow-md flex items-center gap-0.5">
@@ -175,34 +175,34 @@ export const StoryCard: React.FC<StoryCardProps> = ({
         )}
 
         {/* 1. Nhãn Trạng Thái Truyện (Góc trên bên phải - luôn hiển thị trên cả PC và Mobile) */}
-        <div className="absolute top-2 right-2 z-20 flex flex-col items-end gap-1 pointer-events-none">
+        <div className="absolute top-1.5 right-1.5 sm:top-2 sm:right-2 z-20 flex flex-col items-end gap-0.5 sm:gap-1 pointer-events-none">
           {isFull ? (
-            <span className="flex items-center justify-center px-1.5 py-0.5 rounded bg-emerald-600 text-white text-[9px] md:text-[10px] font-black uppercase tracking-wider shadow-md badge-completed">
+            <span className="flex items-center justify-center px-1 sm:px-1.5 py-0.5 rounded bg-emerald-600 text-white text-[8px] sm:text-[10px] font-black uppercase tracking-wider shadow-md badge-completed">
               FULL
             </span>
           ) : (
-            <span className="flex items-center justify-center px-1.5 py-0.5 rounded bg-orange-500 text-white text-[9px] md:text-[10px] font-bold shadow-md badge-ongoing">
+            <span className="flex items-center justify-center px-1 sm:px-1.5 py-0.5 rounded bg-orange-500 text-white text-[8px] sm:text-[10px] font-bold shadow-md badge-ongoing">
               Đang ra
             </span>
           )}
           {discountPercent > 0 && (
-            <span className="flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-gradient-to-r from-rose-600 via-pink-600 to-amber-500 text-white text-[8px] md:text-[9px] font-black shadow-md">
+            <span className="flex items-center gap-0.5 px-1 sm:px-1.5 py-0.5 rounded bg-gradient-to-r from-rose-600 via-pink-600 to-amber-500 text-white text-[7.5px] sm:text-[9px] font-black shadow-md">
               <span>🔥</span> -{discountPercent}%
             </span>
           )}
         </div>
 
         {/* Dải chương mới nhất dưới đáy ảnh bìa */}
-        <div className="absolute inset-x-0 bottom-0 pt-3 pb-1 px-1.5 bg-gradient-to-t from-black/90 via-black/65 to-transparent flex items-center justify-between gap-1">
+        <div className="absolute inset-x-0 bottom-0 pt-3 pb-1 px-1 sm:px-1.5 bg-gradient-to-t from-black/90 via-black/65 to-transparent flex items-center justify-between gap-1">
           <span
-            className="flex items-center gap-1 font-medium text-pink-200 text-[8.5px] sm:text-[10.5px] truncate min-w-0"
+            className="flex items-center gap-0.5 sm:gap-1 font-medium text-pink-200 text-[8.5px] sm:text-[10.5px] truncate min-w-0"
             title={`Chương mới nhất: ${latestChapterTitle}`}
           >
             <BookOpen className="w-2.5 h-2.5 text-pink-400 shrink-0" />
             <span className="truncate">{latestChapterTitle}</span>
           </span>
           {variant === 'catalog' && novel.views !== undefined && (
-            <span className="flex items-center gap-0.5 text-[8px] sm:text-[10px] font-medium text-slate-200 shrink-0">
+            <span className="hidden sm:flex items-center gap-0.5 text-[9.5px] sm:text-[10px] font-medium text-slate-200 shrink-0">
               <Eye className="w-2.5 h-2.5 text-slate-300" />
               {formatCount(novel.views)}
             </span>
@@ -210,24 +210,22 @@ export const StoryCard: React.FC<StoryCardProps> = ({
         </div>
       </div>
 
-      {/* 3. Bố cục thân thẻ & Footer 1 dòng chuẩn PC & Mobile (2 cột thoáng, không tràn lề) */}
-      <div className="p-2 sm:p-2.5 flex-1 min-w-0 flex flex-col justify-between bg-white dark:bg-slate-800 transition-colors">
+      {/* 3. Bố cục thân thẻ & Footer 1 dòng chuẩn PC & Mobile (gọn đẹp cho 3 cột trên điện thoại) */}
+      <div className="p-1.5 sm:p-2.5 flex-1 min-w-0 flex flex-col justify-between bg-white dark:bg-slate-800 transition-colors">
         <div className="min-w-0">
           <h3
-            className={`novel-card-title font-bold ${
-              variant === 'featured' ? 'text-[10.5px] sm:text-xs' : 'text-xs sm:text-[13px]'
-            } text-slate-900 dark:text-white group-hover:text-pink-600 dark:group-hover:text-pink-400 transition-colors line-clamp-2 leading-snug break-words`}
+            className="novel-card-title font-bold text-xs sm:text-sm text-slate-900 dark:text-white group-hover:text-pink-600 dark:group-hover:text-pink-400 transition-colors line-clamp-2 leading-snug break-words"
             title={novel.title}
           >
             {novel.title}
           </h3>
         </div>
 
-        <div className="mt-1.5 pt-1.5 border-t border-pink-100/70 dark:border-slate-700/60 flex justify-between items-center w-full min-w-0 gap-1.5 overflow-hidden">
+        <div className="mt-1 sm:mt-1.5 pt-1 sm:pt-1.5 border-t border-pink-100/70 dark:border-slate-700/60 flex justify-between items-center w-full min-w-0 gap-1 sm:gap-1.5 overflow-hidden">
           <div className="min-w-0 flex-1 overflow-hidden">
             {renderGenreBadge(mainGenre, shortSuffix)}
           </div>
-          <span className="flex items-center gap-0.5 text-[10px] md:text-xs font-semibold text-pink-500 shrink-0 whitespace-nowrap">
+          <span className="flex items-center gap-0.5 text-[9.5px] sm:text-xs font-semibold text-pink-500 shrink-0 whitespace-nowrap">
             🌸 {novel.flowerCount || 0}
           </span>
         </div>

@@ -742,13 +742,13 @@ export const EditNovelModal: React.FC<EditNovelModalProps> = ({
   return (
     <div className="w-full min-h-[90vh] bg-white text-slate-900 pb-16 animate-in fade-in duration-200">
       
-      {/* 1. Header Toolbar (Nền trắng, chữ đen hoặc hồng theo đúng yêu cầu) */}
-      <div className="border-b border-slate-200 bg-white px-4 sm:px-8 py-4 shadow-xs sticky top-16 z-30">
+      {/* 1. Header Toolbar (Luôn nằm tự nhiên ở đầu trang — không dùng sticky top-16 gây trôi đè che nội dung) */}
+      <div className="relative border-b border-slate-200 bg-white px-3.5 sm:px-8 py-4 shadow-xs">
         <div className="max-w-7xl mx-auto flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           
           {/* Breadcrumbs: Trang chủ > Tủ truyện > Truyện của bạn > Chỉnh sửa */}
-          <div>
-            <div className="flex items-center gap-2 text-xs sm:text-sm font-semibold mb-1">
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs sm:text-sm font-semibold mb-1.5">
               <button
                 type="button"
                 onClick={onHomeClick || onClose}
@@ -769,21 +769,21 @@ export const EditNovelModal: React.FC<EditNovelModalProps> = ({
               <span className="text-pink-600 font-bold">Chỉnh sửa truyện</span>
             </div>
 
-            <h1 className="text-lg sm:text-2xl font-black text-slate-900 flex items-center gap-2">
-              <Edit3 className="w-5 h-5 text-pink-600" />
-              <span>Chỉnh Sửa Truyện: </span>
-              <span className="text-pink-600">{novel.title}</span>
+            <h1 className="text-base sm:text-2xl font-black text-slate-900 flex flex-wrap items-center gap-2 leading-snug">
+              <Edit3 className="w-5 h-5 text-pink-600 shrink-0" />
+              <span>Chỉnh Sửa Truyện:</span>
+              <span className="text-pink-600 break-words min-w-0">{novel.title}</span>
             </h1>
           </div>
 
           {/* Action Buttons: Quay lại & Lưu thay đổi */}
-          <div className="flex items-center gap-3">
+          <div className="grid grid-cols-2 sm:flex items-center gap-2.5 sm:gap-3 w-full sm:w-auto shrink-0">
             <button
               type="button"
               onClick={onClose}
-              className="px-4 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs sm:text-sm flex items-center gap-1.5 transition cursor-pointer"
+              className="min-h-[44px] px-4 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs sm:text-sm flex items-center justify-center gap-1.5 transition cursor-pointer whitespace-nowrap"
             >
-              <ArrowLeft className="w-4 h-4" />
+              <ArrowLeft className="w-4 h-4 shrink-0" />
               <span>Quay lại</span>
             </button>
 
@@ -791,16 +791,16 @@ export const EditNovelModal: React.FC<EditNovelModalProps> = ({
               type="button"
               disabled={isSaving}
               onClick={handleSaveAllChanges}
-              className="px-5 py-2.5 rounded-xl bg-pink-600 hover:bg-pink-700 active:bg-pink-800 text-white font-extrabold text-xs sm:text-sm shadow-md shadow-pink-600/20 flex items-center gap-2 transition-all cursor-pointer hover:scale-102 disabled:opacity-50 disabled:cursor-not-allowed disabled:pointer-events-none"
+              className="min-h-[44px] px-4 sm:px-5 py-2.5 rounded-xl bg-pink-600 hover:bg-pink-700 active:bg-pink-800 text-white font-extrabold text-xs sm:text-sm shadow-md shadow-pink-600/20 flex items-center justify-center gap-2 transition-all cursor-pointer hover:scale-102 disabled:opacity-50 disabled:cursor-not-allowed disabled:pointer-events-none whitespace-nowrap"
             >
               {isSaving ? (
                 <>
-                  <div className="w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin" />
-                  <span>Đang lưu lên hệ thống...</span>
+                  <div className="w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin shrink-0" />
+                  <span>Đang lưu...</span>
                 </>
               ) : (
                 <>
-                  <Save className="w-4 h-4" />
+                  <Save className="w-4 h-4 shrink-0" />
                   <span>Lưu Thay Đổi</span>
                 </>
               )}

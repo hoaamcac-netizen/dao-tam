@@ -82,6 +82,7 @@ import { EdgeTTSFloatingAudioBar } from './components/EdgeTTSFloatingAudioBar';
 import { UserPurchasedNovelsPage } from './components/UserPurchasedNovelsPage';
 import { AuthorChapterListPage } from './components/AuthorChapterListPage';
 import { AuthorEditChapterPage } from './components/AuthorEditChapterPage';
+import { NovelYouTubePage } from './components/NovelYouTubePage';
 import { unlockVipItemOnServer } from './services/vipSecurityService';
 import { 
   loginWithGoogle, 
@@ -333,12 +334,13 @@ function DaoTamApp() {
   const [isRegisterCreatorOpen, setIsRegisterCreatorOpen] = useState(false);
 
   // Dedicated Full Page Views State (Hình 3, 4, 5, 6, 7 & Đăng nhiều chương / Đăng chương mới / Admin toàn trang / Tủ truyện của bạn / Danh sách chương & Chỉnh sửa chương)
-  const [activePageView, setActivePageView] = useState<'my-novels' | 'submit-novel' | 'reading-history' | 'saved-novels' | 'stats' | 'edit-novel' | 'batch-upload' | 'publish-chapter' | 'admin' | 'purchased-novels' | 'author-chapters' | 'author-edit-chapter' | null>(null);
+  const [activePageView, setActivePageView] = useState<'my-novels' | 'submit-novel' | 'reading-history' | 'saved-novels' | 'stats' | 'edit-novel' | 'batch-upload' | 'publish-chapter' | 'admin' | 'purchased-novels' | 'author-chapters' | 'author-edit-chapter' | 'youtube-player' | null>(null);
   const [batchUploadingNovel, setBatchUploadingNovel] = useState<Novel | null>(null);
   const [publishingChapterNovel, setPublishingChapterNovel] = useState<Novel | null>(null);
   const [managingChaptersNovel, setManagingChaptersNovel] = useState<Novel | null>(null);
   const [editingChapterTarget, setEditingChapterTarget] = useState<Chapter | null>(null);
   const [editingChapterPool, setEditingChapterPool] = useState<Chapter[]>([]);
+  const [youtubePlayerNovel, setYoutubePlayerNovel] = useState<Novel | null>(null);
   const [batchProgress, setBatchProgress] = useState<{ active: boolean; novelTitle: string; saved: number; total: number } | null>(null);
 
   // 10 Exact Menu Items Modals State (Figures 1-11)
@@ -2586,6 +2588,20 @@ function DaoTamApp() {
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
+  // Chuyển sang TRANG RIÊNG phát Audio/Video YouTube (/truyen/:id/youtube) - tái sử dụng dữ liệu sẵn có (0 lượt đọc Firebase thêm)
+  const handleOpenYouTubePage = (novel: Novel) => {
+    const slugOrId = (novel.slug && novel.slug.trim()) || normalizeStoryId(novel.id) || novel.id;
+    setYoutubePlayerNovel(novel);
+    setSelectedNovel(null);
+    setSelectedChapter(null);
+    setSelectedCreator(null);
+    setIsResolvingRoute(false);
+    setRouteError(null);
+    setActivePageView('youtube-player');
+    navigate(`/truyen/${slugOrId}/youtube`);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
   // Đồng bộ state cục bộ & cache sau khi chỉnh sửa/xóa chương tại 2 trang Quản lý chương
   const handleSyncAuthorNovelChapters = (
     novelId: string,
@@ -2785,6 +2801,7 @@ function DaoTamApp() {
     setEditingNovel(null);
     setBatchUploadingNovel(null);
     setPublishingChapterNovel(null);
+    setYoutubePlayerNovel(null);
     setIsEditNovelOpen(false);
     setIsAdminOpen(false);
     setIsSubmitNovelOpen(false);
@@ -2812,6 +2829,7 @@ function DaoTamApp() {
     setSelectedNovel(n);
     setSelectedChapter(null);
     setSelectedCreator(null);
+    setYoutubePlayerNovel(null);
     setActivePageView(null);
     setRouteError(null);
     setIsResolvingRoute(false);
@@ -3048,8 +3066,9 @@ function DaoTamApp() {
     const batchMatch = pathname.match(/^\/truyen\/([^/]+)\/dang-nhieu-chuong$/);
     const publishMatch = pathname.match(/^\/truyen\/([^/]+)\/dang-chuong$/);
     const editMatch = pathname.match(/^\/truyen\/([^/]+)\/chinh-sua$/);
+    const youtubeMatch = pathname.match(/^\/truyen\/([^/]+)\/youtube$/);
     const chapterMatch =
-      !authorChaptersMatch && !authorEditChapterMatch && !batchMatch && !publishMatch && !editMatch
+      !authorChaptersMatch && !authorEditChapterMatch && !batchMatch && !publishMatch && !editMatch && !youtubeMatch
         ? pathname.match(/^\/truyen\/([^/]+)\/chuong\/([^/]+)$/) ||
           pathname.match(/^\/truyen\/([^/]+)\/([^/]+)$/)
         : null;
@@ -3059,6 +3078,7 @@ function DaoTamApp() {
       !batchMatch &&
       !publishMatch &&
       !editMatch &&
+      !youtubeMatch &&
       !chapterMatch
         ? pathname.match(/^\/truyen\/([^/]+)$/)
         : null;
@@ -3069,6 +3089,7 @@ function DaoTamApp() {
       batchMatch ||
       publishMatch ||
       editMatch ||
+      youtubeMatch ||
       chapterMatch ||
       novelMatch
     ) {
@@ -3078,6 +3099,7 @@ function DaoTamApp() {
         batchMatch ? batchMatch[1] :
         publishMatch ? publishMatch[1] :
         editMatch ? editMatch[1] :
+        youtubeMatch ? youtubeMatch[1] :
         chapterMatch ? chapterMatch[1] :
         novelMatch![1]
       );
@@ -3175,6 +3197,20 @@ function DaoTamApp() {
           setRouteError(null);
           return;
         }
+        if (youtubeMatch) {
+          setYoutubePlayerNovel((curr) =>
+            curr && curr.id === novelItem.id
+              ? { ...novelItem, chapters: Array.isArray(curr.chapters) && curr.chapters.length > 0 ? curr.chapters : novelItem.chapters }
+              : novelItem
+          );
+          setActivePageView('youtube-player');
+          setSelectedNovel(null);
+          setSelectedChapter(null);
+          setSelectedCreator(null);
+          setIsResolvingRoute(false);
+          setRouteError(null);
+          return;
+        }
 
         // Tải đầy đủ chương nếu truyện chưa có mảng chapters
         let fullNovel = novelItem;
@@ -3252,7 +3288,11 @@ function DaoTamApp() {
       };
 
       if (foundNovel) {
-        // Tránh giật màn hình nếu đã hiển thị đúng novel và chapter
+        // Tránh giật màn hình nếu đã hiển thị đúng novel/chapter/youtube page
+        if (youtubeMatch && activePageView === 'youtube-player' && youtubePlayerNovel?.id === foundNovel.id) {
+          setIsResolvingRoute(false);
+          return;
+        }
         if (novelMatch && selectedNovel?.id === foundNovel.id && selectedChapter === null) {
           setIsResolvingRoute(false);
           return;
@@ -3681,6 +3721,7 @@ function DaoTamApp() {
     clearNovelsStorageCache();
     setSelectedNovel((prev) => (prev && prev.id === novelId ? { ...prev, ...patch } : prev));
     setEditingNovel((prev) => (prev && prev.id === novelId ? { ...prev, ...patch } : prev));
+    setYoutubePlayerNovel((prev) => (prev && prev.id === novelId ? { ...prev, ...patch } : prev));
   };
 
   // Cập nhật ngay 2 trường đếm mp3NamMinhCount & mp3HangNgaCount trên state danh sách (0 Reads phát sinh)
@@ -4454,6 +4495,7 @@ function DaoTamApp() {
             onSelectChapter={(novelWithChapters, chapter, autoPlay) => {
               handleSelectChapter(novelWithChapters, chapter, autoPlay);
             }}
+            onOpenYouTubePage={handleOpenYouTubePage}
             onBack={() => {
               navigate('/');
               setSelectedNovel(null);
@@ -4646,6 +4688,15 @@ function DaoTamApp() {
             }}
             onSaveBatchChapters={handleAddBatchChapters}
             onHomeClick={handleReturnToHome}
+          />
+        ) : activePageView === 'youtube-player' && youtubePlayerNovel ? (
+          /* TRANG RIÊNG PHÁT VIDEO & LIỆT KÊ FULL TẬP YOUTUBE (/truyen/:id/youtube) */
+          <NovelYouTubePage
+            novel={youtubePlayerNovel}
+            user={activeUser}
+            onBackToNovel={() => handleSelectNovel(youtubePlayerNovel)}
+            onHomeClick={handleReturnToHome}
+            onOpenVipPurchase={handleOpenVipPurchase}
           />
         ) : activePageView === 'submit-novel' ? (
           /* TRANG ĐĂNG TRUYỆN / ĐĂNG KÝ SÁNG TÁC (HÌNH 4 - DẠNG TRANG) */
@@ -4947,8 +4998,8 @@ function DaoTamApp() {
                   </div>
                 ) : (
                   <>
-                    {/* Lưới truyện khít màn hình: Mobile 2 cột đều nhau (24 truyện/trang), Desktop 5 cột (25 truyện/trang) */}
-                    <div className="grid grid-cols-2 md:grid-cols-5 gap-3 sm:gap-4">
+                    {/* Lưới truyện khít màn hình: Mobile 3 cột, Tablet 4 cột, Desktop 5 cột */}
+                    <div className="grid grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-2 sm:gap-3 md:gap-4">
                       {(paginatedNovels || []).map((novel) => (
                         <NovelCard
                           key={novel.id}

@@ -16,7 +16,6 @@ import {
 import { checkIsAdmin } from '../firebase/config';
 import { safeSetItem } from '../utils/safeStorage';
 import { useAudio } from '../contexts/AudioContext';
-import { YouTubeShortStoryPlayer } from './YouTubeShortStoryPlayer';
 import { resolveNovelYouTubeEpisodes } from '../utils/youtube';
 import { 
   BookOpen, 
@@ -49,7 +48,8 @@ import {
   Check,
   Send,
   UserCheck,
-  Headphones
+  Headphones,
+  Youtube
 } from 'lucide-react';
 
 interface NovelDetailProps {
@@ -59,6 +59,7 @@ interface NovelDetailProps {
   isBookmarked: boolean;
   onToggleBookmark: (novelId: string) => void;
   onSelectChapter: (novel: Novel, chapter: Chapter, autoPlay?: boolean) => void;
+  onOpenYouTubePage?: (novel: Novel) => void;
   onBack: () => void;
   user: UserProfile;
   onOpenVipPurchase: (novel: Novel, chapter: Chapter, mode?: 'all' | 'full_book_only' | 'chapter_only') => void;
@@ -82,6 +83,7 @@ export const NovelDetail: React.FC<NovelDetailProps> = ({
   isBookmarked,
   onToggleBookmark,
   onSelectChapter,
+  onOpenYouTubePage,
   onBack,
   user,
   onOpenVipPurchase,
@@ -361,7 +363,6 @@ export const NovelDetail: React.FC<NovelDetailProps> = ({
     () => resolveNovelYouTubeEpisodes(novel),
     [novel]
   );
-  const shortStoryYoutubeId = resolvedYoutubeEpisodes[0]?.videoId || '';
   const shortStoryListedPrice =
     novel.fullBookPriceXu && novel.fullBookPriceXu > 0
       ? novel.fullBookPriceXu
@@ -377,11 +378,6 @@ export const NovelDetail: React.FC<NovelDetailProps> = ({
     (!shortStoryListedPrice || novel.fullBookDiscountPriceXu < shortStoryListedPrice)
       ? novel.fullBookDiscountPriceXu
       : shortStoryListedPrice;
-  const canWatchLockedYoutube =
-    !novel.isYoutubeVipLocked ||
-    isOwnerOrAdmin ||
-    isFullBookUnlocked ||
-    unlockedChapterIds.length > 0;
 
   return (
     <div 
@@ -763,6 +759,21 @@ export const NovelDetail: React.FC<NovelDetailProps> = ({
                   </button>
                 )}
 
+                {/* Nghe YouTube (chỉ hiển thị khi truyện có link YouTube) */}
+                {resolvedYoutubeEpisodes.length > 0 && onOpenYouTubePage && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenYouTubePage({ ...novel, chapters: safeChapters })}
+                    className="min-h-[44px] px-4 sm:px-5 py-2.5 rounded-xl bg-gradient-to-r from-rose-600 to-pink-600 hover:from-rose-700 hover:to-pink-700 !text-white font-extrabold text-xs sm:text-sm flex items-center gap-2 shadow-md shadow-rose-500/25 transition-all hover:scale-102 cursor-pointer"
+                    title={`Mở trang nghe Audio / Video YouTube (${resolvedYoutubeEpisodes.length} tập)`}
+                  >
+                    <Youtube className="w-4 h-4 !text-white shrink-0" />
+                    <span className="!text-white">
+                      Nghe YouTube ({resolvedYoutubeEpisodes.length} tập)
+                    </span>
+                  </button>
+                )}
+
                 {/* Theo dõi */}
                 <button
                   onClick={() => onToggleBookmark(novel.id)}
@@ -838,23 +849,6 @@ export const NovelDetail: React.FC<NovelDetailProps> = ({
         
         {/* Left / Main Column */}
         <div className="lg:col-span-8 space-y-6">
-          {resolvedYoutubeEpisodes.length > 0 && (
-            <YouTubeShortStoryPlayer
-              novelTitle={novel.title}
-              videoId={shortStoryYoutubeId}
-              episodes={resolvedYoutubeEpisodes}
-              isShortStory={Boolean(novel.isShortStory)}
-              isYoutubeVipLocked={Boolean(novel.isYoutubeVipLocked)}
-              canWatchLockedVideo={canWatchLockedYoutube}
-              unlockPriceXu={shortStoryEffectivePrice}
-              onRequestUnlock={
-                firstChapter
-                  ? () => onOpenVipPurchase(novel, firstChapter, 'full_book_only')
-                  : undefined
-              }
-            />
-          )}
-
           {novel.isShortStory && (
             <div className="bg-gradient-to-r from-pink-50 to-rose-50 dark:from-slate-900 dark:to-slate-800 border border-pink-200 dark:border-pink-900/60 rounded-3xl p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 shadow-sm text-slate-900 dark:text-white">
               <div className="flex items-start sm:items-center gap-3 min-w-0">
