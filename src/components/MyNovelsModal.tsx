@@ -363,7 +363,7 @@ export const MyNovelsModal: React.FC<MyNovelsModalProps> = ({
                           {/* Danh sách chương -> Yellow / Orange */}
                           <button
                             onClick={() => onViewChapterList(novel)}
-                            className="w-full py-1.5 px-3 rounded-full bg-[#f59e0b] hover:bg-amber-600 text-white text-[11px] font-bold transition text-center cursor-pointer shadow-2xs"
+                            className="w-full py-1.5 px-3 rounded-full bg-[#f59e0b] hover:bg-amber-400 text-slate-950 dark:!text-slate-950 text-[11px] font-bold transition text-center cursor-pointer shadow-2xs"
                           >
                             Danh sách chương
                           </button>

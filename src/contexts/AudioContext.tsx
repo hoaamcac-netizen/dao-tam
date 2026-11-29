@@ -336,6 +336,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const voiceIdRef = useRef<string>('vi-VN-NamMinhNeural');
   const preferredVoiceIdRef = useRef<string>('vi-VN-NamMinhNeural');
   const isUserExplicitDeviceVoiceRef = useRef<boolean>(false);
+  const explicitChapterVoiceRef = useRef<{ chapterKey: string; voiceId: string } | null>(null);
   const playbackRateRef = useRef<number>(1.0);
   const autoNextRef = useRef<boolean>(true);
   const activeNovelRef = useRef<Novel | null>(null);
@@ -699,14 +700,11 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       const stored = safeGetItem('daotam_reader_settings');
       if (stored) {
         const parsed = JSON.parse(stored);
+        // Tuyệt đối không giữ trạng thái 'Giọng máy' từ phiên/truyện trước đè lên MP3 của chương mới
         const rawVoice = normalizeEdgeVoiceId(
           parsed.selectedVoiceId || 'vi-VN-NamMinhNeural'
         );
-        const explicitDevice =
-          isDeviceFallbackVoice(rawVoice) && parsed.selectedVoiceExplicitDevice === true;
-        const resolvedVoice = explicitDevice
-          ? 'device-fallback'
-          : isDeviceFallbackVoice(rawVoice)
+        const resolvedVoice = isDeviceFallbackVoice(rawVoice)
           ? 'vi-VN-NamMinhNeural'
           : rawVoice;
         if (!Number.isFinite(resolvedSpeed)) {
@@ -718,12 +716,25 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         }
         const resolvedAutoNext =
           parsed.autoNextChapter !== undefined ? Boolean(parsed.autoNextChapter) : true;
-        isUserExplicitDeviceVoiceRef.current = explicitDevice;
+        isUserExplicitDeviceVoiceRef.current = false;
+        explicitChapterVoiceRef.current = null;
         setVoiceIdState(resolvedVoice);
         voiceIdRef.current = resolvedVoice;
         preferredVoiceIdRef.current = resolvedVoice;
         setAutoNextState(resolvedAutoNext);
         autoNextRef.current = resolvedAutoNext;
+        if (parsed.selectedVoiceExplicitDevice || isDeviceFallbackVoice(parsed.selectedVoiceId)) {
+          try {
+            safeSetItem(
+              'daotam_reader_settings',
+              JSON.stringify({
+                ...parsed,
+                selectedVoiceId: resolvedVoice,
+                selectedVoiceExplicitDevice: false,
+              })
+            );
+          } catch {}
+        }
       }
 
       const finalSpeed = Number.isFinite(resolvedSpeed) ? resolvedSpeed : 1.0;
@@ -1511,10 +1522,12 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         utterance.rate = Math.max(0.5, Math.min(3.0, playbackRateRef.current || 1.0));
         utterance.pitch = 1.0;
 
-        const matchedVoice = getMatchingBrowserVoice() || selectedBrowserVoiceRef.current;
+        const matchedVoice = getMatchingBrowserVoice();
         if (matchedVoice) {
           selectedBrowserVoiceRef.current = matchedVoice;
           utterance.voice = matchedVoice;
+        } else {
+          selectedBrowserVoiceRef.current = null;
         }
 
         activeUtteranceRef.current = utterance;
@@ -2431,7 +2444,14 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     (newVoice: string) => {
       const normalized = normalizeEdgeVoiceId(newVoice);
       const isExplicitDevice = isDeviceFallbackVoice(normalized);
+      const curNovel = activeNovelRef.current;
+      const curChap = activeChapterRef.current;
+      const curChapterKey = curNovel && curChap ? makeChapterCacheKey(curNovel.id, curChap.id) : '';
+
       isUserExplicitDeviceVoiceRef.current = isExplicitDevice;
+      explicitChapterVoiceRef.current = curChapterKey
+        ? { chapterKey: curChapterKey, voiceId: normalized }
+        : null;
       preferredVoiceIdRef.current = normalized;
       setVoiceIdState(normalized);
       voiceIdRef.current = normalized;
@@ -2439,21 +2459,22 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       setFallbackNotice(null);
       setNetworkStatusMessage(null);
 
-      try {
-        const stored = safeGetItem('daotam_reader_settings');
-        const parsed = stored ? JSON.parse(stored) : {};
-        safeSetItem(
-          'daotam_reader_settings',
-          JSON.stringify({
-            ...parsed,
-            selectedVoiceId: normalized,
-            selectedVoiceExplicitDevice: isExplicitDevice,
-          })
-        );
-      } catch {}
+      // Không lưu 'device-fallback' sang localStorage để không làm kẹt các chương/truyện có MP3 sau đó
+      if (!isExplicitDevice) {
+        try {
+          const stored = safeGetItem('daotam_reader_settings');
+          const parsed = stored ? JSON.parse(stored) : {};
+          safeSetItem(
+            'daotam_reader_settings',
+            JSON.stringify({
+              ...parsed,
+              selectedVoiceId: normalized,
+              selectedVoiceExplicitDevice: false,
+            })
+          );
+        } catch {}
+      }
 
-      const curNovel = activeNovelRef.current;
-      const curChap = activeChapterRef.current;
       if (!curNovel || !curChap) {
         return;
       }
@@ -2657,6 +2678,24 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         }
       }
 
+      // Mỗi khi tải chương mới (hoặc chuyển từ chương/truyện khác), xóa trạng thái Giọng máy cũ
+      // và kiểm tra lại link MP3 của chương đó theo đúng thứ tự ưu tiên: Nam Minh -> Hằng Nga -> Giọng máy.
+      const explicitForThisChapter =
+        explicitChapterVoiceRef.current?.chapterKey === chapterRequestKey
+          ? explicitChapterVoiceRef.current
+          : null;
+      const isExplicitDeviceForThisChapter = Boolean(
+        explicitForThisChapter && isDeviceFallbackVoice(explicitForThisChapter.voiceId)
+      );
+      if (!explicitForThisChapter) {
+        isUserExplicitDeviceVoiceRef.current = false;
+        explicitChapterVoiceRef.current = null;
+        preferredVoiceIdRef.current = 'vi-VN-NamMinhNeural';
+      } else {
+        isUserExplicitDeviceVoiceRef.current = isExplicitDeviceForThisChapter;
+        preferredVoiceIdRef.current = explicitForThisChapter.voiceId;
+      }
+
       const initialAvailability = getNovelVoiceAvailability(
         novel,
         chaptersListRef.current,
@@ -2666,14 +2705,14 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         preferredVoiceIdRef.current,
         initialAvailability,
         effectiveChapter,
-        { isUserExplicitDevice: isUserExplicitDeviceVoiceRef.current, chapterLinksLoaded: false }
+        { isUserExplicitDevice: isExplicitDeviceForThisChapter, chapterLinksLoaded: false }
       );
       if (voiceIdRef.current !== resolvedVoice) {
         voiceIdRef.current = resolvedVoice;
         setVoiceIdState(resolvedVoice);
       }
       let directAudioUrl = resolveChapterVoiceAudioUrl(effectiveChapter, resolvedVoice);
-      if (!directAudioUrl && !isUserExplicitDeviceVoiceRef.current) {
+      if (!directAudioUrl && !isExplicitDeviceForThisChapter) {
         const maleUrl = resolveChapterVoiceAudioUrl(effectiveChapter, 'vi-VN-NamMinhNeural');
         const femaleUrl = resolveChapterVoiceAudioUrl(effectiveChapter, 'vi-VN-HoaiMyNeural');
         if (maleUrl) {
@@ -2689,7 +2728,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         }
       }
       const preferredMissingOnChapter =
-        !isUserExplicitDeviceVoiceRef.current &&
+        !isExplicitDeviceForThisChapter &&
         !resolveChapterVoiceAudioUrl(effectiveChapter, preferredVoiceIdRef.current);
       let effectiveNovel: Novel = novel;
 

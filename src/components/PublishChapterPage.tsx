@@ -534,7 +534,7 @@ export const PublishChapterPage: React.FC<PublishChapterPageProps> = ({
                     onClick={() => setIsVip(true)}
                     className={`px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition cursor-pointer ${
                       isVip
-                        ? 'bg-amber-500 text-white shadow-2xs'
+                        ? 'bg-amber-500 text-slate-950 dark:!text-slate-950 shadow-2xs'
                         : 'bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-600 text-slate-700 dark:text-slate-300 hover:bg-slate-100'
                     }`}
                   >
@@ -558,7 +558,7 @@ export const PublishChapterPage: React.FC<PublishChapterPageProps> = ({
                         onClick={() => setPriceXu(amount)}
                         className={`px-2.5 py-1 rounded-md text-xs font-bold transition cursor-pointer ${
                           priceXu === amount
-                            ? 'bg-amber-500 text-white ring-2 ring-amber-400/50'
+                            ? 'bg-amber-500 text-slate-950 dark:!text-slate-950 ring-2 ring-amber-400/50'
                             : 'bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-600 text-slate-700 dark:text-slate-300 hover:bg-slate-100'
                         }`}
                       >

@@ -271,10 +271,10 @@ export function getNovelVoiceAvailability(
 
 /**
  * Chọn giọng phù hợp với dữ liệu MP3 hiện có của bộ truyện / chương:
- * 1) Nếu người đọc chủ động chọn Giọng Máy -> giữ nguyên Giọng Máy.
- * 2) Nếu chương có file MP3 Nam Minh -> ưu tiên chọn và phát MP3 Nam Minh trước (trừ khi người đọc chủ động chọn Hằng Nga và chương có Hằng Nga).
- * 3) Nếu chương không có Nam Minh mà có MP3 Hằng Nga -> chọn và phát MP3 Hằng Nga.
- * 4) Nếu chương/truyện chưa có cả MP3 Nam Minh lẫn Hằng Nga -> sử dụng Giọng Máy.
+ * 1) Nếu người đọc chủ động chọn Giọng Máy NGAY TẠI CHƯƠNG NÀY -> giữ nguyên Giọng Máy.
+ * 2) Nếu chương có file MP3 Nam Minh -> BẮT BUỘC ưu tiên chọn và phát MP3 Nam Minh trước.
+ * 3) Nếu chương không có Nam Minh mà có MP3 Hằng Nga -> BẮT BUỘC chọn và phát MP3 Hằng Nga.
+ * 4) Nếu chương chưa có cả MP3 Nam Minh lẫn Hằng Nga -> sử dụng Giọng Máy (chỉ dùng giọng nữ).
  */
 export function resolveEffectiveVoiceForNovel(
   preferredVoiceId: string | null | undefined,
@@ -408,7 +408,8 @@ function isMaleVietnameseBrowserVoice(v: SpeechSynthesisVoice): boolean {
     rawName.includes('nam minh') ||
     rawUri.includes('namminh') ||
     rawUri.includes('nam minh') ||
-    rawName.includes('giọng nam')
+    rawName.includes('giọng nam') ||
+    rawName.includes('giong nam')
   ) {
     return true;
   }
@@ -424,7 +425,13 @@ function isMaleVietnameseBrowserVoice(v: SpeechSynthesisVoice): boolean {
     allTokens.has('namminh') ||
     allTokens.has('male') ||
     allTokens.has('nam') ||
-    allTokens.has('vid')
+    allTokens.has('vid') ||
+    allTokens.has('man') ||
+    allTokens.has('boy') ||
+    allTokens.has('hung') ||
+    allTokens.has('hùng') ||
+    allTokens.has('tuan') ||
+    allTokens.has('tuấn')
   );
 }
 
@@ -449,9 +456,9 @@ export function getMatchingBrowserVoice(_voiceId?: string): SpeechSynthesisVoice
 
   if (viVoices.length === 0) return null;
 
-  // Không chọn mặc định các giọng nam (Nam Minh, NamMinh, An, Male); chỉ fallback nếu không còn giọng nào khác
+  // BẮT BUỘC loại bỏ toàn bộ giọng nam ('Nam', 'NamMinh', 'An', 'Male'); TUYỆT ĐỐI KHÔNG fallback về giọng nam
   const nonMaleViVoices = viVoices.filter((v) => !isMaleVietnameseBrowserVoice(v));
-  const candidateVoices = nonMaleViVoices.length > 0 ? nonMaleViVoices : viVoices;
+  if (nonMaleViVoices.length === 0) return null;
 
   const scoreFemaleVoice = (v: SpeechSynthesisVoice): number => {
     const lang = (v.lang || '').toLowerCase();
@@ -466,7 +473,7 @@ export function getMatchingBrowserVoice(_voiceId?: string): SpeechSynthesisVoice
     const isGoogleVoice = name.includes('google') || uri.includes('google');
     const isViLang = lang.startsWith('vi') || lang.includes('vi-vn') || lang.includes('vi_vn') || lang.includes('vi');
 
-    // Ưu tiên 1: Giọng có tên chứa "Google" và mã ngôn ngữ "vi" (ví dụ: "Google Tiếng Việt")
+    // Ưu tiên 1: Giọng có tên chứa "Google" + lang "vi" (ví dụ: "Google Tiếng Việt")
     if (isGoogleVoice && isViLang) {
       score += 1000;
       if (
@@ -479,7 +486,7 @@ export function getMatchingBrowserVoice(_voiceId?: string): SpeechSynthesisVoice
       }
     }
 
-    // Ưu tiên 2 (iPhone/Safari hoặc không có Google): Giọng nữ tiếng Việt (Hoài My, HoaiMy, Linh, Female, Nữ) với lang vi-VN
+    // Ưu tiên 2: Các giọng nữ tiếng Việt khác ('Hoài My', 'HoaiMy', 'Linh', 'Female', 'Nữ')
     if (
       name.includes('hoaimy') ||
       name.includes('hoài my') ||
@@ -505,7 +512,7 @@ export function getMatchingBrowserVoice(_voiceId?: string): SpeechSynthesisVoice
     return score;
   };
 
-  return [...candidateVoices].sort((a, b) => scoreFemaleVoice(b) - scoreFemaleVoice(a))[0] || null;
+  return [...nonMaleViVoices].sort((a, b) => scoreFemaleVoice(b) - scoreFemaleVoice(a))[0] || null;
 }
 
 let activeAudioSample: HTMLAudioElement | null = null;

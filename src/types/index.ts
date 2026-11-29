@@ -26,6 +26,9 @@ export interface Chapter {
   scheduledPublishAt?: number;
   authorNote?: string;
   isHidden?: boolean; // Ẩn chương khỏi độc giả, chỉ Tác giả và Quản trị viên mới thấy
+  isDraft?: boolean; // Trạng thái bản nháp (chưa công khai)
+  isSensitive?: boolean; // Chương có sử dụng từ ngữ nhạy cảm
+  views?: number; // Lượt xem riêng của chương
   audioUrl?: string;
   audioUrlMale?: string;
   audioUrlFemale?: string;
@@ -324,6 +327,7 @@ export interface ReaderSettings {
   lineHeight: number; // 1.5 - 2.2
   fontFamily: 'vietnam' | 'lora' | 'merriweather' | 'sans';
   theme: 'dark' | 'midnight' | 'light' | 'sepia';
+  textAlign?: 'left' | 'center' | 'right';
   autoScroll: boolean;
   autoNextChapter: boolean; // Tự động chuyển chương khi nghe audio hết chương
   voiceSpeed: number; // 0.75 - 3.0

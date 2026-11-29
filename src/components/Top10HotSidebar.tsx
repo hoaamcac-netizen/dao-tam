@@ -153,18 +153,18 @@ export const Top10HotSidebar: React.FC<Top10HotSidebarProps> = ({
   }, [dailyTopFromDb, novels]);
 
   return (
-    <aside className="w-full lg:w-80 flex-shrink-0 bg-white dark:bg-slate-800 rounded-2xl p-4 sm:p-5 shadow-[0_4px_20px_-4px_rgba(0,0,0,0.05)] dark:shadow-lg dark:shadow-black/40 h-fit sticky top-24 transition-colors">
-      {/* Title */}
-      <div className="flex items-center justify-between pb-3.5 mb-3.5 border-b border-slate-100 dark:border-slate-700/60">
-        <div className="flex items-center gap-2">
-          <div className="w-7 h-7 rounded-lg bg-blue-600 flex items-center justify-center text-white shadow-md shadow-blue-600/20">
-            <Flame className="w-4 h-4 fill-white" />
+    <aside className="w-full lg:w-80 flex-shrink-0 bg-white dark:bg-slate-800 rounded-2xl p-3.5 sm:p-5 shadow-[0_4px_20px_-4px_rgba(0,0,0,0.05)] dark:shadow-lg dark:shadow-black/40 h-fit sticky top-24 transition-colors">
+      {/* Title - luôn gọn 1 hàng ngang duy nhất */}
+      <div className="flex items-center justify-between gap-1.5 sm:gap-2 pb-3.5 mb-3.5 border-b border-slate-100 dark:border-slate-700/60">
+        <div className="flex items-center gap-1.5 min-w-0">
+          <div className="w-6 h-6 rounded-lg bg-blue-600 flex items-center justify-center text-white shadow-md shadow-blue-600/20 shrink-0">
+            <Flame className="w-3.5 h-3.5 fill-white" />
           </div>
-          <h3 className="text-sm font-black text-[#91C9FF] title-ice-blue tracking-wide uppercase">
+          <h3 className="text-[11px] sm:text-xs font-black text-[#91C9FF] title-ice-blue tracking-tight uppercase whitespace-nowrap">
             Top 10 Hot Trong Ngày
           </h3>
         </div>
-        <span className="badge-most-read text-[10px] text-black dark:text-black bg-pink-100 dark:bg-pink-100 px-2 py-0.5 rounded-full font-bold">
+        <span className="badge-most-read text-[9px] sm:text-[10px] leading-none text-black dark:text-black bg-pink-100 dark:bg-pink-100 px-1.5 sm:px-2 py-1 rounded-full font-bold whitespace-nowrap shrink-0">
           Đọc nhiều nhất
         </span>
       </div>

@@ -56,6 +56,7 @@ interface AuthorDashboardModalProps {
   }) => void;
   onOpenCreateNovel: () => void;
   onOpenEditNovel?: (novel: Novel) => void;
+  onViewChapterList?: (novel: Novel) => void;
 }
 
 const COMMON_BANKS = [
@@ -81,6 +82,7 @@ export const AuthorDashboardModal: React.FC<AuthorDashboardModalProps> = ({
   onSaveChapter,
   onOpenCreateNovel,
   onOpenEditNovel,
+  onViewChapterList,
 }) => {
   const [activeTab, setActiveTab] = useState<'novels' | 'editor' | 'earnings'>('novels');
   const [novelViewMode, setNovelViewMode] = useState<'table' | 'cards'>('table');
@@ -418,8 +420,13 @@ export const AuthorDashboardModal: React.FC<AuthorDashboardModalProps> = ({
                     setActiveTab('editor');
                   }}
                   onViewChapterList={(novel) => {
-                    setSelectedNovelId(novel.id);
-                    setActiveTab('editor');
+                    if (onViewChapterList) {
+                      onClose();
+                      onViewChapterList(novel);
+                    } else {
+                      setSelectedNovelId(novel.id);
+                      setActiveTab('editor');
+                    }
                   }}
                   onBatchUploadChapters={(novel) => {
                     setSelectedNovelId(novel.id);

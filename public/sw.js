@@ -13,7 +13,7 @@
  * ==============================================================================
  */
 
-const CACHE_NAME = 'daotam-static-cache-v4';
+const CACHE_NAME = 'daotam-static-cache-v5';
 
 // Danh sách các tài nguyên tĩnh cơ bản của App Shell
 const PRECACHE_ASSETS = [
@@ -34,6 +34,8 @@ const REALTIME_EXCLUSION_PATTERNS = [
   'securetoken.googleapis.com',
   'firebase.googleapis.com',
   'firebaseinstallations.googleapis.com',
+  'firebaseappcheck.googleapis.com',
+  'firebasestorage.googleapis.com',
   'google.firestore',
   'channel?VER=',
   '/api/',

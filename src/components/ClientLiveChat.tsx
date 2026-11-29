@@ -1,16 +1,20 @@
-import React, { useState, useEffect, useRef, useCallback } from 'react';
+import React, { useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   collection,
   doc,
   getDoc,
+  getDocs,
   query,
   orderBy,
   limit,
+  startAfter,
   onSnapshot,
   updateDoc,
   writeBatch,
   increment,
+  type QueryDocumentSnapshot,
+  type DocumentData,
 } from 'firebase/firestore';
 import { ref, uploadBytes, getDownloadURL } from 'firebase/storage';
 import { onAuthStateChanged, User } from 'firebase/auth';
@@ -24,8 +28,20 @@ import {
   LogIn,
   Camera,
   AlertCircle,
+  ChevronUp,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react';
 import { UserProfile } from '../types';
+import {
+  compressChatImage,
+  formatImageSizeLabel,
+  formatLiveChatSendError,
+  withChatTimeout,
+  CHAT_IMAGE_TIMEOUT_MS,
+  type CompressedChatImageResult,
+} from '../utils/imageCompression';
+import { useMobileVisualViewport } from '../utils/useMobileVisualViewport';
 
 export interface LiveChatMessage {
   id: string;
@@ -37,6 +53,10 @@ export interface LiveChatMessage {
   uid?: string;
 }
 
+interface PendingCompressedImage extends CompressedChatImageResult {
+  previewUrl: string;
+}
+
 interface ClientLiveChatProps {
   currentUser?: UserProfile | null;
   onOpenLogin?: () => void;
@@ -44,11 +64,25 @@ interface ClientLiveChatProps {
   openSignal?: number;
 }
 
-const MAX_IMAGE_BYTES = 2 * 1024 * 1024; // 2MB
-const ALLOWED_MIME_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
-const ALLOWED_EXTENSIONS = /\.(jpe?g|png|webp)$/i;
+const CHAT_PAGE_SIZE = 25;
 const ADMIN_ONLINE_NOTICE =
   'Thời gian ad online: 8-11h30h sáng, 13h30 - 16h30 chiều, còn lại là thời gian nghỉ, lâu lâu sẽ vào check tin nhắn và trả lời, off hẳn vào lúc 22h đêm. Các bạn cứ để lại lời nhắn, ad online sẽ đọc và xử lý.';
+
+function mapSnapshotDocToMessage(docSnap: QueryDocumentSnapshot<DocumentData>): LiveChatMessage {
+  const data = docSnap.data() || {};
+  const isAdminSender = data.senderType === 'admin' || Boolean(data.isAdmin);
+  return {
+    id: docSnap.id,
+    text: String(data.text || ''),
+    imageUrl: data.imageUrl ? String(data.imageUrl) : undefined,
+    createdAt: Number(data.createdAt || Date.now()),
+    senderType: isAdminSender ? ('admin' as const) : ('user' as const),
+    senderName: isAdminSender
+      ? 'Admin'
+      : String(data.senderName || data.displayName || 'Bạn'),
+    uid: data.uid ? String(data.uid) : undefined,
+  };
+}
 
 export const ClientLiveChat: React.FC<ClientLiveChatProps> = ({
   currentUser,
@@ -61,29 +95,77 @@ export const ClientLiveChat: React.FC<ClientLiveChatProps> = ({
   const [isOpen, setIsOpen] = useState(false);
   const [authUser, setAuthUser] = useState<User | null>(null);
   const [isAuthReady, setIsAuthReady] = useState(false);
-  const [messages, setMessages] = useState<LiveChatMessage[]>([]);
+
+  // Phân trang tối ưu Read: realtime chỉ giữ 25 tin gần nhất, tin cũ hơn tải theo nhu cầu qua getDocs
+  const [realtimeMessages, setRealtimeMessages] = useState<LiveChatMessage[]>([]);
+  const [olderMessages, setOlderMessages] = useState<LiveChatMessage[]>([]);
+  const [hasMoreOlder, setHasMoreOlder] = useState(false);
+  const [hasLoadedOlderOnce, setHasLoadedOlderOnce] = useState(false);
   const [isLoadingMessages, setIsLoadingMessages] = useState(false);
+  const [isLoadingOlder, setIsLoadingOlder] = useState(false);
+
   const [unreadAdminCount, setUnreadAdminCount] = useState(0);
   const [inputText, setInputText] = useState('');
-  const [pendingImageUrl, setPendingImageUrl] = useState<string | null>(null);
-  const [isUploadingImage, setIsUploadingImage] = useState(false);
+  const [pendingImage, setPendingImage] = useState<PendingCompressedImage | null>(null);
+  const [isCompressingImage, setIsCompressingImage] = useState(false);
   const [isSending, setIsSending] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [previewImageUrl, setPreviewImageUrl] = useState<string | null>(null);
+  const [isPreviewZoomed, setIsPreviewZoomed] = useState(false);
 
+  const compressingRef = useRef(false);
   const sendingRef = useRef(false);
   const resettingUnreadRef = useRef(false);
+  const pendingImageRef = useRef<PendingCompressedImage | null>(null);
+
+  const oldestRealtimeDocRef = useRef<QueryDocumentSnapshot<DocumentData> | null>(null);
+  const olderCursorDocRef = useRef<QueryDocumentSnapshot<DocumentData> | null>(null);
+  const realtimeMessagesRef = useRef<LiveChatMessage[]>([]);
+  const hasLoadedOlderOnceRef = useRef(false);
+  const preserveScrollRef = useRef<{ prevHeight: number; prevTop: number } | null>(null);
+  const prevLastMsgIdRef = useRef<string | null>(null);
+  const shouldScrollToBottomOnOpenRef = useRef(false);
+
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
+  const mobileViewport = useMobileVisualViewport(isOpen);
+
+  useEffect(() => {
+    pendingImageRef.current = pendingImage;
+  }, [pendingImage]);
+
+  useEffect(() => {
+    return () => {
+      if (pendingImageRef.current?.previewUrl) {
+        URL.revokeObjectURL(pendingImageRef.current.previewUrl);
+      }
+    };
+  }, []);
+
   useEffect(() => {
     if (openSignal > 0) {
+      shouldScrollToBottomOnOpenRef.current = true;
       setIsOpen(true);
     }
   }, [openSignal]);
 
-  // 1. Chống Hydration Mismatch & theo dõi Firebase Auth (cleanup unsubscribe)
+  // Đóng lightbox bằng phím Escape
+  useEffect(() => {
+    if (!previewImageUrl) return;
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') {
+        setPreviewImageUrl(null);
+        setIsPreviewZoomed(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [previewImageUrl]);
+
+  // 1. Chống Hydration Mismatch & theo dõi Firebase Auth
   useEffect(() => {
     setIsMounted(true);
     const unsubscribe = onAuthStateChanged(auth, (usr) => {
@@ -110,8 +192,8 @@ export const ClientLiveChat: React.FC<ClientLiveChatProps> = ({
     'Độc giả Đạo Tâm';
   const userAvatar = authUser?.photoURL || currentUser?.avatarUrl || '';
 
-  // 2A. TỐI ƯU QUOTA: Khi đóng khung chat chỉ đọc 1 lần getDoc để lấy unreadAdminCount;
-  // CHỈ bật onSnapshot metadata khi khung chat thực sự được mở (isOpen === true).
+  // 2A. Khi đóng khung chat chỉ đọc 1 lần getDoc lấy unreadAdminCount;
+  // CHỈ bật onSnapshot metadata khi khung chat mở.
   useEffect(() => {
     if (!isMounted || !loggedInUid || isAdminUser) {
       setUnreadAdminCount(0);
@@ -169,8 +251,7 @@ export const ClientLiveChat: React.FC<ClientLiveChatProps> = ({
     return () => unsubscribe();
   }, [isMounted, isOpen, loggedInUid, isAdminUser]);
 
-  // 2B. CHẶN ĐỨNG LƯỢT GHI DƯ THỪA (Guard Condition):
-  // CHỈ gọi updateDoc đưa unreadAdminCount về 0 KHI VÀ CHỈ KHI unreadAdminCount > 0
+  // 2B. CHỈ gọi updateDoc đưa unreadAdminCount về 0 KHI unreadAdminCount > 0
   const clearUnreadAdminCountIfNeeded = useCallback(
     async (currentUnread: number) => {
       if (
@@ -195,7 +276,6 @@ export const ClientLiveChat: React.FC<ClientLiveChatProps> = ({
     [loggedInUid, isAdminUser]
   );
 
-  // Tự động đưa unreadAdminCount về 0 nếu khung chat đang mở và có tin nhắn mới từ Admin (Debounce 350ms)
   useEffect(() => {
     if (!isMounted || !isOpen || !loggedInUid || isAdminUser || unreadAdminCount <= 0) {
       return;
@@ -213,8 +293,7 @@ export const ClientLiveChat: React.FC<ClientLiveChatProps> = ({
     clearUnreadAdminCountIfNeeded,
   ]);
 
-  // 3. TỐI ƯU LƯỢT ĐỌC TIN NHẮN:
-  // CHỈ bật onSnapshot load tin nhắn KHI VÀ CHỈ KHI khung chat thực sự được mở (isOpen === true).
+  // 3. TỐI ƯU LƯỢT ĐỌC: Chỉ mở onSnapshot cho 25 tin nhắn gần nhất khi isOpen === true
   useEffect(() => {
     if (!isMounted || !isOpen || !loggedInUid || isAdminUser) {
       setIsLoadingMessages(false);
@@ -222,34 +301,51 @@ export const ClientLiveChat: React.FC<ClientLiveChatProps> = ({
     }
 
     setIsLoadingMessages(true);
+    setOlderMessages([]);
+    setHasMoreOlder(false);
+    setHasLoadedOlderOnce(false);
+    hasLoadedOlderOnceRef.current = false;
+    oldestRealtimeDocRef.current = null;
+    olderCursorDocRef.current = null;
+    realtimeMessagesRef.current = [];
+    prevLastMsgIdRef.current = null;
+    shouldScrollToBottomOnOpenRef.current = true;
+
     const messagesQuery = query(
       collection(db, 'support_chats', loggedInUid, 'messages'),
       orderBy('createdAt', 'desc'),
-      limit(30)
+      limit(CHAT_PAGE_SIZE)
     );
 
     const unsubscribe = onSnapshot(
       messagesQuery,
       (snapshot) => {
-        const fetched: LiveChatMessage[] = (snapshot?.docs || [])
-          .map((docSnap) => {
-            const data = docSnap.data() || {};
-            const isAdminSender = data.senderType === 'admin' || Boolean(data.isAdmin);
-            return {
-              id: docSnap.id,
-              text: String(data.text || ''),
-              imageUrl: data.imageUrl ? String(data.imageUrl) : undefined,
-              createdAt: Number(data.createdAt || Date.now()),
-              senderType: isAdminSender ? ('admin' as const) : ('user' as const),
-              senderName: isAdminSender
-                ? 'Admin'
-                : String(data.senderName || data.displayName || 'Bạn'),
-              uid: data.uid ? String(data.uid) : undefined,
-            };
-          })
-          .reverse();
+        const docs = snapshot?.docs || [];
+        oldestRealtimeDocRef.current = docs.length > 0 ? docs[docs.length - 1] : null;
+        const fetched = docs.map(mapSnapshotDocToMessage).reverse();
 
-        setMessages(Array.isArray(fetched) ? fetched : []);
+        // Nếu đã tải thêm tin nhắn cũ và có tin nhắn mới đẩy cửa sổ 25 tin tiến lên,
+        // giữ lại các tin cũ vừa trượt khỏi cửa sổ realtime để không bị mất mạch hội thoại.
+        if (hasLoadedOlderOnceRef.current && fetched.length > 0) {
+          const oldestRealtimeTs = fetched[0].createdAt;
+          const fetchedIds = new Set(fetched.map((m) => m.id));
+          const spilledMessages = realtimeMessagesRef.current.filter(
+            (m) => !fetchedIds.has(m.id) && m.createdAt <= oldestRealtimeTs
+          );
+          if (spilledMessages.length > 0) {
+            setOlderMessages((prevOlder) => {
+              const existingIds = new Set(prevOlder.map((m) => m.id));
+              const additions = spilledMessages.filter((m) => !existingIds.has(m.id));
+              if (additions.length === 0) return prevOlder;
+              return [...prevOlder, ...additions].sort((a, b) => a.createdAt - b.createdAt);
+            });
+          }
+        } else {
+          setHasMoreOlder(docs.length >= CHAT_PAGE_SIZE);
+        }
+
+        realtimeMessagesRef.current = fetched;
+        setRealtimeMessages(fetched);
         setIsLoadingMessages(false);
       },
       (error) => {
@@ -261,25 +357,123 @@ export const ClientLiveChat: React.FC<ClientLiveChatProps> = ({
     return () => unsubscribe();
   }, [isMounted, isOpen, loggedInUid, isAdminUser]);
 
+  // Hợp nhất olderMessages + realtimeMessages (chống trùng ID, giữ nguyên lịch sử cũ)
+  const messages = useMemo(() => {
+    if (olderMessages.length === 0) return realtimeMessages;
+    const byId = new Map<string, LiveChatMessage>();
+    for (const msg of olderMessages) {
+      byId.set(msg.id, msg);
+    }
+    for (const msg of realtimeMessages) {
+      byId.set(msg.id, msg);
+    }
+    return Array.from(byId.values()).sort((a, b) => a.createdAt - b.createdAt);
+  }, [olderMessages, realtimeMessages]);
+
+  // Reset state khi đăng xuất
   useEffect(() => {
     if (!loggedInUid) {
-      setMessages([]);
+      setRealtimeMessages([]);
+      setOlderMessages([]);
+      setHasMoreOlder(false);
+      setHasLoadedOlderOnce(false);
       setUnreadAdminCount(0);
-      setPendingImageUrl(null);
       setUploadError(null);
       resettingUnreadRef.current = false;
+      if (pendingImageRef.current?.previewUrl) {
+        URL.revokeObjectURL(pendingImageRef.current.previewUrl);
+      }
+      setPendingImage(null);
     }
   }, [loggedInUid]);
 
-  useEffect(() => {
-    if (isOpen && isLoggedIn) {
+  // Giữ đúng vị trí cuộn khi bấm "Tải thêm tin nhắn cũ"; cuộn xuống cuối khi mới mở hoặc có tin nhắn mới
+  useLayoutEffect(() => {
+    const container = scrollContainerRef.current;
+    if (preserveScrollRef.current && container) {
+      const { prevHeight, prevTop } = preserveScrollRef.current;
+      preserveScrollRef.current = null;
+      const heightDiff = container.scrollHeight - prevHeight;
+      container.scrollTop = Math.max(0, prevTop + heightDiff);
+      return;
+    }
+
+    if (!isOpen || !isLoggedIn) return;
+    const lastMsgId = messages.length > 0 ? messages[messages.length - 1].id : null;
+
+    if (shouldScrollToBottomOnOpenRef.current && !isLoadingMessages) {
+      shouldScrollToBottomOnOpenRef.current = false;
+      prevLastMsgIdRef.current = lastMsgId;
+      messagesEndRef.current?.scrollIntoView({ behavior: 'auto' });
+      return;
+    }
+
+    if (lastMsgId && lastMsgId !== prevLastMsgIdRef.current) {
+      prevLastMsgIdRef.current = lastMsgId;
       messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
     }
-  }, [messages, isOpen, isLoggedIn]);
+  }, [messages, isOpen, isLoggedIn, isLoadingMessages]);
+
+  // Tải thêm tối đa 25 tin nhắn cũ hơn (chỉ 1 lượt getDocs khi người dùng chủ động bấm)
+  const handleLoadOlderMessages = async () => {
+    if (!loggedInUid || isLoadingOlder || !hasMoreOlder) return;
+    const cursor = olderCursorDocRef.current || oldestRealtimeDocRef.current;
+    if (!cursor) {
+      setHasMoreOlder(false);
+      return;
+    }
+
+    const container = scrollContainerRef.current;
+    if (container) {
+      preserveScrollRef.current = {
+        prevHeight: container.scrollHeight,
+        prevTop: container.scrollTop,
+      };
+    }
+
+    setIsLoadingOlder(true);
+    setUploadError(null);
+
+    try {
+      const olderQuery = query(
+        collection(db, 'support_chats', loggedInUid, 'messages'),
+        orderBy('createdAt', 'desc'),
+        startAfter(cursor),
+        limit(CHAT_PAGE_SIZE)
+      );
+
+      const snap = await getDocs(olderQuery);
+      const docs = snap?.docs || [];
+
+      if (docs.length > 0) {
+        olderCursorDocRef.current = docs[docs.length - 1];
+        const loadedOlder = docs.map(mapSnapshotDocToMessage).reverse();
+
+        setOlderMessages((prev) => {
+          const existingIds = new Set(prev.map((m) => m.id));
+          const realtimeIds = new Set(realtimeMessagesRef.current.map((m) => m.id));
+          const uniqueOlder = loadedOlder.filter(
+            (m) => !existingIds.has(m.id) && !realtimeIds.has(m.id)
+          );
+          return [...uniqueOlder, ...prev].sort((a, b) => a.createdAt - b.createdAt);
+        });
+      }
+
+      hasLoadedOlderOnceRef.current = true;
+      setHasLoadedOlderOnce(true);
+      setHasMoreOlder(docs.length >= CHAT_PAGE_SIZE);
+    } catch (err) {
+      preserveScrollRef.current = null;
+      console.warn('[ClientLiveChat] Lỗi tải thêm tin nhắn cũ:', err);
+      setUploadError('Không thể tải thêm tin nhắn cũ. Vui lòng thử lại.');
+    } finally {
+      setIsLoadingOlder(false);
+    }
+  };
 
   const handleOpenChat = () => {
+    shouldScrollToBottomOnOpenRef.current = true;
     setIsOpen(true);
-    // Guard Condition: Chỉ gọi updateDoc lên Firestore nếu unreadAdminCount > 0
     if (unreadAdminCount > 0) {
       clearUnreadAdminCountIfNeeded(unreadAdminCount);
     }
@@ -299,62 +493,76 @@ export const ClientLiveChat: React.FC<ClientLiveChatProps> = ({
     }
   };
 
+  const handleClearPendingImage = () => {
+    if (isSending || isCompressingImage) return;
+    if (pendingImage?.previewUrl) {
+      URL.revokeObjectURL(pendingImage.previewUrl);
+    }
+    setPendingImage(null);
+  };
+
+  // Tự động nén ảnh ngay trên trình duyệt (Android & iPhone) trước khi gửi
   const handleImageSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
-    if (!file || !loggedInUid || isUploadingImage || isSending) return;
+    if (
+      !file ||
+      !loggedInUid ||
+      compressingRef.current ||
+      isCompressingImage ||
+      sendingRef.current ||
+      isSending
+    ) {
+      return;
+    }
 
     setUploadError(null);
+    compressingRef.current = true;
+    setIsCompressingImage(true);
 
-    const hasValidMime = ALLOWED_MIME_TYPES.has(file.type.toLowerCase());
-    const hasValidExt = ALLOWED_EXTENSIONS.test(file.name || '');
-
-    if (!hasValidMime || !hasValidExt) {
-      setUploadError('Định dạng không hợp lệ! Chỉ chấp nhận ảnh .jpg, .jpeg, .png hoặc .webp.');
-      return;
-    }
-
-    if (file.size > MAX_IMAGE_BYTES) {
-      setUploadError('Ảnh vượt quá dung lượng tối đa 2MB. Vui lòng chọn ảnh nhẹ hơn.');
-      return;
-    }
-
-    setIsUploadingImage(true);
     try {
-      const safeName = (file.name || 'image.jpg').replace(/[^a-zA-Z0-9._-]/g, '_');
-      const storageRef = ref(
-        storage,
-        `support_chat_images/${loggedInUid}/${Date.now()}_${safeName}`
+      const compressed = await withChatTimeout(
+        compressChatImage(file),
+        CHAT_IMAGE_TIMEOUT_MS,
+        'Quá thời gian nén ảnh (10 giây). Vui lòng thử chọn ảnh nhỏ hơn.'
       );
-      await uploadBytes(storageRef, file, {
-        contentType: file.type,
-        cacheControl: 'public, max-age=31536000',
+      const previewUrl = URL.createObjectURL(compressed.blob);
+
+      setPendingImage((prev) => {
+        if (prev?.previewUrl) {
+          URL.revokeObjectURL(prev.previewUrl);
+        }
+        return {
+          ...compressed,
+          previewUrl,
+        };
       });
-      const downloadUrl = await getDownloadURL(storageRef);
-      setPendingImageUrl(downloadUrl);
+
       setTimeout(() => {
         inputRef.current?.focus();
-      }, 50);
-    } catch (err) {
-      console.error('[ClientLiveChat] Lỗi upload ảnh lên Storage:', err);
-      setUploadError('Không thể tải ảnh lên. Vui lòng thử lại sau.');
+      }, 60);
+    } catch (err: unknown) {
+      console.error('[ClientLiveChat] Lỗi nén ảnh:', err);
+      setUploadError(formatLiveChatSendError(err));
     } finally {
-      setIsUploadingImage(false);
+      compressingRef.current = false;
+      setIsCompressingImage(false);
     }
   };
 
-  // 3. Dùng writeBatch gộp lưu tin nhắn + ảnh + cập nhật metadata document cha
+  // Chỉ upload bản nén nhẹ (<120KB) + writeBatch 1 lần khi bấm Gửi, có timeout tối đa 10 giây
   const handleSendMessage = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     const text = inputText.trim();
-    const imageUrl = pendingImageUrl;
+    const imageToSend = pendingImage;
 
     if (
-      (!text && !imageUrl) ||
+      (!text && !imageToSend) ||
       !loggedInUid ||
-      isUploadingImage ||
-      isSending ||
-      sendingRef.current
+      compressingRef.current ||
+      isCompressingImage ||
+      sendingRef.current ||
+      isSending
     ) {
       return;
     }
@@ -365,54 +573,86 @@ export const ClientLiveChat: React.FC<ClientLiveChatProps> = ({
     const now = Date.now();
 
     try {
-      const batch = writeBatch(db);
-      const chatDocRef = doc(db, 'support_chats', loggedInUid);
-      const newMsgRef = doc(collection(db, 'support_chats', loggedInUid, 'messages'));
+      await withChatTimeout(
+        (async () => {
+          let uploadedImageUrl: string | undefined;
 
-      batch.set(newMsgRef, {
-        uid: loggedInUid,
-        text,
-        ...(imageUrl ? { imageUrl } : {}),
-        createdAt: now,
-        senderType: 'user',
-        senderName: userDisplayName,
-      });
+          if (imageToSend) {
+            const storageRef = ref(
+              storage,
+              `support_chat_images/${loggedInUid}/${now}_${imageToSend.fileName}`
+            );
+            await uploadBytes(storageRef, imageToSend.blob, {
+              contentType: 'image/jpeg',
+              cacheControl: 'public, max-age=31536000',
+            });
+            uploadedImageUrl = await getDownloadURL(storageRef);
+          }
 
-      batch.set(
-        chatDocRef,
-        {
-          lastMessage: text || '[Hình ảnh]',
-          lastMessageTime: now,
-          userName: userDisplayName,
-          userEmail,
-          unreadCount: increment(1),
-          ...(userAvatar ? { userAvatar } : {}),
-        },
-        { merge: true }
+          const batch = writeBatch(db);
+          const chatDocRef = doc(db, 'support_chats', loggedInUid);
+          const newMsgRef = doc(collection(db, 'support_chats', loggedInUid, 'messages'));
+
+          batch.set(newMsgRef, {
+            uid: loggedInUid,
+            text,
+            ...(uploadedImageUrl ? { imageUrl: uploadedImageUrl } : {}),
+            createdAt: now,
+            senderType: 'user',
+            senderName: userDisplayName,
+          });
+
+          batch.set(
+            chatDocRef,
+            {
+              lastMessage: text || '[Hình ảnh]',
+              lastMessageTime: now,
+              userName: userDisplayName,
+              userEmail,
+              unreadCount: increment(1),
+              ...(userAvatar ? { userAvatar } : {}),
+            },
+            { merge: true }
+          );
+
+          await batch.commit();
+        })(),
+        CHAT_IMAGE_TIMEOUT_MS,
+        'Quá thời gian gửi tin nhắn (10 giây). Vui lòng kiểm tra kết nối mạng và thử gửi lại.'
       );
 
-      await batch.commit();
-
+      if (imageToSend?.previewUrl) {
+        URL.revokeObjectURL(imageToSend.previewUrl);
+      }
+      setPendingImage(null);
       setInputText('');
-      setPendingImageUrl(null);
+
       setTimeout(() => {
         inputRef.current?.focus();
       }, 50);
     } catch (error) {
       console.error('[ClientLiveChat] Lỗi gửi tin nhắn:', error);
-      setUploadError('Gửi tin nhắn thất bại. Vui lòng thử lại.');
+      setUploadError(formatLiveChatSendError(error));
     } finally {
       sendingRef.current = false;
       setIsSending(false);
     }
   };
 
-  const isBusy = isUploadingImage || isSending;
+  const isBusy = isCompressingImage || isSending;
 
-  // 4. Ẩn hoàn toàn khi chưa mount, auth chưa sẵn sàng, hoặc là 1 trong 2 Admin
+  // Ẩn hoàn toàn khi chưa mount, auth chưa sẵn sàng, hoặc là 1 trong 2 Admin
   if (!isMounted || !isAuthReady || isAdminUser) {
     return null;
   }
+
+  const mobileContainerStyle: React.CSSProperties | undefined =
+    mobileViewport.isMobile && mobileViewport.height
+      ? {
+          height: `${mobileViewport.height}px`,
+          top: `${mobileViewport.offsetTop}px`,
+        }
+      : undefined;
 
   return (
     <>
@@ -421,17 +661,17 @@ export const ClientLiveChat: React.FC<ClientLiveChatProps> = ({
           type="button"
           onClick={handleOpenChat}
           aria-label="Mở khung chat hỗ trợ Admin"
-          className="fixed bottom-4 right-4 sm:bottom-6 sm:right-6 z-[45] bg-pink-600 hover:bg-pink-700 text-white px-4 py-3 rounded-full shadow-xl shadow-pink-600/35 flex items-center justify-center gap-2 transition-all duration-300 hover:scale-105 active:scale-95 cursor-pointer border border-pink-400/40"
+          className="fixed bottom-4 right-4 sm:bottom-6 sm:right-6 z-[45] min-h-[44px] bg-pink-600 hover:bg-pink-700 text-white px-4 py-2.5 rounded-full shadow-xl shadow-pink-600/35 flex items-center justify-center gap-2 transition-all duration-200 hover:scale-105 active:scale-95 cursor-pointer border border-pink-400/40"
         >
           <span className="relative flex items-center justify-center">
             <MessageSquare className="w-5 h-5 fill-current" />
-            <span className="absolute -top-1 -right-1 w-2.5 h-2.5 rounded-full bg-emerald-400 ring-2 ring-pink-600 animate-pulse" />
+            <span className="absolute -top-1 -right-1 w-2.5 h-2.5 rounded-full bg-emerald-400 ring-2 ring-pink-600" />
           </span>
           <span className="text-xs font-bold whitespace-nowrap">
             Hỗ trợ trực tuyến
           </span>
           {unreadAdminCount > 0 && (
-            <span className="absolute -top-1.5 -right-1.5 min-w-[20px] h-5 px-1.5 rounded-full bg-rose-500 text-white text-[10px] font-black flex items-center justify-center leading-none ring-2 ring-white dark:ring-slate-950 shadow-md">
+            <span className="absolute -top-1.5 -right-1.5 min-w-[20px] h-5 px-1.5 rounded-full bg-rose-500 text-white text-[10px] font-black flex items-center justify-center leading-none ring-2 ring-white dark:ring-slate-950 shadow-md tabular-nums">
               {unreadAdminCount > 99 ? '99+' : unreadAdminCount}
             </span>
           )}
@@ -441,10 +681,13 @@ export const ClientLiveChat: React.FC<ClientLiveChatProps> = ({
       {isOpen && (
         <div
           role="dialog"
+          aria-modal="true"
           aria-label="Hỗ trợ trực tuyến Đạo Tâm"
-          className="fixed inset-0 z-50 w-full h-[100dvh] md:inset-auto md:bottom-6 md:right-6 md:w-80 lg:w-96 md:h-[520px] flex flex-col bg-white dark:bg-slate-900 md:rounded-2xl shadow-2xl border border-pink-100 dark:border-pink-950/80 overflow-hidden"
+          style={mobileContainerStyle}
+          className="fixed left-0 right-0 top-0 h-[100dvh] z-[70] w-full max-w-[100vw] md:inset-auto md:top-auto md:bottom-6 md:right-6 md:w-80 lg:w-96 md:h-[540px] flex flex-col bg-white dark:bg-slate-900 md:rounded-2xl shadow-2xl border border-pink-100 dark:border-pink-950/80 overflow-hidden overscroll-contain box-border"
         >
-          <div className="bg-pink-600 text-white px-4 py-3.5 flex items-center justify-between shrink-0 shadow-xs">
+          {/* Header gọn nhẹ, hỗ trợ safe-area iOS */}
+          <div className="bg-pink-600 text-white px-3.5 py-2.5 pt-[max(0.625rem,env(safe-area-inset-top))] md:pt-3 sm:px-4 sm:py-3 flex items-center justify-between shrink-0 shadow-xs">
             <div className="flex items-center gap-2.5 min-w-0">
               <div className="w-9 h-9 rounded-full bg-white/20 flex items-center justify-center shrink-0">
                 <ShieldCheck className="w-5 h-5 text-white" />
@@ -453,27 +696,24 @@ export const ClientLiveChat: React.FC<ClientLiveChatProps> = ({
                 <h3 className="text-sm font-bold text-white truncate">
                   Hỗ Trợ Trực Tuyến
                 </h3>
-                <p className="text-[11px] text-pink-100 flex items-center gap-1.5">
-                  <span className="w-2 h-2 rounded-full bg-emerald-300 animate-pulse" />
-                  <span>Admin sẵn sàng hỗ trợ</span>
+                <p className="text-[11px] text-pink-100 truncate">
+                  Admin Đạo Tâm · Hỗ trợ 1-1
                 </p>
               </div>
             </div>
 
-            <div className="flex items-center gap-1.5 shrink-0">
-              <button
-                type="button"
-                onClick={() => setIsOpen(false)}
-                aria-label="Đóng khung chat"
-                className="w-10 h-10 md:w-9 md:h-9 -mr-1 rounded-xl bg-white/20 hover:bg-white/30 active:scale-90 text-white flex items-center justify-center transition cursor-pointer shrink-0"
-              >
-                <X className="w-6 h-6" />
-              </button>
-            </div>
+            <button
+              type="button"
+              onClick={() => setIsOpen(false)}
+              aria-label="Đóng khung chat"
+              className="min-w-[44px] min-h-[44px] -mr-1.5 rounded-xl bg-white/20 hover:bg-white/30 active:scale-95 text-white flex items-center justify-center transition cursor-pointer shrink-0"
+            >
+              <X className="w-5 h-5" />
+            </button>
           </div>
 
           {!isLoggedIn ? (
-            <div className="flex-1 flex flex-col items-center justify-center p-6 text-center bg-pink-50/40 dark:bg-slate-900/95 space-y-5">
+            <div className="flex-1 flex flex-col items-center justify-center p-6 text-center bg-pink-50/40 dark:bg-slate-900/95 space-y-5 overflow-y-auto">
               <div className="w-16 h-16 rounded-2xl bg-pink-100 dark:bg-pink-950/60 text-pink-600 dark:text-pink-400 flex items-center justify-center shadow-sm">
                 <LogIn className="w-8 h-8" />
               </div>
@@ -489,7 +729,7 @@ export const ClientLiveChat: React.FC<ClientLiveChatProps> = ({
               <button
                 type="button"
                 onClick={handleLoginClick}
-                className="w-full max-w-xs py-3.5 px-5 rounded-xl bg-pink-600 hover:bg-pink-700 active:scale-[0.99] text-white text-sm font-bold shadow-lg shadow-pink-600/25 flex items-center justify-center gap-2 transition cursor-pointer"
+                className="w-full max-w-xs min-h-[44px] py-3 px-5 rounded-xl bg-pink-600 hover:bg-pink-700 active:scale-[0.99] text-white text-sm font-bold shadow-lg shadow-pink-600/25 flex items-center justify-center gap-2 transition cursor-pointer"
               >
                 <LogIn className="w-5 h-5" />
                 <span>Đăng nhập ngay</span>
@@ -497,27 +737,68 @@ export const ClientLiveChat: React.FC<ClientLiveChatProps> = ({
             </div>
           ) : (
             <>
-              <div className="flex-1 min-h-0 overflow-y-auto p-3.5 space-y-3 bg-pink-50/30 dark:bg-slate-900/95 text-xs">
-                <div className="flex items-start gap-2 max-w-[90%]">
-                  <div className="w-7 h-7 rounded-full bg-pink-600 text-white flex items-center justify-center font-bold text-[10px] shrink-0">
-                    AD
+              {/* Vùng tin nhắn cuộn độc lập */}
+              <div
+                ref={scrollContainerRef}
+                className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden overscroll-contain p-3 sm:p-3.5 space-y-3 bg-pink-50/30 dark:bg-slate-900/95 text-xs"
+              >
+                {/* Lời chào & lịch trực Admin đặt ở đầu luồng chat để không chiếm chỗ bàn phím trên Mobile */}
+                <div className="space-y-2">
+                  <div className="px-3 py-2 rounded-xl bg-white/90 dark:bg-slate-800/80 border border-pink-100 dark:border-slate-700 text-[11px] italic leading-relaxed text-slate-500 dark:text-slate-400">
+                    {ADMIN_ONLINE_NOTICE}
                   </div>
-                  <div className="bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-100 rounded-2xl rounded-tl-xs px-3.5 py-2.5 shadow-xs border border-pink-100 dark:border-slate-700 leading-relaxed">
-                    <span className="block font-bold text-[10px] text-pink-600 dark:text-pink-400 mb-0.5">
-                      Admin
-                    </span>
-                    Xin chào <strong>{userDisplayName}</strong>! Bạn cần hỗ trợ vấn đề gì? Hãy gửi tin nhắn hoặc ảnh chụp bên dưới nhé.
+
+                  <div className="flex items-start gap-2 max-w-[92%]">
+                    <div className="w-7 h-7 rounded-full bg-pink-600 text-white flex items-center justify-center font-bold text-[10px] shrink-0">
+                      AD
+                    </div>
+                    <div className="bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-100 rounded-2xl rounded-tl-xs px-3.5 py-2.5 shadow-xs border border-pink-100 dark:border-slate-700 leading-relaxed min-w-0">
+                      <span className="block font-bold text-[10px] text-pink-600 dark:text-pink-400 mb-0.5">
+                        Admin
+                      </span>
+                      Xin chào <strong>{userDisplayName}</strong>! Bạn cần hỗ trợ vấn đề gì? Hãy gửi tin nhắn hoặc ảnh chụp bên dưới nhé.
+                    </div>
                   </div>
                 </div>
 
-                {isLoadingMessages && (messages?.length || 0) === 0 && (
-                  <div className="flex items-center justify-center py-4 text-slate-400 gap-2 text-[11px]">
-                    <Loader2 className="w-3.5 h-3.5 animate-spin text-pink-500" />
-                    <span>Đang tải lịch sử trò chuyện...</span>
+                {/* Nút Tải thêm tin nhắn cũ (chỉ tốn 1 lượt getDocs khi bấm) */}
+                {hasMoreOlder && (
+                  <div className="flex justify-center pt-1">
+                    <button
+                      type="button"
+                      onClick={handleLoadOlderMessages}
+                      disabled={isLoadingOlder}
+                      className="min-h-[44px] px-4 py-2 rounded-xl bg-white dark:bg-slate-800 hover:bg-pink-50 dark:hover:bg-slate-700 text-pink-600 dark:text-pink-400 border border-pink-200 dark:border-slate-700 text-xs font-bold flex items-center justify-center gap-1.5 shadow-2xs transition cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
+                    >
+                      {isLoadingOlder ? (
+                        <>
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          <span>Đang tải tin nhắn cũ...</span>
+                        </>
+                      ) : (
+                        <>
+                          <ChevronUp className="w-4 h-4" />
+                          <span>Tải thêm tin nhắn cũ</span>
+                        </>
+                      )}
+                    </button>
                   </div>
                 )}
 
-                {(messages || []).map((msg) => {
+                {hasLoadedOlderOnce && !hasMoreOlder && messages.length > 0 && (
+                  <p className="text-center text-[11px] text-slate-400 dark:text-slate-500 py-1">
+                    Đã hiển thị toàn bộ lịch sử tin nhắn
+                  </p>
+                )}
+
+                {isLoadingMessages && messages.length === 0 && (
+                  <div className="flex items-center justify-center py-6 text-slate-400 gap-2 text-xs">
+                    <Loader2 className="w-4 h-4 animate-spin text-pink-500" />
+                    <span>Đang tải tin nhắn gần nhất...</span>
+                  </div>
+                )}
+
+                {messages.map((msg) => {
                   const isAdminMsg = msg.senderType === 'admin';
                   const isMe = !isAdminMsg;
 
@@ -527,7 +808,7 @@ export const ClientLiveChat: React.FC<ClientLiveChatProps> = ({
                       className={`flex flex-col ${isMe ? 'items-end' : 'items-start'}`}
                     >
                       <div
-                        className={`max-w-[85%] px-3.5 py-2.5 rounded-2xl leading-relaxed text-xs break-words shadow-xs space-y-1.5 ${
+                        className={`max-w-[85%] px-3.5 py-2.5 rounded-2xl leading-relaxed text-xs break-words [overflow-wrap:anywhere] shadow-xs space-y-1.5 ${
                           isMe
                             ? 'bg-pink-600 text-white rounded-br-xs'
                             : 'bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-100 rounded-bl-xs border border-pink-100 dark:border-slate-700'
@@ -542,20 +823,24 @@ export const ClientLiveChat: React.FC<ClientLiveChatProps> = ({
                         {msg.imageUrl && (
                           <button
                             type="button"
-                            onClick={() => setPreviewImageUrl(msg.imageUrl!)}
-                            className="block rounded-xl overflow-hidden border border-black/10 dark:border-white/10 focus:outline-none focus:ring-2 focus:ring-pink-400 cursor-zoom-in"
-                            title="Nhấn để phóng to ảnh"
+                            onClick={() => {
+                              setIsPreviewZoomed(false);
+                              setPreviewImageUrl(msg.imageUrl!);
+                            }}
+                            className="block max-w-full rounded-xl overflow-hidden border border-black/10 dark:border-white/10 focus:outline-none focus:ring-2 focus:ring-pink-400 cursor-zoom-in bg-black/5 dark:bg-black/20"
+                            title="Nhấn để phóng to toàn màn hình"
                           >
                             <img
                               src={msg.imageUrl}
                               alt="Ảnh đính kèm hỗ trợ"
-                              className="max-w-[210px] max-h-[210px] w-auto h-auto object-cover"
+                              loading="lazy"
+                              className="w-full max-w-[min(220px,62vw)] sm:max-w-[240px] max-h-[260px] object-contain"
                             />
                           </button>
                         )}
                         {msg.text && <p className="whitespace-pre-wrap">{msg.text}</p>}
                       </div>
-                      <span className="text-[10px] text-slate-400 dark:text-slate-500 mt-1 px-1">
+                      <span className="text-[10px] text-slate-400 dark:text-slate-500 mt-1 px-1 tabular-nums">
                         {new Date(msg.createdAt).toLocaleTimeString('vi-VN', {
                           hour: '2-digit',
                           minute: '2-digit',
@@ -570,62 +855,84 @@ export const ClientLiveChat: React.FC<ClientLiveChatProps> = ({
               {uploadError && (
                 <div
                   role="alert"
-                  className="mx-3 mt-2 px-3 py-2 rounded-xl bg-rose-50 dark:bg-rose-950/70 border border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300 text-[11px] font-medium flex items-center justify-between gap-2 shrink-0"
+                  className="mx-3 mt-2 px-3 py-2 rounded-xl bg-rose-50 dark:bg-rose-950/70 border border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300 text-xs font-medium flex items-center justify-between gap-2 shrink-0"
                 >
-                  <span className="flex items-center gap-1.5">
+                  <span className="flex items-center gap-1.5 min-w-0">
                     <AlertCircle className="w-4 h-4 shrink-0" />
-                    <span>{uploadError}</span>
+                    <span className="break-words">{uploadError}</span>
                   </span>
                   <button
                     type="button"
                     onClick={() => setUploadError(null)}
                     aria-label="Đóng thông báo lỗi"
-                    className="text-rose-500 hover:text-rose-700 cursor-pointer shrink-0"
+                    className="min-w-[32px] min-h-[32px] flex items-center justify-center text-rose-500 hover:text-rose-700 cursor-pointer shrink-0"
                   >
-                    <X className="w-3.5 h-3.5" />
+                    <X className="w-4 h-4" />
                   </button>
                 </div>
               )}
 
-              {pendingImageUrl && (
-                <div className="px-3 pt-2 bg-white dark:bg-slate-900 border-t border-pink-100/70 dark:border-slate-800 flex items-center gap-2 shrink-0">
-                  <div className="relative inline-block">
-                    <img
-                      src={pendingImageUrl}
-                      alt="Ảnh sắp gửi"
-                      className="w-14 h-14 rounded-xl object-cover border border-pink-200 dark:border-pink-800"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setPendingImageUrl(null)}
-                      aria-label="Xóa ảnh đính kèm"
-                      className="absolute -top-1.5 -right-1.5 w-5 h-5 rounded-full bg-rose-600 text-white flex items-center justify-center shadow-sm hover:bg-rose-700 cursor-pointer"
-                    >
-                      <X className="w-3 h-3" />
-                    </button>
-                  </div>
-                  <span className="text-[11px] text-slate-500 dark:text-slate-400">
-                    Ảnh đã sẵn sàng gửi kèm tin nhắn
-                  </span>
+              {/* Trạng thái đang nén ảnh ngay phía trên thanh nhập */}
+              {isCompressingImage && (
+                <div className="px-3 py-2 bg-pink-50 dark:bg-slate-800 border-t border-pink-100 dark:border-slate-700 flex items-center gap-2 shrink-0 text-xs font-semibold text-pink-700 dark:text-pink-300">
+                  <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                  <span>Đang nén ảnh để gửi nhanh &amp; tiết kiệm dung lượng...</span>
                 </div>
               )}
 
-              {/* Thông báo giờ làm việc của Admin (chữ nhỏ, in nghiêng, màu nhạt ngay trên ô nhập tin nhắn) */}
-              <div className="px-3.5 py-2 bg-pink-50/40 dark:bg-slate-900/90 border-t border-pink-100/80 dark:border-slate-800 shrink-0">
-                <p className="text-[11px] italic leading-relaxed text-slate-400 dark:text-slate-500">
-                  {ADMIN_ONLINE_NOTICE}
-                </p>
-              </div>
+              {/* Xem trước ảnh đã nén gọn nhẹ trước khi gửi */}
+              {pendingImage && !isCompressingImage && (
+                <div className="px-3 py-2 bg-white dark:bg-slate-900 border-t border-pink-100/80 dark:border-slate-800 flex items-center justify-between gap-2.5 shrink-0">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <div className="relative shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIsPreviewZoomed(false);
+                          setPreviewImageUrl(pendingImage.previewUrl);
+                        }}
+                        className="block rounded-xl overflow-hidden border border-pink-200 dark:border-pink-800 cursor-zoom-in"
+                        title="Xem trước toàn màn hình"
+                      >
+                        <img
+                          src={pendingImage.previewUrl}
+                          alt="Ảnh đã nén sắp gửi"
+                          className="w-12 h-12 object-cover"
+                        />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleClearPendingImage}
+                        disabled={isBusy}
+                        aria-label="Xóa ảnh đính kèm"
+                        className="absolute -top-2 -right-2 w-6 h-6 rounded-full bg-rose-600 text-white flex items-center justify-center shadow-sm hover:bg-rose-700 cursor-pointer disabled:opacity-50"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                    <div className="min-w-0">
+                      <p className="text-xs font-semibold text-slate-700 dark:text-slate-200 truncate">
+                        Ảnh đã nén sẵn sàng gửi
+                      </p>
+                      <p className="text-[11px] text-slate-400 dark:text-slate-400 tabular-nums">
+                        {formatImageSizeLabel(pendingImage.sizeBytes)} · {pendingImage.width}×{pendingImage.height}px
+                      </p>
+                    </div>
+                  </div>
+                </div>
+              )}
 
+              {/* Thanh nhập tin nhắn cố định đáy, tối ưu Mobile (text 16px chặn zoom iOS, >=44px touch target) */}
               <form
                 onSubmit={handleSendMessage}
-                className="sticky bottom-0 p-3 bg-white dark:bg-slate-900 border-t border-pink-100 dark:border-slate-800 shrink-0 flex items-center gap-2 pb-[max(0.75rem,env(safe-area-inset-bottom))]"
+                className="shrink-0 w-full max-w-full px-2.5 sm:px-3 py-2.5 bg-white dark:bg-slate-900 border-t border-pink-100 dark:border-slate-800 flex items-center gap-2 pb-[max(0.625rem,env(safe-area-inset-bottom))]"
               >
                 <input
                   ref={fileInputRef}
                   type="file"
-                  accept=".jpg,.jpeg,.png,.webp,image/jpeg,image/png,image/webp"
+                  accept="image/*"
                   onChange={handleImageSelect}
+                  disabled={isBusy}
                   className="hidden"
                 />
 
@@ -633,14 +940,14 @@ export const ClientLiveChat: React.FC<ClientLiveChatProps> = ({
                   type="button"
                   onClick={() => fileInputRef.current?.click()}
                   disabled={isBusy}
-                  aria-label="Gửi hình ảnh (.jpg, .png, .webp, tối đa 2MB)"
-                  title="Đính kèm ảnh (tối đa 2MB)"
-                  className="p-2.5 rounded-xl bg-pink-50 dark:bg-slate-800 text-pink-600 dark:text-pink-400 hover:bg-pink-100 dark:hover:bg-slate-700 border border-pink-200/80 dark:border-slate-700 disabled:opacity-50 disabled:cursor-not-allowed transition cursor-pointer shrink-0"
+                  aria-label="Chọn hoặc chụp ảnh gửi hỗ trợ"
+                  title="Chọn ảnh từ thư viện hoặc máy ảnh"
+                  className="min-w-[44px] min-h-[44px] rounded-xl bg-pink-50 dark:bg-slate-800 text-pink-600 dark:text-pink-400 hover:bg-pink-100 dark:hover:bg-slate-700 border border-pink-200/80 dark:border-slate-700 disabled:opacity-50 disabled:cursor-not-allowed transition cursor-pointer flex items-center justify-center shrink-0"
                 >
-                  {isUploadingImage ? (
-                    <Loader2 className="w-4 h-4 animate-spin" />
+                  {isCompressingImage ? (
+                    <Loader2 className="w-5 h-5 animate-spin" />
                   ) : (
-                    <Camera className="w-4 h-4" />
+                    <Camera className="w-5 h-5" />
                   )}
                 </button>
 
@@ -651,23 +958,28 @@ export const ClientLiveChat: React.FC<ClientLiveChatProps> = ({
                   onChange={(e) => setInputText(e.target.value)}
                   disabled={isSending}
                   placeholder="Nhập tin nhắn gửi Admin..."
-                  className="flex-1 min-w-0 px-3.5 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-900 dark:text-slate-100 placeholder-slate-400 text-sm md:text-xs focus:outline-none focus:ring-2 focus:ring-pink-500 border border-transparent dark:border-slate-700 disabled:opacity-60"
+                  className="flex-1 min-w-0 min-h-[44px] px-3.5 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-900 dark:text-slate-100 placeholder-slate-400 text-[16px] md:text-xs focus:outline-none focus:ring-2 focus:ring-pink-500 border border-transparent dark:border-slate-700 disabled:opacity-60"
                 />
 
                 <button
                   type="submit"
-                  disabled={isBusy || (!inputText.trim() && !pendingImageUrl)}
+                  disabled={isBusy || (!inputText.trim() && !pendingImage)}
                   aria-label="Gửi tin nhắn"
-                  className="px-3.5 py-2.5 rounded-xl bg-pink-600 hover:bg-pink-700 text-white font-bold text-xs flex items-center justify-center gap-1.5 shrink-0 shadow-md shadow-pink-600/20 disabled:opacity-50 disabled:cursor-not-allowed transition cursor-pointer"
+                  className="min-h-[44px] px-3.5 sm:px-4 py-2 rounded-xl bg-pink-600 hover:bg-pink-700 text-white font-bold text-xs flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 shadow-md shadow-pink-600/20 disabled:opacity-50 disabled:cursor-not-allowed transition cursor-pointer"
                 >
-                  {isBusy ? (
+                  {isCompressingImage ? (
                     <>
-                      <Loader2 className="w-4 h-4 animate-spin" />
-                      <span>Đang tải...</span>
+                      <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                      <span>Đang nén ảnh...</span>
+                    </>
+                  ) : isSending ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                      <span>Đang gửi...</span>
                     </>
                   ) : (
                     <>
-                      <Send className="w-4 h-4" />
+                      <Send className="w-4 h-4 shrink-0" />
                       <span>Gửi</span>
                     </>
                   )}
@@ -678,27 +990,69 @@ export const ClientLiveChat: React.FC<ClientLiveChatProps> = ({
         </div>
       )}
 
+      {/* Modal phóng to ảnh toàn màn hình dễ xem chi tiết bill trên điện thoại */}
       {previewImageUrl && (
         <div
           role="dialog"
           aria-modal="true"
-          onClick={() => setPreviewImageUrl(null)}
-          className="fixed inset-0 z-[100] bg-black/85 backdrop-blur-xs flex items-center justify-center p-4"
+          aria-label="Xem ảnh toàn màn hình"
+          onClick={() => {
+            setPreviewImageUrl(null);
+            setIsPreviewZoomed(false);
+          }}
+          className="fixed inset-0 z-[120] bg-black/95 flex flex-col"
         >
-          <button
-            type="button"
-            onClick={() => setPreviewImageUrl(null)}
-            aria-label="Đóng xem ảnh"
-            className="absolute top-4 right-4 w-10 h-10 rounded-full bg-white/15 hover:bg-white/25 text-white flex items-center justify-center cursor-pointer transition"
-          >
-            <X className="w-6 h-6" />
-          </button>
-          <img
-            src={previewImageUrl}
-            alt="Xem ảnh phóng to"
+          <div
             onClick={(e) => e.stopPropagation()}
-            className="max-w-full max-h-[85vh] rounded-2xl object-contain shadow-2xl"
-          />
+            className="flex items-center justify-between px-4 py-3 pt-[max(0.75rem,env(safe-area-inset-top))] shrink-0"
+          >
+            <button
+              type="button"
+              onClick={() => setIsPreviewZoomed((z) => !z)}
+              className="min-h-[44px] px-3.5 py-2 rounded-xl bg-white/15 hover:bg-white/25 text-white text-xs font-bold flex items-center gap-1.5 border border-white/20 cursor-pointer transition"
+            >
+              {isPreviewZoomed ? (
+                <>
+                  <ZoomOut className="w-4 h-4" />
+                  <span>Thu vừa</span>
+                </>
+              ) : (
+                <>
+                  <ZoomIn className="w-4 h-4" />
+                  <span>Phóng to</span>
+                </>
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setPreviewImageUrl(null);
+                setIsPreviewZoomed(false);
+              }}
+              aria-label="Đóng xem ảnh"
+              className="min-w-[44px] min-h-[44px] px-3.5 py-2 rounded-xl bg-white/20 hover:bg-white/30 text-white text-xs font-bold flex items-center justify-center gap-1.5 border border-white/25 cursor-pointer transition"
+            >
+              <X className="w-5 h-5" />
+              <span>Đóng</span>
+            </button>
+          </div>
+
+          <div className="flex-1 min-h-0 overflow-auto flex items-center justify-center p-3 sm:p-6">
+            <img
+              src={previewImageUrl}
+              alt="Xem ảnh phóng to"
+              onClick={(e) => {
+                e.stopPropagation();
+                setIsPreviewZoomed((z) => !z);
+              }}
+              className={
+                isPreviewZoomed
+                  ? 'max-w-none w-auto h-auto rounded-lg shadow-2xl cursor-zoom-out'
+                  : 'max-w-full max-h-full rounded-xl object-contain shadow-2xl cursor-zoom-in'
+              }
+            />
+          </div>
         </div>
       )}
     </>

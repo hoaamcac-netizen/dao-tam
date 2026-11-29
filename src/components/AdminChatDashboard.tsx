@@ -1,15 +1,19 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useLayoutEffect, useRef, useMemo } from 'react';
 import {
   collection,
   query,
   orderBy,
   limit,
+  startAfter,
+  getDocs,
   onSnapshot,
   doc,
   writeBatch,
   updateDoc,
   deleteDoc,
   increment,
+  type QueryDocumentSnapshot,
+  type DocumentData,
 } from 'firebase/firestore';
 import { ref, uploadBytes, getDownloadURL } from 'firebase/storage';
 import { onAuthStateChanged, User } from 'firebase/auth';
@@ -25,8 +29,20 @@ import {
   X,
   Loader2,
   Camera,
+  ChevronUp,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react';
 import { UserProfile } from '../types';
+import {
+  compressChatImage,
+  formatImageSizeLabel,
+  formatLiveChatSendError,
+  withChatTimeout,
+  CHAT_IMAGE_TIMEOUT_MS,
+  type CompressedChatImageResult,
+} from '../utils/imageCompression';
+import { useMobileVisualViewport } from '../utils/useMobileVisualViewport';
 
 export interface SupportChatMessage {
   id: string;
@@ -47,13 +63,32 @@ export interface SupportChatSession {
   unreadCount: number;
 }
 
+interface PendingCompressedImage extends CompressedChatImageResult {
+  previewUrl: string;
+}
+
 interface AdminChatDashboardProps {
   currentUser?: UserProfile | null;
 }
 
-const MAX_IMAGE_BYTES = 2 * 1024 * 1024; // 2MB
-const ALLOWED_MIME_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
-const ALLOWED_EXTENSIONS = /\.(jpe?g|png|webp)$/i;
+const CHAT_PAGE_SIZE = 25;
+
+function mapSnapshotDocToAdminMessage(
+  docSnap: QueryDocumentSnapshot<DocumentData>
+): SupportChatMessage {
+  const data = docSnap.data() || {};
+  const isAdminSender = data.senderType === 'admin' || Boolean(data.isAdmin);
+  return {
+    id: docSnap.id,
+    text: String(data.text || ''),
+    imageUrl: data.imageUrl ? String(data.imageUrl) : undefined,
+    createdAt: Number(data.createdAt || Date.now()),
+    senderType: isAdminSender ? ('admin' as const) : ('user' as const),
+    senderName: isAdminSender
+      ? 'Admin'
+      : String(data.senderName || data.displayName || 'Độc giả'),
+  };
+}
 
 export const AdminChatDashboard: React.FC<AdminChatDashboardProps> = ({
   currentUser: propUser,
@@ -63,21 +98,68 @@ export const AdminChatDashboard: React.FC<AdminChatDashboardProps> = ({
   const [isAuthLoading, setIsAuthLoading] = useState(true);
   const [sessions, setSessions] = useState<SupportChatSession[]>([]);
   const [selectedChatId, setSelectedChatId] = useState<string | null>(null);
-  const [messages, setMessages] = useState<SupportChatMessage[]>([]);
+
+  // Phân trang tối ưu Read: realtime chỉ giữ 25 tin gần nhất, tin cũ tải bằng getDocs khi bấm nút
+  const [realtimeMessages, setRealtimeMessages] = useState<SupportChatMessage[]>([]);
+  const [olderMessages, setOlderMessages] = useState<SupportChatMessage[]>([]);
+  const [hasMoreOlder, setHasMoreOlder] = useState(false);
+  const [hasLoadedOlderOnce, setHasLoadedOlderOnce] = useState(false);
+  const [isLoadingMessages, setIsLoadingMessages] = useState(false);
+  const [isLoadingOlder, setIsLoadingOlder] = useState(false);
+
   const [replyText, setReplyText] = useState('');
-  const [pendingImageUrl, setPendingImageUrl] = useState<string | null>(null);
-  const [isUploadingImage, setIsUploadingImage] = useState(false);
+  const [pendingImage, setPendingImage] = useState<PendingCompressedImage | null>(null);
+  const [isCompressingImage, setIsCompressingImage] = useState(false);
   const [isSending, setIsSending] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [previewImageUrl, setPreviewImageUrl] = useState<string | null>(null);
+  const [isPreviewZoomed, setIsPreviewZoomed] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
+  const compressingRef = useRef(false);
   const sendingRef = useRef(false);
   const clearingUnreadChatRef = useRef<string | null>(null);
+  const pendingImageRef = useRef<PendingCompressedImage | null>(null);
+
+  const oldestRealtimeDocRef = useRef<QueryDocumentSnapshot<DocumentData> | null>(null);
+  const olderCursorDocRef = useRef<QueryDocumentSnapshot<DocumentData> | null>(null);
+  const realtimeMessagesRef = useRef<SupportChatMessage[]>([]);
+  const hasLoadedOlderOnceRef = useRef(false);
+  const preserveScrollRef = useRef<{ prevHeight: number; prevTop: number } | null>(null);
+  const prevLastMsgIdRef = useRef<string | null>(null);
+  const shouldScrollToBottomOnSelectRef = useRef(false);
+
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const mobileViewport = useMobileVisualViewport(Boolean(selectedChatId));
+
+  useEffect(() => {
+    pendingImageRef.current = pendingImage;
+  }, [pendingImage]);
+
+  useEffect(() => {
+    return () => {
+      if (pendingImageRef.current?.previewUrl) {
+        URL.revokeObjectURL(pendingImageRef.current.previewUrl);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!previewImageUrl) return;
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') {
+        setPreviewImageUrl(null);
+        setIsPreviewZoomed(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [previewImageUrl]);
 
   useEffect(() => {
     setIsMounted(true);
@@ -135,49 +217,85 @@ export const AdminChatDashboard: React.FC<AdminChatDashboardProps> = ({
 
   useEffect(() => {
     if (!isMounted || !isAuthorizedAdmin || !selectedChatId) {
-      setMessages([]);
+      setRealtimeMessages([]);
+      setOlderMessages([]);
+      setHasMoreOlder(false);
+      setHasLoadedOlderOnce(false);
+      setIsLoadingMessages(false);
       return;
     }
 
-    setPendingImageUrl(null);
+    if (pendingImageRef.current?.previewUrl) {
+      URL.revokeObjectURL(pendingImageRef.current.previewUrl);
+    }
+    setPendingImage(null);
     setUploadError(null);
+    setIsLoadingMessages(true);
+    setOlderMessages([]);
+    setHasMoreOlder(false);
+    setHasLoadedOlderOnce(false);
+    hasLoadedOlderOnceRef.current = false;
+    oldestRealtimeDocRef.current = null;
+    olderCursorDocRef.current = null;
+    realtimeMessagesRef.current = [];
+    prevLastMsgIdRef.current = null;
+    shouldScrollToBottomOnSelectRef.current = true;
 
     const msgQuery = query(
       collection(db, 'support_chats', selectedChatId, 'messages'),
       orderBy('createdAt', 'desc'),
-      limit(30)
+      limit(CHAT_PAGE_SIZE)
     );
 
     const unsubscribe = onSnapshot(
       msgQuery,
       (snap) => {
-        const loaded: SupportChatMessage[] = (snap?.docs || [])
-          .map((d) => {
-            const data = d.data() || {};
-            const isAdminSender =
-              data.senderType === 'admin' || Boolean(data.isAdmin);
-            return {
-              id: d.id,
-              text: String(data.text || ''),
-              imageUrl: data.imageUrl ? String(data.imageUrl) : undefined,
-              createdAt: Number(data.createdAt || Date.now()),
-              senderType: isAdminSender ? ('admin' as const) : ('user' as const),
-              senderName: isAdminSender
-                ? 'Admin'
-                : String(data.senderName || data.displayName || 'Độc giả'),
-            };
-          })
-          .reverse();
+        const docs = snap?.docs || [];
+        oldestRealtimeDocRef.current = docs.length > 0 ? docs[docs.length - 1] : null;
+        const loaded = docs.map(mapSnapshotDocToAdminMessage).reverse();
 
-        setMessages(Array.isArray(loaded) ? loaded : []);
+        if (hasLoadedOlderOnceRef.current && loaded.length > 0) {
+          const oldestRealtimeTs = loaded[0].createdAt;
+          const loadedIds = new Set(loaded.map((m) => m.id));
+          const spilled = realtimeMessagesRef.current.filter(
+            (m) => !loadedIds.has(m.id) && m.createdAt <= oldestRealtimeTs
+          );
+          if (spilled.length > 0) {
+            setOlderMessages((prevOlder) => {
+              const existingIds = new Set(prevOlder.map((m) => m.id));
+              const additions = spilled.filter((m) => !existingIds.has(m.id));
+              if (additions.length === 0) return prevOlder;
+              return [...prevOlder, ...additions].sort((a, b) => a.createdAt - b.createdAt);
+            });
+          }
+        } else {
+          setHasMoreOlder(docs.length >= CHAT_PAGE_SIZE);
+        }
+
+        realtimeMessagesRef.current = loaded;
+        setRealtimeMessages(loaded);
+        setIsLoadingMessages(false);
       },
       (err) => {
         console.warn('[AdminChatDashboard] Lỗi lắng nghe messages:', err);
+        setIsLoadingMessages(false);
       }
     );
 
     return () => unsubscribe();
   }, [isMounted, isAuthorizedAdmin, selectedChatId]);
+
+  const messages = useMemo(() => {
+    if (olderMessages.length === 0) return realtimeMessages;
+    const byId = new Map<string, SupportChatMessage>();
+    for (const msg of olderMessages) {
+      byId.set(msg.id, msg);
+    }
+    for (const msg of realtimeMessages) {
+      byId.set(msg.id, msg);
+    }
+    return Array.from(byId.values()).sort((a, b) => a.createdAt - b.createdAt);
+  }, [olderMessages, realtimeMessages]);
 
   useEffect(() => {
     if (!selectedChatId || !activeSession || activeSession.unreadCount <= 0) {
@@ -203,12 +321,98 @@ export const AdminChatDashboard: React.FC<AdminChatDashboardProps> = ({
     return () => clearTimeout(timer);
   }, [selectedChatId, activeSession?.unreadCount]);
 
-  useEffect(() => {
-    if (selectedChatId) {
+  useLayoutEffect(() => {
+    const container = scrollContainerRef.current;
+    if (preserveScrollRef.current && container) {
+      const { prevHeight, prevTop } = preserveScrollRef.current;
+      preserveScrollRef.current = null;
+      const heightDiff = container.scrollHeight - prevHeight;
+      container.scrollTop = Math.max(0, prevTop + heightDiff);
+      return;
+    }
+
+    if (!selectedChatId) return;
+    const lastMsgId = messages.length > 0 ? messages[messages.length - 1].id : null;
+
+    if (shouldScrollToBottomOnSelectRef.current && !isLoadingMessages) {
+      shouldScrollToBottomOnSelectRef.current = false;
+      prevLastMsgIdRef.current = lastMsgId;
+      messagesEndRef.current?.scrollIntoView({ behavior: 'auto' });
+      return;
+    }
+
+    if (lastMsgId && lastMsgId !== prevLastMsgIdRef.current) {
+      prevLastMsgIdRef.current = lastMsgId;
       messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
     }
-  }, [messages?.length, selectedChatId]);
+  }, [messages, selectedChatId, isLoadingMessages]);
 
+  // Tải thêm tối đa 25 tin nhắn cũ hơn qua getDocs
+  const handleLoadOlderMessages = async () => {
+    if (!selectedChatId || !isAuthorizedAdmin || isLoadingOlder || !hasMoreOlder) return;
+    const cursor = olderCursorDocRef.current || oldestRealtimeDocRef.current;
+    if (!cursor) {
+      setHasMoreOlder(false);
+      return;
+    }
+
+    const container = scrollContainerRef.current;
+    if (container) {
+      preserveScrollRef.current = {
+        prevHeight: container.scrollHeight,
+        prevTop: container.scrollTop,
+      };
+    }
+
+    setIsLoadingOlder(true);
+    setUploadError(null);
+
+    try {
+      const olderQuery = query(
+        collection(db, 'support_chats', selectedChatId, 'messages'),
+        orderBy('createdAt', 'desc'),
+        startAfter(cursor),
+        limit(CHAT_PAGE_SIZE)
+      );
+
+      const snap = await getDocs(olderQuery);
+      const docs = snap?.docs || [];
+
+      if (docs.length > 0) {
+        olderCursorDocRef.current = docs[docs.length - 1];
+        const loadedOlder = docs.map(mapSnapshotDocToAdminMessage).reverse();
+
+        setOlderMessages((prev) => {
+          const existingIds = new Set(prev.map((m) => m.id));
+          const realtimeIds = new Set(realtimeMessagesRef.current.map((m) => m.id));
+          const uniqueOlder = loadedOlder.filter(
+            (m) => !existingIds.has(m.id) && !realtimeIds.has(m.id)
+          );
+          return [...uniqueOlder, ...prev].sort((a, b) => a.createdAt - b.createdAt);
+        });
+      }
+
+      hasLoadedOlderOnceRef.current = true;
+      setHasLoadedOlderOnce(true);
+      setHasMoreOlder(docs.length >= CHAT_PAGE_SIZE);
+    } catch (err) {
+      preserveScrollRef.current = null;
+      console.warn('[AdminChatDashboard] Lỗi tải thêm tin nhắn cũ:', err);
+      setUploadError('Không thể tải thêm tin nhắn cũ. Vui lòng thử lại.');
+    } finally {
+      setIsLoadingOlder(false);
+    }
+  };
+
+  const handleClearPendingImage = () => {
+    if (isSending || isCompressingImage) return;
+    if (pendingImage?.previewUrl) {
+      URL.revokeObjectURL(pendingImage.previewUrl);
+    }
+    setPendingImage(null);
+  };
+
+  // Tự động nén ảnh ngay trên trình duyệt (Android & iPhone) trước khi gửi
   const handleImageSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
@@ -216,48 +420,45 @@ export const AdminChatDashboard: React.FC<AdminChatDashboardProps> = ({
       !file ||
       !selectedChatId ||
       !isAuthorizedAdmin ||
-      isUploadingImage ||
+      compressingRef.current ||
+      isCompressingImage ||
+      sendingRef.current ||
       isSending
     ) {
       return;
     }
 
     setUploadError(null);
+    compressingRef.current = true;
+    setIsCompressingImage(true);
 
-    const hasValidMime = ALLOWED_MIME_TYPES.has(file.type.toLowerCase());
-    const hasValidExt = ALLOWED_EXTENSIONS.test(file.name || '');
-
-    if (!hasValidMime || !hasValidExt) {
-      setUploadError('Định dạng không hợp lệ! Chỉ chấp nhận ảnh .jpg, .jpeg, .png hoặc .webp.');
-      return;
-    }
-
-    if (file.size > MAX_IMAGE_BYTES) {
-      setUploadError('Ảnh vượt quá dung lượng tối đa 2MB. Vui lòng chọn ảnh nhẹ hơn.');
-      return;
-    }
-
-    setIsUploadingImage(true);
     try {
-      const safeName = (file.name || 'image.jpg').replace(/[^a-zA-Z0-9._-]/g, '_');
-      const storageRef = ref(
-        storage,
-        `support_chat_images/${selectedChatId}/${Date.now()}_${safeName}`
+      const compressed = await withChatTimeout(
+        compressChatImage(file),
+        CHAT_IMAGE_TIMEOUT_MS,
+        'Quá thời gian nén ảnh (10 giây). Vui lòng thử chọn ảnh nhỏ hơn.'
       );
-      await uploadBytes(storageRef, file, {
-        contentType: file.type,
-        cacheControl: 'public, max-age=31536000',
+      const previewUrl = URL.createObjectURL(compressed.blob);
+
+      setPendingImage((prev) => {
+        if (prev?.previewUrl) {
+          URL.revokeObjectURL(prev.previewUrl);
+        }
+        return {
+          ...compressed,
+          previewUrl,
+        };
       });
-      const downloadUrl = await getDownloadURL(storageRef);
-      setPendingImageUrl(downloadUrl);
+
       setTimeout(() => {
         inputRef.current?.focus();
-      }, 50);
-    } catch (err) {
-      console.error('[AdminChatDashboard] Lỗi upload ảnh lên Storage:', err);
-      setUploadError('Không thể tải ảnh lên. Vui lòng thử lại sau.');
+      }, 60);
+    } catch (err: unknown) {
+      console.error('[AdminChatDashboard] Lỗi nén ảnh:', err);
+      setUploadError(formatLiveChatSendError(err));
     } finally {
-      setIsUploadingImage(false);
+      compressingRef.current = false;
+      setIsCompressingImage(false);
     }
   };
 
@@ -265,15 +466,16 @@ export const AdminChatDashboard: React.FC<AdminChatDashboardProps> = ({
   const handleSendReply = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     const text = replyText.trim();
-    const imageUrl = pendingImageUrl;
+    const imageToSend = pendingImage;
 
     if (
-      (!text && !imageUrl) ||
+      (!text && !imageToSend) ||
       !selectedChatId ||
       !isAuthorizedAdmin ||
-      isUploadingImage ||
-      isSending ||
-      sendingRef.current
+      compressingRef.current ||
+      isCompressingImage ||
+      sendingRef.current ||
+      isSending
     ) {
       return;
     }
@@ -284,41 +486,65 @@ export const AdminChatDashboard: React.FC<AdminChatDashboardProps> = ({
     const now = Date.now();
 
     try {
-      const batch = writeBatch(db);
-      const chatDocRef = doc(db, 'support_chats', selectedChatId);
-      const newMsgRef = doc(
-        collection(db, 'support_chats', selectedChatId, 'messages')
+      await withChatTimeout(
+        (async () => {
+          let uploadedImageUrl: string | undefined;
+
+          if (imageToSend) {
+            const storageRef = ref(
+              storage,
+              `support_chat_images/${selectedChatId}/${now}_${imageToSend.fileName}`
+            );
+            await uploadBytes(storageRef, imageToSend.blob, {
+              contentType: 'image/jpeg',
+              cacheControl: 'public, max-age=31536000',
+            });
+            uploadedImageUrl = await getDownloadURL(storageRef);
+          }
+
+          const batch = writeBatch(db);
+          const chatDocRef = doc(db, 'support_chats', selectedChatId);
+          const newMsgRef = doc(
+            collection(db, 'support_chats', selectedChatId, 'messages')
+          );
+
+          batch.set(newMsgRef, {
+            text,
+            ...(uploadedImageUrl ? { imageUrl: uploadedImageUrl } : {}),
+            createdAt: now,
+            senderType: 'admin',
+            senderName: 'Admin',
+          });
+
+          batch.set(
+            chatDocRef,
+            {
+              lastMessage: text || '[Hình ảnh]',
+              lastMessageTime: now,
+              unreadCount: 0,
+              unreadAdminCount: increment(1),
+            },
+            { merge: true }
+          );
+
+          await batch.commit();
+        })(),
+        CHAT_IMAGE_TIMEOUT_MS,
+        'Quá thời gian gửi phản hồi (10 giây). Vui lòng kiểm tra kết nối mạng và thử lại.'
       );
 
-      batch.set(newMsgRef, {
-        text,
-        ...(imageUrl ? { imageUrl } : {}),
-        createdAt: now,
-        senderType: 'admin',
-        senderName: 'Admin',
-      });
-
-      batch.set(
-        chatDocRef,
-        {
-          lastMessage: text || '[Hình ảnh]',
-          lastMessageTime: now,
-          unreadCount: 0,
-          unreadAdminCount: increment(1),
-        },
-        { merge: true }
-      );
-
-      await batch.commit();
-
+      if (imageToSend?.previewUrl) {
+        URL.revokeObjectURL(imageToSend.previewUrl);
+      }
+      setPendingImage(null);
       setReplyText('');
-      setPendingImageUrl(null);
+
       setTimeout(() => {
         inputRef.current?.focus();
       }, 50);
     } catch (err) {
       console.error('[AdminChatDashboard] Lỗi gửi phản hồi:', err);
-      setUploadError('Gửi phản hồi thất bại. Vui lòng thử lại.');
+      setUploadError(formatLiveChatSendError(err));
     } finally {
       sendingRef.current = false;
       setIsSending(false);
@@ -347,7 +573,15 @@ export const AdminChatDashboard: React.FC<AdminChatDashboardProps> = ({
     );
   });
 
-  const isBusy = isUploadingImage || isSending;
+  const isBusy = isCompressingImage || isSending;
+
+  const mobileActiveChatStyle: React.CSSProperties | undefined =
+    selectedChatId && mobileViewport.isMobile && mobileViewport.height
+      ? {
+          height: `${mobileViewport.height}px`,
+          top: `${mobileViewport.offsetTop}px`,
+        }
+      : undefined;
 
   if (!isMounted) {
     return null;
@@ -382,7 +616,7 @@ export const AdminChatDashboard: React.FC<AdminChatDashboardProps> = ({
 
   return (
     <>
-      <div className="w-full h-[650px] max-h-[80vh] flex flex-col bg-white dark:bg-slate-900 rounded-2xl border border-pink-100 dark:border-pink-950/70 shadow-sm overflow-hidden">
+      <div className="w-full h-full min-h-[460px] flex flex-col bg-white dark:bg-slate-900 rounded-2xl border border-pink-100 dark:border-pink-950/70 shadow-sm overflow-hidden">
         <div className="flex-1 flex min-h-0 overflow-hidden">
           {/* CỘT TRÁI: Danh sách khách */}
           <div
@@ -391,31 +625,31 @@ export const AdminChatDashboard: React.FC<AdminChatDashboardProps> = ({
             }`}
           >
             <div className="p-3.5 border-b border-pink-100 dark:border-pink-950/60 bg-white dark:bg-slate-900 space-y-2.5 shrink-0">
-              <div className="flex items-center justify-between">
-                <h2 className="text-sm font-black text-slate-900 dark:text-white flex items-center gap-2">
-                  <ShieldCheck className="w-4 h-4 text-pink-600" />
-                  <span>Hỗ Trợ Độc Giả ({sessions?.length || 0})</span>
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="text-sm font-black text-slate-900 dark:text-white flex items-center gap-2 truncate">
+                  <ShieldCheck className="w-4 h-4 text-pink-600 shrink-0" />
+                  <span className="truncate">Hỗ Trợ Độc Giả ({sessions?.length || 0})</span>
                 </h2>
-                <span className="px-2.5 py-0.5 rounded-full bg-pink-100 dark:bg-pink-950 text-pink-700 dark:text-pink-300 text-[10px] font-bold">
+                <span className="text-[11px] font-bold text-pink-600 dark:text-pink-400 whitespace-nowrap shrink-0">
                   1-1 Live
                 </span>
               </div>
 
               <div className="relative">
-                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
                 <input
                   type="text"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
                   placeholder="Tìm tên, email hoặc tin nhắn..."
-                  className="w-full pl-8 pr-8 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-xs text-slate-800 dark:text-slate-100 placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-pink-500"
+                  className="w-full min-h-[40px] pl-9 pr-9 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-[16px] md:text-xs text-slate-800 dark:text-slate-100 placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-pink-500"
                 />
                 {searchQuery && (
                   <button
                     type="button"
                     onClick={() => setSearchQuery('')}
                     aria-label="Xóa tìm kiếm"
-                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
+                    className="absolute right-2 top-1/2 -translate-y-1/2 p-1.5 text-slate-400 hover:text-slate-600 cursor-pointer"
                   >
                     <X className="w-3.5 h-3.5" />
                   </button>
@@ -441,9 +675,9 @@ export const AdminChatDashboard: React.FC<AdminChatDashboardProps> = ({
                         setConfirmDeleteId(null);
                         setSelectedChatId(session.userId);
                       }}
-                      className={`w-full text-left p-3.5 flex items-start gap-3 transition cursor-pointer ${
+                      className={`w-full text-left p-3.5 min-h-[64px] flex items-start gap-3 transition cursor-pointer ${
                         isSelected
-                          ? 'bg-pink-50/90 dark:bg-pink-950/40 border-l-4 border-pink-600'
+                          ? 'bg-pink-50/90 dark:bg-pink-950/40 ring-1 ring-inset ring-pink-200 dark:ring-pink-900'
                           : 'hover:bg-slate-100/70 dark:hover:bg-slate-800/50'
                       }`}
                     >
@@ -464,7 +698,7 @@ export const AdminChatDashboard: React.FC<AdminChatDashboardProps> = ({
                           <h4 className="text-xs font-bold text-slate-900 dark:text-slate-100 truncate">
                             {session.userName}
                           </h4>
-                          <span className="text-[10px] text-slate-400 shrink-0">
+                          <span className="text-[10px] text-slate-400 shrink-0 tabular-nums">
                             {session.lastMessageTime > 0
                               ? new Date(session.lastMessageTime).toLocaleTimeString('vi-VN', {
                                   hour: '2-digit',
@@ -492,7 +726,7 @@ export const AdminChatDashboard: React.FC<AdminChatDashboardProps> = ({
                       </div>
 
                       {session.unreadCount > 0 && (
-                        <span className="min-w-5 h-5 px-1.5 rounded-full bg-pink-600 text-white text-[10px] font-bold flex items-center justify-center shrink-0 mt-1">
+                        <span className="min-w-5 h-5 px-1.5 rounded-full bg-pink-600 text-white text-[10px] font-bold flex items-center justify-center shrink-0 mt-1 tabular-nums">
                           {session.unreadCount > 99 ? '99+' : session.unreadCount}
                         </span>
                       )}
@@ -505,21 +739,22 @@ export const AdminChatDashboard: React.FC<AdminChatDashboardProps> = ({
 
           {/* CỘT PHẢI: Khung chat với khách */}
           <div
-            className={`flex-1 flex flex-col min-h-0 bg-pink-50/20 dark:bg-slate-900 ${
+            style={mobileActiveChatStyle}
+            className={`flex-1 flex flex-col min-h-0 overflow-x-hidden overscroll-contain bg-pink-50/20 dark:bg-slate-900 ${
               !selectedChatId
                 ? 'hidden md:flex'
-                : 'fixed inset-0 z-50 h-[100dvh] md:static md:inset-auto md:h-auto flex bg-white dark:bg-slate-900'
+                : 'fixed left-0 right-0 top-0 h-[100dvh] z-[70] w-full max-w-[100vw] box-border md:static md:inset-auto md:top-auto md:h-auto flex bg-white dark:bg-slate-900'
             }`}
           >
             {activeSession ? (
               <>
-                <div className="px-3.5 py-3 bg-white dark:bg-slate-900 border-b border-pink-100 dark:border-pink-950/60 flex items-center justify-between gap-2 shrink-0 shadow-2xs">
-                  <div className="flex items-center gap-2.5 min-w-0">
+                <div className="px-3 py-2.5 pt-[max(0.625rem,env(safe-area-inset-top))] md:pt-3 sm:px-3.5 sm:py-3 bg-white dark:bg-slate-900 border-b border-pink-100 dark:border-pink-950/60 flex items-center justify-between gap-2 shrink-0 shadow-2xs">
+                  <div className="flex items-center gap-2 min-w-0">
                     <button
                       type="button"
                       onClick={() => setSelectedChatId(null)}
                       aria-label="Quay lại danh sách"
-                      className="md:hidden inline-flex items-center gap-1 px-2.5 py-2 rounded-xl bg-pink-50 dark:bg-slate-800 text-pink-600 dark:text-pink-300 hover:bg-pink-100 text-xs font-bold transition cursor-pointer shrink-0"
+                      className="md:hidden min-h-[44px] inline-flex items-center gap-1 px-3 py-2 rounded-xl bg-pink-50 dark:bg-slate-800 text-pink-600 dark:text-pink-300 hover:bg-pink-100 text-xs font-bold transition cursor-pointer shrink-0"
                     >
                       <ArrowLeft className="w-4 h-4" />
                       <span>Quay lại</span>
@@ -552,14 +787,14 @@ export const AdminChatDashboard: React.FC<AdminChatDashboardProps> = ({
                       <button
                         type="button"
                         onClick={() => handleConfirmDelete(activeSession.userId)}
-                        className="px-2.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-bold transition cursor-pointer"
+                        className="min-h-[36px] px-2.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-bold transition cursor-pointer"
                       >
                         Xóa ngay
                       </button>
                       <button
                         type="button"
                         onClick={() => setConfirmDeleteId(null)}
-                        className="px-2 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 text-[11px] font-semibold transition cursor-pointer"
+                        className="min-h-[36px] px-2.5 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 text-[11px] font-semibold transition cursor-pointer"
                       >
                         Hủy
                       </button>
@@ -570,15 +805,55 @@ export const AdminChatDashboard: React.FC<AdminChatDashboardProps> = ({
                       onClick={() => setConfirmDeleteId(activeSession.userId)}
                       title="Xóa cuộc hội thoại"
                       aria-label="Xóa cuộc hội thoại"
-                      className="p-2 rounded-xl text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 transition cursor-pointer shrink-0"
+                      className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 transition cursor-pointer shrink-0"
                     >
                       <Trash2 className="w-4 h-4" />
                     </button>
                   )}
                 </div>
 
-                <div className="flex-1 min-h-0 overflow-y-auto p-4 space-y-3 bg-pink-50/25 dark:bg-slate-950/40 text-xs">
-                  {(messages || []).map((msg) => {
+                <div
+                  ref={scrollContainerRef}
+                  className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden overscroll-contain p-3 sm:p-4 space-y-3 bg-pink-50/25 dark:bg-slate-950/40 text-xs"
+                >
+                  {/* Nút Tải thêm tin nhắn cũ ở đầu khung chat (1 lượt getDocs khi bấm) */}
+                  {hasMoreOlder && (
+                    <div className="flex justify-center pb-1">
+                      <button
+                        type="button"
+                        onClick={handleLoadOlderMessages}
+                        disabled={isLoadingOlder}
+                        className="min-h-[44px] px-4 py-2 rounded-xl bg-white dark:bg-slate-800 hover:bg-pink-50 dark:hover:bg-slate-700 text-pink-600 dark:text-pink-400 border border-pink-200 dark:border-slate-700 text-xs font-bold flex items-center justify-center gap-1.5 shadow-2xs transition cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
+                      >
+                        {isLoadingOlder ? (
+                          <>
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            <span>Đang tải tin nhắn cũ...</span>
+                          </>
+                        ) : (
+                          <>
+                            <ChevronUp className="w-4 h-4" />
+                            <span>Tải thêm tin nhắn cũ</span>
+                          </>
+                        )}
+                      </button>
+                    </div>
+                  )}
+
+                  {hasLoadedOlderOnce && !hasMoreOlder && messages.length > 0 && (
+                    <p className="text-center text-[11px] text-slate-400 dark:text-slate-500 py-1">
+                      Đã hiển thị toàn bộ lịch sử tin nhắn
+                    </p>
+                  )}
+
+                  {isLoadingMessages && messages.length === 0 && (
+                    <div className="flex items-center justify-center py-6 text-slate-400 gap-2 text-xs">
+                      <Loader2 className="w-4 h-4 animate-spin text-pink-500" />
+                      <span>Đang tải tin nhắn gần nhất...</span>
+                    </div>
+                  )}
+
+                  {messages.map((msg) => {
                     const isFromAdmin = msg.senderType === 'admin';
 
                     return (
@@ -587,7 +862,7 @@ export const AdminChatDashboard: React.FC<AdminChatDashboardProps> = ({
                         className={`flex flex-col ${isFromAdmin ? 'items-end' : 'items-start'}`}
                       >
                         <div
-                          className={`max-w-[85%] sm:max-w-[70%] px-3.5 py-2.5 rounded-2xl text-xs break-words shadow-xs space-y-1.5 ${
+                          className={`max-w-[85%] sm:max-w-[70%] px-3.5 py-2.5 rounded-2xl text-xs break-words [overflow-wrap:anywhere] shadow-xs space-y-1.5 ${
                             isFromAdmin
                               ? 'bg-pink-600 text-white rounded-br-xs'
                               : 'bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-100 rounded-bl-xs border border-pink-100 dark:border-slate-700'
@@ -605,20 +880,24 @@ export const AdminChatDashboard: React.FC<AdminChatDashboardProps> = ({
                           {msg.imageUrl && (
                             <button
                               type="button"
-                              onClick={() => setPreviewImageUrl(msg.imageUrl!)}
-                              className="block rounded-xl overflow-hidden border border-black/10 dark:border-white/10 focus:outline-none focus:ring-2 focus:ring-pink-400 cursor-zoom-in"
-                              title="Nhấn để phóng to ảnh"
+                              onClick={() => {
+                                setIsPreviewZoomed(false);
+                                setPreviewImageUrl(msg.imageUrl!);
+                              }}
+                              className="block max-w-full rounded-xl overflow-hidden border border-black/10 dark:border-white/10 focus:outline-none focus:ring-2 focus:ring-pink-400 cursor-zoom-in bg-black/5 dark:bg-black/20"
+                              title="Nhấn để phóng to toàn màn hình"
                             >
                               <img
                                 src={msg.imageUrl}
                                 alt="Ảnh đính kèm"
-                                className="max-w-[230px] max-h-[230px] w-auto h-auto object-cover"
+                                loading="lazy"
+                                className="w-full max-w-[min(230px,62vw)] sm:max-w-[240px] max-h-[260px] object-contain"
                               />
                             </button>
                           )}
                           {msg.text && <p className="whitespace-pre-wrap">{msg.text}</p>}
                         </div>
-                        <span className="text-[10px] text-slate-400 mt-1 px-1">
+                        <span className="text-[10px] text-slate-400 mt-1 px-1 tabular-nums">
                           {new Date(msg.createdAt).toLocaleTimeString('vi-VN', {
                             hour: '2-digit',
                             minute: '2-digit',
@@ -633,55 +912,81 @@ export const AdminChatDashboard: React.FC<AdminChatDashboardProps> = ({
                 {uploadError && (
                   <div
                     role="alert"
-                    className="mx-3 mt-2 px-3 py-2 rounded-xl bg-rose-50 dark:bg-rose-950/70 border border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300 text-[11px] font-medium flex items-center justify-between gap-2 shrink-0"
+                    className="mx-3 mt-2 px-3 py-2 rounded-xl bg-rose-50 dark:bg-rose-950/70 border border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300 text-xs font-medium flex items-center justify-between gap-2 shrink-0"
                   >
-                    <span className="flex items-center gap-1.5">
+                    <span className="flex items-center gap-1.5 min-w-0">
                       <AlertCircle className="w-4 h-4 shrink-0" />
-                      <span>{uploadError}</span>
+                      <span className="break-words">{uploadError}</span>
                     </span>
                     <button
                       type="button"
                       onClick={() => setUploadError(null)}
                       aria-label="Đóng thông báo lỗi"
-                      className="text-rose-500 hover:text-rose-700 cursor-pointer shrink-0"
+                      className="min-w-[32px] min-h-[32px] flex items-center justify-center text-rose-500 hover:text-rose-700 cursor-pointer shrink-0"
                     >
-                      <X className="w-3.5 h-3.5" />
+                      <X className="w-4 h-4" />
                     </button>
                   </div>
                 )}
 
-                {pendingImageUrl && (
-                  <div className="px-3 pt-2 bg-white dark:bg-slate-900 border-t border-pink-100/70 dark:border-slate-800 flex items-center gap-2 shrink-0">
-                    <div className="relative inline-block">
-                      <img
-                        src={pendingImageUrl}
-                        alt="Ảnh sắp gửi"
-                        className="w-14 h-14 rounded-xl object-cover border border-pink-200 dark:border-pink-800"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => setPendingImageUrl(null)}
-                        aria-label="Xóa ảnh đính kèm"
-                        className="absolute -top-1.5 -right-1.5 w-5 h-5 rounded-full bg-rose-600 text-white flex items-center justify-center shadow-sm hover:bg-rose-700 cursor-pointer"
-                      >
-                        <X className="w-3 h-3" />
-                      </button>
+                {isCompressingImage && (
+                  <div className="px-3 py-2 bg-pink-50 dark:bg-slate-800 border-t border-pink-100 dark:border-slate-700 flex items-center gap-2 shrink-0 text-xs font-semibold text-pink-700 dark:text-pink-300">
+                    <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                    <span>Đang nén ảnh để gửi nhanh &amp; tiết kiệm dung lượng...</span>
+                  </div>
+                )}
+
+                {pendingImage && !isCompressingImage && (
+                  <div className="px-3 py-2 bg-white dark:bg-slate-900 border-t border-pink-100/80 dark:border-slate-800 flex items-center justify-between gap-2.5 shrink-0">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <div className="relative shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setIsPreviewZoomed(false);
+                            setPreviewImageUrl(pendingImage.previewUrl);
+                          }}
+                          className="block rounded-xl overflow-hidden border border-pink-200 dark:border-pink-800 cursor-zoom-in"
+                          title="Xem trước toàn màn hình"
+                        >
+                          <img
+                            src={pendingImage.previewUrl}
+                            alt="Ảnh đã nén sắp gửi"
+                            className="w-12 h-12 object-cover"
+                          />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleClearPendingImage}
+                          disabled={isBusy}
+                          aria-label="Xóa ảnh đính kèm"
+                          className="absolute -top-2 -right-2 w-6 h-6 rounded-full bg-rose-600 text-white flex items-center justify-center shadow-sm hover:bg-rose-700 cursor-pointer disabled:opacity-50"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                      <div className="min-w-0">
+                        <p className="text-xs font-semibold text-slate-700 dark:text-slate-200 truncate">
+                          Ảnh đã nén sẵn sàng gửi tới độc giả
+                        </p>
+                        <p className="text-[11px] text-slate-400 tabular-nums">
+                          {formatImageSizeLabel(pendingImage.sizeBytes)} · {pendingImage.width}×{pendingImage.height}px
+                        </p>
+                      </div>
                     </div>
-                    <span className="text-[11px] text-slate-500 dark:text-slate-400">
-                      Ảnh đã sẵn sàng gửi tới độc giả
-                    </span>
                   </div>
                 )}
 
                 <form
                   onSubmit={handleSendReply}
-                  className="sticky bottom-0 p-3 bg-white dark:bg-slate-900 border-t border-pink-100 dark:border-pink-950/60 shrink-0 flex items-center gap-2 pb-[max(0.75rem,env(safe-area-inset-bottom))]"
+                  className="shrink-0 w-full max-w-full px-2.5 sm:px-3 py-2.5 bg-white dark:bg-slate-900 border-t border-pink-100 dark:border-pink-950/60 flex items-center gap-2 pb-[max(0.625rem,env(safe-area-inset-bottom))]"
                 >
                   <input
                     ref={fileInputRef}
                     type="file"
-                    accept=".jpg,.jpeg,.png,.webp,image/jpeg,image/png,image/webp"
+                    accept="image/*"
                     onChange={handleImageSelect}
+                    disabled={isBusy}
                     className="hidden"
                   />
 
@@ -689,14 +994,14 @@ export const AdminChatDashboard: React.FC<AdminChatDashboardProps> = ({
                     type="button"
                     onClick={() => fileInputRef.current?.click()}
                     disabled={isBusy}
-                    aria-label="Gửi hình ảnh (.jpg, .png, .webp, tối đa 2MB)"
-                    title="Đính kèm ảnh (tối đa 2MB)"
-                    className="p-2.5 rounded-xl bg-pink-50 dark:bg-slate-800 text-pink-600 dark:text-pink-400 hover:bg-pink-100 dark:hover:bg-slate-700 border border-pink-200/80 dark:border-slate-700 disabled:opacity-50 disabled:cursor-not-allowed transition cursor-pointer shrink-0"
+                    aria-label="Chọn hoặc chụp ảnh gửi độc giả"
+                    title="Đính kèm ảnh (tự động nén nhẹ)"
+                    className="min-w-[44px] min-h-[44px] rounded-xl bg-pink-50 dark:bg-slate-800 text-pink-600 dark:text-pink-400 hover:bg-pink-100 dark:hover:bg-slate-700 border border-pink-200/80 dark:border-slate-700 disabled:opacity-50 disabled:cursor-not-allowed transition cursor-pointer flex items-center justify-center shrink-0"
                   >
-                    {isUploadingImage ? (
-                      <Loader2 className="w-4 h-4 animate-spin" />
+                    {isCompressingImage ? (
+                      <Loader2 className="w-5 h-5 animate-spin" />
                     ) : (
-                      <Camera className="w-4 h-4" />
+                      <Camera className="w-5 h-5" />
                     )}
                   </button>
 
@@ -707,22 +1012,27 @@ export const AdminChatDashboard: React.FC<AdminChatDashboardProps> = ({
                     onChange={(e) => setReplyText(e.target.value)}
                     disabled={isSending}
                     placeholder={`Trả lời ${activeSession.userName} với tư cách Admin...`}
-                    className="flex-1 min-w-0 px-4 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-900 dark:text-slate-100 placeholder-slate-400 text-sm md:text-xs focus:outline-none focus:ring-2 focus:ring-pink-500 border border-transparent dark:border-slate-700 disabled:opacity-60"
+                    className="flex-1 min-w-0 min-h-[44px] px-3.5 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-900 dark:text-slate-100 placeholder-slate-400 text-[16px] md:text-xs focus:outline-none focus:ring-2 focus:ring-pink-500 border border-transparent dark:border-slate-700 disabled:opacity-60"
                   />
 
                   <button
                     type="submit"
-                    disabled={isBusy || (!replyText.trim() && !pendingImageUrl)}
-                    className="px-4 py-2.5 rounded-xl bg-pink-600 hover:bg-pink-700 text-white font-bold text-xs flex items-center gap-1.5 shadow-md shadow-pink-600/20 disabled:opacity-50 disabled:cursor-not-allowed transition cursor-pointer shrink-0"
+                    disabled={isBusy || (!replyText.trim() && !pendingImage)}
+                    className="min-h-[44px] px-3.5 sm:px-4 py-2 rounded-xl bg-pink-600 hover:bg-pink-700 text-white font-bold text-xs flex items-center justify-center gap-1.5 whitespace-nowrap shadow-md shadow-pink-600/20 disabled:opacity-50 disabled:cursor-not-allowed transition cursor-pointer shrink-0"
                   >
-                    {isBusy ? (
+                    {isCompressingImage ? (
                       <>
-                        <Loader2 className="w-4 h-4 animate-spin" />
-                        <span>Đang tải...</span>
+                        <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                        <span>Đang nén ảnh...</span>
+                      </>
+                    ) : isSending ? (
+                      <>
+                        <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                        <span>Đang gửi...</span>
                       </>
                     ) : (
                       <>
-                        <Send className="w-4 h-4" />
+                        <Send className="w-4 h-4 shrink-0" />
                         <span>Gửi</span>
                       </>
                     )}
@@ -746,27 +1056,69 @@ export const AdminChatDashboard: React.FC<AdminChatDashboardProps> = ({
         </div>
       </div>
 
+      {/* Modal phóng to ảnh toàn màn hình dễ xem chi tiết bill */}
       {previewImageUrl && (
         <div
           role="dialog"
           aria-modal="true"
-          onClick={() => setPreviewImageUrl(null)}
-          className="fixed inset-0 z-[100] bg-black/85 backdrop-blur-xs flex items-center justify-center p-4"
+          aria-label="Xem ảnh toàn màn hình"
+          onClick={() => {
+            setPreviewImageUrl(null);
+            setIsPreviewZoomed(false);
+          }}
+          className="fixed inset-0 z-[120] bg-black/95 flex flex-col"
         >
-          <button
-            type="button"
-            onClick={() => setPreviewImageUrl(null)}
-            aria-label="Đóng xem ảnh"
-            className="absolute top-4 right-4 w-10 h-10 rounded-full bg-white/15 hover:bg-white/25 text-white flex items-center justify-center cursor-pointer transition"
-          >
-            <X className="w-6 h-6" />
-          </button>
-          <img
-            src={previewImageUrl}
-            alt="Xem ảnh phóng to"
+          <div
             onClick={(e) => e.stopPropagation()}
-            className="max-w-full max-h-[85vh] rounded-2xl object-contain shadow-2xl"
-          />
+            className="flex items-center justify-between px-4 py-3 pt-[max(0.75rem,env(safe-area-inset-top))] shrink-0"
+          >
+            <button
+              type="button"
+              onClick={() => setIsPreviewZoomed((z) => !z)}
+              className="min-h-[44px] px-3.5 py-2 rounded-xl bg-white/15 hover:bg-white/25 text-white text-xs font-bold flex items-center gap-1.5 border border-white/20 cursor-pointer transition"
+            >
+              {isPreviewZoomed ? (
+                <>
+                  <ZoomOut className="w-4 h-4" />
+                  <span>Thu vừa</span>
+                </>
+              ) : (
+                <>
+                  <ZoomIn className="w-4 h-4" />
+                  <span>Phóng to</span>
+                </>
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setPreviewImageUrl(null);
+                setIsPreviewZoomed(false);
+              }}
+              aria-label="Đóng xem ảnh"
+              className="min-w-[44px] min-h-[44px] px-3.5 py-2 rounded-xl bg-white/20 hover:bg-white/30 text-white text-xs font-bold flex items-center justify-center gap-1.5 border border-white/25 cursor-pointer transition"
+            >
+              <X className="w-5 h-5" />
+              <span>Đóng</span>
+            </button>
+          </div>
+
+          <div className="flex-1 min-h-0 overflow-auto flex items-center justify-center p-3 sm:p-6">
+            <img
+              src={previewImageUrl}
+              alt="Xem ảnh phóng to"
+              onClick={(e) => {
+                e.stopPropagation();
+                setIsPreviewZoomed((z) => !z);
+              }}
+              className={
+                isPreviewZoomed
+                  ? 'max-w-none w-auto h-auto rounded-lg shadow-2xl cursor-zoom-out'
+                  : 'max-w-full max-h-full rounded-xl object-contain shadow-2xl cursor-zoom-in'
+              }
+            />
+          </div>
         </div>
       )}
     </>

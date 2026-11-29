@@ -371,9 +371,20 @@ span.bg-yellow-500:not(.genre-filter-btn),
 .bg-amber-400:not(.genre-filter-btn),
 .bg-amber-500:not(.genre-filter-btn),
 .bg-yellow-400:not(.genre-filter-btn),
-.bg-yellow-500:not(.genre-filter-btn) {
+.bg-yellow-500:not(.genre-filter-btn),
+.bg-\[\#f59e0b\]:not(.genre-filter-btn) {
   background-color: #f59e0b !important;
   color: #0f172a !important;
+  -webkit-text-fill-color: #0f172a !important;
+}
+
+.bg-amber-400:not(.genre-filter-btn) *,
+.bg-amber-500:not(.genre-filter-btn) *,
+.bg-yellow-400:not(.genre-filter-btn) *,
+.bg-yellow-500:not(.genre-filter-btn) *,
+.bg-\[\#f59e0b\]:not(.genre-filter-btn) * {
+  color: #0f172a !important;
+  -webkit-text-fill-color: #0f172a !important;
 }
 
 /* ==========================================================================
@@ -513,6 +524,14 @@ html.dark span:not(.status-keep):not(.badge-full):not(.badge-ongoing):not([data-
   color: #ffffff !important;
 }
 
+/* Bảo vệ tương phản: Các thẻ/banner nền sáng pastel (chưa có dark:bg-*) giữ chữ tối rõ nét trong Dark Mode, tuyệt đối không bị chữ trắng trên nền sáng */
+html.dark :is(.bg-pink-50, .bg-pink-100, .bg-pink-200, .bg-rose-50, .bg-rose-100, .bg-rose-200, .bg-blue-50, .bg-blue-100, .bg-blue-200, .bg-sky-50, .bg-sky-100, .bg-sky-200, .bg-emerald-50, .bg-emerald-100, .bg-emerald-200, .bg-green-50, .bg-green-100, .bg-green-200, .bg-yellow-50, .bg-yellow-100, .bg-yellow-200, .bg-amber-50, .bg-amber-100, .bg-amber-200, .bg-indigo-50, .bg-indigo-100, .bg-indigo-200):not([class*="dark:bg-"]):not(.bundle-discount-block):not(.genre-filter-btn):not(.badge-reading-progress) :is(h1, h2, h3, h4, h5, h6, p, label, strong, .text-slate-500, .text-slate-600, .text-slate-700, .text-slate-800, .text-slate-900, .text-gray-600, .text-gray-700, .text-gray-800, .text-gray-900) {
+  color: #111827 !important;
+}
+html.dark :is(.bg-pink-50, .bg-pink-100, .bg-pink-200, .bg-rose-50, .bg-rose-100, .bg-rose-200, .bg-blue-50, .bg-blue-100, .bg-blue-200, .bg-sky-50, .bg-sky-100, .bg-sky-200, .bg-emerald-50, .bg-emerald-100, .bg-emerald-200, .bg-green-50, .bg-green-100, .bg-green-200, .bg-yellow-50, .bg-yellow-100, .bg-yellow-200, .bg-amber-50, .bg-amber-100, .bg-amber-200, .bg-indigo-50, .bg-indigo-100, .bg-indigo-200):not([class*="dark:bg-"]):not(.bundle-discount-block):not(.genre-filter-btn):not(.badge-reading-progress) span:not([class*="bg-"]):not([class*="text-pink"]):not([class*="text-rose"]):not([class*="text-emerald"]):not([class*="text-green"]):not([class*="text-amber"]):not([class*="text-yellow"]):not([class*="text-blue"]):not([class*="text-indigo"]) {
+  color: #111827 !important;
+}
+
 /* ==========================================================================
    CÁC PHẦN TỬ CÓ CLASS dark:text-black HOẶC dark:text-gray-900
    ÉP MÀU CHỮ THÀNH MÀU ĐEN ĐỂ ĐẢM BẢO TƯƠNG PHẢN CHỮ ĐEN TRÊN NỀN SÁNG
@@ -607,9 +626,15 @@ html.dark .genre-badge.text-blue-300 {
 .genre-filter-btn.border-blue-300 {
   border-color: #93c5fd !important;
 }
+.genre-filter-btn.bg-blue-300,
+.genre-filter-btn.bg-blue-300 *,
+.genre-filter-btn.bg-yellow-500,
+.genre-filter-btn.bg-yellow-500 * {
+  color: #0f172a !important;
+  -webkit-text-fill-color: #0f172a !important;
+}
 .genre-filter-btn.bg-blue-300 {
   background-color: #93c5fd !important;
-  color: #ffffff !important;
   border-color: #93c5fd !important;
 }
 
@@ -887,20 +912,64 @@ html.dark .novel-sidebar-card button:not(.bg-pink-600):not(.bg-gradient-to-r) {
 }
 
 /* ==========================================================================
-   CHƯƠNG TRUYỆN (CHAPTER READER) TRONG DARK MODE:
-   CHỮ TRẮNG SẮC NÉT TRÊN NỀN TỐI - TUYỆT ĐỐI KHÔNG BỊ CHỮ ĐEN NỀN ĐEN
+   CHƯƠNG TRUYỆN (CHAPTER READER) - ĐỘC LẬP HOÀN TOÀN VỚI LIGHT/DARK MODE CỦA WEB
    ========================================================================== */
-html.dark .reader-container,
-html.dark .reader-container article,
-html.dark .reader-container .chapter-paragraph,
-html.dark .reader-container .chapter-sentence,
-html.dark .reader-container .tts-karaoke-chunk:not(.tts-karaoke-active),
-html.dark .reader-container h1,
-html.dark .reader-container h2,
-html.dark .reader-container h3,
-html.dark .reader-container p {
-  color: #ffffff !important;
-  -webkit-text-fill-color: #ffffff !important;
+html.light .reader-container[data-reader-theme="light"].min-h-screen,
+html.dark .reader-container[data-reader-theme="light"].min-h-screen,
+.reader-container[data-reader-theme="light"] {
+  background-color: #FFFFFF !important;
+  color: #111111 !important;
+}
+
+html.light .reader-container[data-reader-theme="light"] :is(article, article h1, .chapter-paragraph, .chapter-sentence:not(.tts-karaoke-active), .tts-karaoke-chunk:not(.tts-karaoke-active)),
+html.dark .reader-container[data-reader-theme="light"] :is(article, article h1, .chapter-paragraph, .chapter-sentence:not(.tts-karaoke-active), .tts-karaoke-chunk:not(.tts-karaoke-active)) {
+  color: #111111 !important;
+  -webkit-text-fill-color: #111111 !important;
+}
+
+html.light .reader-container[data-reader-theme="sepia"].min-h-screen,
+html.dark .reader-container[data-reader-theme="sepia"].min-h-screen,
+.reader-container[data-reader-theme="sepia"] {
+  background-color: #F5ECD7 !important;
+  color: #1F1F1F !important;
+}
+
+html.light .reader-container[data-reader-theme="sepia"] :is(article, article h1, .chapter-paragraph, .chapter-sentence:not(.tts-karaoke-active), .tts-karaoke-chunk:not(.tts-karaoke-active)),
+html.dark .reader-container[data-reader-theme="sepia"] :is(article, article h1, .chapter-paragraph, .chapter-sentence:not(.tts-karaoke-active), .tts-karaoke-chunk:not(.tts-karaoke-active)) {
+  color: #1F1F1F !important;
+  -webkit-text-fill-color: #1F1F1F !important;
+}
+
+html.light .reader-container[data-reader-theme="dark"].min-h-screen,
+html.dark .reader-container[data-reader-theme="dark"].min-h-screen,
+.reader-container[data-reader-theme="dark"] {
+  background-color: #121212 !important;
+  color: #EAEAEA !important;
+}
+
+html.light .reader-container[data-reader-theme="dark"] :is(article, article h1, .chapter-paragraph, .chapter-sentence:not(.tts-karaoke-active), .tts-karaoke-chunk:not(.tts-karaoke-active)),
+html.dark .reader-container[data-reader-theme="dark"] :is(article, article h1, .chapter-paragraph, .chapter-sentence:not(.tts-karaoke-active), .tts-karaoke-chunk:not(.tts-karaoke-active)) {
+  color: #EAEAEA !important;
+  -webkit-text-fill-color: #EAEAEA !important;
+}
+
+html.dark .reader-theme-btn-light {
+  background-color: #FFFFFF !important;
+  color: #111111 !important;
+  -webkit-text-fill-color: #111111 !important;
+}
+
+html.dark .reader-theme-btn-sepia {
+  background-color: #F5ECD7 !important;
+  color: #1F1F1F !important;
+  -webkit-text-fill-color: #1F1F1F !important;
+}
+
+html.light .reader-theme-btn-dark,
+html.dark .reader-theme-btn-dark {
+  background-color: #121212 !important;
+  color: #EAEAEA !important;
+  -webkit-text-fill-color: #EAEAEA !important;
 }
 
 /* Thanh điều hướng Reader trên cùng & dưới cùng */
@@ -909,7 +978,7 @@ html.dark .reader-container .fixed.top-0 {
   background-color: rgba(11, 15, 25, 0.96) !important;
 }
 
-html.dark .reader-container .fixed.top-0 button,
+html.dark .reader-container .fixed.top-0 button:not(.reader-theme-btn-light):not(.reader-theme-btn-sepia):not(.reader-theme-btn-dark),
 html.dark .reader-container .fixed.top-0 span:not(.text-blue-600):not(.text-rose-500) {
   color: #ffffff !important;
   -webkit-text-fill-color: #ffffff !important;

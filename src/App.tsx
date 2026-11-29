@@ -78,6 +78,8 @@ import { SearchBar } from './components/SearchBar';
 import { ContinueReadingBanner } from './components/ContinueReadingBanner';
 import { EdgeTTSFloatingAudioBar } from './components/EdgeTTSFloatingAudioBar';
 import { UserPurchasedNovelsPage } from './components/UserPurchasedNovelsPage';
+import { AuthorChapterListPage } from './components/AuthorChapterListPage';
+import { AuthorEditChapterPage } from './components/AuthorEditChapterPage';
 import { unlockVipItemOnServer } from './services/vipSecurityService';
 import { 
   loginWithGoogle, 
@@ -327,10 +329,13 @@ function DaoTamApp() {
   const [isEditProfileOpen, setIsEditProfileOpen] = useState(false);
   const [isRegisterCreatorOpen, setIsRegisterCreatorOpen] = useState(false);
 
-  // Dedicated Full Page Views State (Hình 3, 4, 5, 6, 7 & Đăng nhiều chương / Đăng chương mới / Admin toàn trang / Tủ truyện của bạn)
-  const [activePageView, setActivePageView] = useState<'my-novels' | 'submit-novel' | 'reading-history' | 'saved-novels' | 'stats' | 'edit-novel' | 'batch-upload' | 'publish-chapter' | 'admin' | 'purchased-novels' | null>(null);
+  // Dedicated Full Page Views State (Hình 3, 4, 5, 6, 7 & Đăng nhiều chương / Đăng chương mới / Admin toàn trang / Tủ truyện của bạn / Danh sách chương & Chỉnh sửa chương)
+  const [activePageView, setActivePageView] = useState<'my-novels' | 'submit-novel' | 'reading-history' | 'saved-novels' | 'stats' | 'edit-novel' | 'batch-upload' | 'publish-chapter' | 'admin' | 'purchased-novels' | 'author-chapters' | 'author-edit-chapter' | null>(null);
   const [batchUploadingNovel, setBatchUploadingNovel] = useState<Novel | null>(null);
   const [publishingChapterNovel, setPublishingChapterNovel] = useState<Novel | null>(null);
+  const [managingChaptersNovel, setManagingChaptersNovel] = useState<Novel | null>(null);
+  const [editingChapterTarget, setEditingChapterTarget] = useState<Chapter | null>(null);
+  const [editingChapterPool, setEditingChapterPool] = useState<Chapter[]>([]);
   const [batchProgress, setBatchProgress] = useState<{ active: boolean; novelTitle: string; saved: number; total: number } | null>(null);
 
   // 10 Exact Menu Items Modals State (Figures 1-11)
@@ -627,6 +632,10 @@ function DaoTamApp() {
             selectedVoiceId: parsed.selectedVoiceId || 'vi-VN-NamMinhNeural',
             autoHighlight: parsed.autoHighlight !== undefined ? Boolean(parsed.autoHighlight) : true,
             audioEngine: parsed.audioEngine || 'native',
+            textAlign:
+              parsed.textAlign === 'center' || parsed.textAlign === 'right'
+                ? parsed.textAlign
+                : 'left',
           };
         }
       }
@@ -642,6 +651,7 @@ function DaoTamApp() {
       selectedVoiceId: 'vi-VN-NamMinhNeural',
       autoHighlight: true,
       audioEngine: 'native',
+      textAlign: 'left',
     };
   });
 
@@ -2421,6 +2431,8 @@ function DaoTamApp() {
     setPublishingChapterNovel(novel);
     setBatchUploadingNovel(null);
     setEditingNovel(null);
+    setManagingChaptersNovel(null);
+    setEditingChapterTarget(null);
     setIsEditNovelOpen(false);
     setIsAdminOpen(false);
     setSelectedNovel(null);
@@ -2429,6 +2441,100 @@ function DaoTamApp() {
     setActivePageView('publish-chapter');
     navigate(`/truyen/${novel.slug || novel.id}/dang-chuong`);
     window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  // Chuyển sang TRANG 1: Danh sách chương của tác phẩm (TUYỆT ĐỐI KHÔNG nhảy sang trang đọc truyện hay mở modal)
+  const handleOpenAuthorChapterList = (novel: Novel) => {
+    setManagingChaptersNovel(novel);
+    setEditingChapterTarget(null);
+    setBatchUploadingNovel(null);
+    setPublishingChapterNovel(null);
+    setEditingNovel(null);
+    setIsEditNovelOpen(false);
+    setIsAdminOpen(false);
+    setSelectedNovel(null);
+    setSelectedChapter(null);
+    setSelectedCreator(null);
+    setActivePageView('author-chapters');
+    navigate(`/truyen/${novel.slug || novel.id}/danh-sach-chuong`);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  // Chuyển sang TRANG 2: Chỉnh sửa chương (TUYỆT ĐỐI KHÔNG dùng modal)
+  const handleOpenAuthorEditChapter = (
+    novel: Novel,
+    chapter: Chapter,
+    allChapters?: Chapter[]
+  ) => {
+    setManagingChaptersNovel(novel);
+    setEditingChapterTarget(chapter);
+    if (Array.isArray(allChapters) && allChapters.length > 0) {
+      setEditingChapterPool(allChapters);
+    } else if (Array.isArray(novel.chapters) && novel.chapters.length > 0) {
+      setEditingChapterPool(novel.chapters);
+    }
+    setBatchUploadingNovel(null);
+    setPublishingChapterNovel(null);
+    setEditingNovel(null);
+    setIsEditNovelOpen(false);
+    setIsAdminOpen(false);
+    setSelectedNovel(null);
+    setSelectedChapter(null);
+    setSelectedCreator(null);
+    setActivePageView('author-edit-chapter');
+    navigate(`/truyen/${novel.slug || novel.id}/chuong/${chapter.number}/chinh-sua`);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  // Đồng bộ state cục bộ & cache sau khi chỉnh sửa/xóa chương tại 2 trang Quản lý chương
+  const handleSyncAuthorNovelChapters = (
+    novelId: string,
+    updatedChapters: Chapter[],
+    savedChapter?: Chapter
+  ) => {
+    const sorted = [...(updatedChapters || [])].sort((a, b) => Number(a.number) - Number(b.number));
+    const latestChap = sorted[sorted.length - 1];
+    const nextLatestTitle = latestChap
+      ? latestChap.title?.startsWith('Chương')
+        ? latestChap.title
+        : `Chương ${latestChap.number}: ${latestChap.title}`
+      : 'Chưa có chương';
+
+    setEditingChapterPool(sorted);
+    if (savedChapter) {
+      setEditingChapterTarget(savedChapter);
+      if (typeof savedChapter.content === 'string') {
+        const chapPayload = JSON.stringify({
+          content: savedChapter.content,
+          wordCount: savedChapter.wordCount || 0,
+          audioUrl: savedChapter.audioUrl || '',
+          audioUrlMale: savedChapter.audioUrlMale || '',
+          audioUrlFemale: savedChapter.audioUrlFemale || '',
+        });
+        const tsStr = String(Date.now());
+        safeSetItem(makeChapterCacheKey(novelId, savedChapter.number), chapPayload);
+        safeSetItem(makeChapterCacheTsKey(novelId, savedChapter.number), tsStr);
+        safeSetItem(makeChapterCacheKey(novelId, savedChapter.id), chapPayload);
+        safeSetItem(makeChapterCacheTsKey(novelId, savedChapter.id), tsStr);
+      }
+    }
+
+    const patchNovel = (n: Novel): Novel => ({
+      ...n,
+      chapters: sorted,
+      totalChapters: sorted.length,
+      latestChapterNumber: latestChap ? Number(latestChap.number) : 0,
+      latestChapterTitle: nextLatestTitle,
+      updatedAt: Date.now(),
+    });
+
+    setNovels((prev) => {
+      const next = (prev || []).map((n) => (n.id === novelId ? patchNovel(n) : n));
+      saveNovelsToStorage(next);
+      return next;
+    });
+    setManagingChaptersNovel((prev) => (prev && prev.id === novelId ? patchNovel(prev) : prev));
+    setSelectedNovel((prev) => (prev && prev.id === novelId ? patchNovel(prev) : prev));
   };
 
   // Xuất bản chương mới cho bộ truyện (Đồng bộ vào State, localStorage và máy chủ)
@@ -2836,18 +2942,38 @@ function DaoTamApp() {
     }
 
     // 4. Các URL theo bộ truyện: /truyen/:novelId/...
+    const authorChaptersMatch = pathname.match(/^\/truyen\/([^/]+)\/danh-sach-chuong$/);
+    const authorEditChapterMatch = pathname.match(/^\/truyen\/([^/]+)\/chuong\/([^/]+)\/chinh-sua$/);
     const batchMatch = pathname.match(/^\/truyen\/([^/]+)\/dang-nhieu-chuong$/);
     const publishMatch = pathname.match(/^\/truyen\/([^/]+)\/dang-chuong$/);
     const editMatch = pathname.match(/^\/truyen\/([^/]+)\/chinh-sua$/);
     const chapterMatch =
-      !batchMatch && !publishMatch && !editMatch
+      !authorChaptersMatch && !authorEditChapterMatch && !batchMatch && !publishMatch && !editMatch
         ? pathname.match(/^\/truyen\/([^/]+)\/chuong\/([^/]+)$/) ||
           pathname.match(/^\/truyen\/([^/]+)\/([^/]+)$/)
         : null;
-    const novelMatch = !batchMatch && !publishMatch && !editMatch && !chapterMatch ? pathname.match(/^\/truyen\/([^/]+)$/) : null;
+    const novelMatch =
+      !authorChaptersMatch &&
+      !authorEditChapterMatch &&
+      !batchMatch &&
+      !publishMatch &&
+      !editMatch &&
+      !chapterMatch
+        ? pathname.match(/^\/truyen\/([^/]+)$/)
+        : null;
 
-    if (batchMatch || publishMatch || editMatch || chapterMatch || novelMatch) {
+    if (
+      authorChaptersMatch ||
+      authorEditChapterMatch ||
+      batchMatch ||
+      publishMatch ||
+      editMatch ||
+      chapterMatch ||
+      novelMatch
+    ) {
       const rawId = decodeURIComponent(
+        authorChaptersMatch ? authorChaptersMatch[1] :
+        authorEditChapterMatch ? authorEditChapterMatch[1] :
         batchMatch ? batchMatch[1] :
         publishMatch ? publishMatch[1] :
         editMatch ? editMatch[1] :
@@ -2879,6 +3005,48 @@ function DaoTamApp() {
       let foundNovel = findInList(novels);
 
       const applyResolvedNovel = async (novelItem: Novel) => {
+        if (authorChaptersMatch) {
+          setManagingChaptersNovel(novelItem);
+          setEditingChapterTarget(null);
+          setActivePageView('author-chapters');
+          setSelectedNovel(null);
+          setSelectedChapter(null);
+          setSelectedCreator(null);
+          setIsResolvingRoute(false);
+          setRouteError(null);
+          return;
+        }
+        if (authorEditChapterMatch) {
+          let pool = Array.isArray(novelItem.chapters) ? novelItem.chapters : [];
+          if (pool.length === 0) {
+            try {
+              const fetchedChaps = await fetchChaptersForNovel(novelItem.id);
+              if (Array.isArray(fetchedChaps) && fetchedChaps.length > 0) {
+                pool = fetchedChaps;
+              }
+            } catch {}
+          }
+          const targetNum = parseInt(decodeURIComponent(authorEditChapterMatch[2]).replace(/[^0-9]/g, ''), 10);
+          const matchedChap =
+            pool.find((c) => Number(c.number) === targetNum) ||
+            pool[0] || {
+              id: `${novelItem.id}-c${targetNum || 1}`,
+              number: targetNum || 1,
+              title: `Chương ${targetNum || 1}`,
+              slug: `chuong-${targetNum || 1}`,
+              content: '',
+            };
+          setManagingChaptersNovel(pool !== novelItem.chapters ? { ...novelItem, chapters: pool } : novelItem);
+          setEditingChapterPool(pool);
+          setEditingChapterTarget(matchedChap);
+          setActivePageView('author-edit-chapter');
+          setSelectedNovel(null);
+          setSelectedChapter(null);
+          setSelectedCreator(null);
+          setIsResolvingRoute(false);
+          setRouteError(null);
+          return;
+        }
         if (editMatch) {
           setEditingNovel(novelItem);
           setActivePageView('edit-novel');
@@ -4222,11 +4390,7 @@ function DaoTamApp() {
               handleSelectNovel(novel);
             }}
             onViewChapterList={(novel) => {
-              handleSelectNovel(novel);
-              setTimeout(() => {
-                const el = document.getElementById('danh-sach-chuong');
-                if (el) el.scrollIntoView({ behavior: 'smooth' });
-              }, 200);
+              handleOpenAuthorChapterList(novel);
             }}
             onBatchUploadChapters={handleOpenBatchUpload}
             onAddNewChapter={handleOpenPublishChapter}
@@ -4237,13 +4401,47 @@ function DaoTamApp() {
             onDeleteNovel={handleDeleteNovel}
             onUpdateNovelFlags={handleUpdateNovelFlags}
           />
+        ) : activePageView === 'author-chapters' && managingChaptersNovel ? (
+          /* TRANG 1: DANH SÁCH CHƯƠNG CỦA TÁC PHẨM (DẠNG TRANG RIÊNG, KHÔNG POPUP/MODAL) */
+          <AuthorChapterListPage
+            novel={managingChaptersNovel}
+            onHomeClick={handleReturnToHome}
+            onBackToMyNovels={() => {
+              setManagingChaptersNovel(null);
+              setEditingChapterTarget(null);
+              setActivePageView('my-novels');
+              navigate('/tu-truyen');
+            }}
+            onAddChapter={handleOpenPublishChapter}
+            onEditChapter={handleOpenAuthorEditChapter}
+            onViewChapter={(novelItem, ch) => {
+              handleSelectChapter(novelItem, ch);
+            }}
+            onNovelChaptersSynced={(novelId, syncedChaps) =>
+              handleSyncAuthorNovelChapters(novelId, syncedChaps)
+            }
+          />
+        ) : activePageView === 'author-edit-chapter' && managingChaptersNovel && editingChapterTarget ? (
+          /* TRANG 2: CHỈNH SỬA CHƯƠNG (DẠNG TRANG RIÊNG, KHÔNG POPUP/MODAL) */
+          <AuthorEditChapterPage
+            novel={managingChaptersNovel}
+            chapter={editingChapterTarget}
+            chaptersList={editingChapterPool}
+            onBackToList={() => {
+              handleOpenAuthorChapterList(managingChaptersNovel);
+            }}
+            onSelectChapterToEdit={handleOpenAuthorEditChapter}
+            onChapterSaved={(novelId, savedChap, allChaps) =>
+              handleSyncAuthorNovelChapters(novelId, allChaps, savedChap)
+            }
+          />
         ) : activePageView === 'publish-chapter' && publishingChapterNovel ? (
           /* TRANG ĐĂNG CHƯƠNG MỚI (TÍNH TOÁN CHƯƠNG KẾ TIẾP CỦA CHƯƠNG MỚI NHẤT, SOẠN THẢO VÀ PHÁT HÀNH) */
           <PublishChapterPage
             novel={publishingChapterNovel}
             onClose={() => {
               if (publishingChapterNovel) {
-                navigate(`/truyen/${publishingChapterNovel.slug || publishingChapterNovel.id}`);
+                handleOpenAuthorChapterList(publishingChapterNovel);
               } else {
                 navigate('/tu-truyen');
                 setActivePageView('my-novels');
@@ -4252,11 +4450,7 @@ function DaoTamApp() {
             }}
             onSaveChapter={handlePublishNewChapter}
             onViewChapterList={(novel) => {
-              handleSelectNovel(novel);
-              setTimeout(() => {
-                const el = document.getElementById('danh-sach-chuong');
-                if (el) el.scrollIntoView({ behavior: 'smooth' });
-              }, 200);
+              handleOpenAuthorChapterList(novel);
             }}
             onHomeClick={handleReturnToHome}
           />
@@ -5039,6 +5233,7 @@ function DaoTamApp() {
           setActivePageView('submit-novel');
         }}
         onOpenEditNovel={handleOpenEditNovel}
+        onViewChapterList={handleOpenAuthorChapterList}
       />
 
       {/* Report Novel Modal (Báo Cáo Vi Phạm: Bản Quyền, 18+, Reup, Bôi Nhọ VN, Khác) */}

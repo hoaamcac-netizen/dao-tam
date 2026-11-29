@@ -2694,6 +2694,105 @@ export async function fetchChaptersForNovel(novelId: string): Promise<Chapter[]>
 }
 
 /**
+ * Tải toàn bộ danh sách chương ĐẦY ĐỦ NỘI DUNG của một truyện bằng tối thiểu lượt đọc Firestore (dành cho tính năng Tải TXT).
+ * Sắp xếp tăng dần từ Chương 1 -> Chương cuối.
+ */
+export async function fetchAllChaptersWithContent(
+  novelId: string,
+  fallbackNovel?: Novel | null
+): Promise<Chapter[]> {
+  if (!novelId) return [];
+  const candidateNovelIds = Array.from(
+    new Set([novelId.trim(), normalizeStoryId(novelId)].filter(Boolean))
+  );
+
+  const chapterByNumber = new Map<number, Chapter>();
+  const mergeChapters = (items: any[]) => {
+    const cleaned = filterOutDummyChapters(items);
+    for (const raw of cleaned) {
+      const num = Number(raw?.number) || 0;
+      if (num <= 0) continue;
+      const existing = chapterByNumber.get(num);
+      const nextContent =
+        typeof raw?.content === 'string' && raw.content.trim().length > 0
+          ? raw.content
+          : existing?.content || '';
+      chapterByNumber.set(num, {
+        ...(existing || {}),
+        ...raw,
+        ...extractChapterAudioFields(raw),
+        id: raw?.id || existing?.id || `${novelId}-c${num}`,
+        number: num,
+        title: (raw?.title || existing?.title || `Chương ${num}`).trim(),
+        slug: raw?.slug || existing?.slug || `chuong-${num}`,
+        content: nextContent,
+      });
+    }
+  };
+
+  for (const targetNovelId of candidateNovelIds) {
+    try {
+      const snap = await getDocs(collection(db, 'novels', targetNovelId, 'chapters'));
+      if (!snap.empty) {
+        mergeChapters(
+          snap.docs.map((d) => ({
+            ...d.data(),
+            id: d.id,
+          }))
+        );
+      }
+    } catch (e) {
+      console.warn(`Lỗi fetchAllChaptersWithContent từ novels/${targetNovelId}/chapters:`, e);
+    }
+
+    if (chapterByNumber.size === 0) {
+      try {
+        const snapStories = await getDocs(collection(db, 'stories', targetNovelId, 'chapters'));
+        if (!snapStories.empty) {
+          mergeChapters(
+            snapStories.docs.map((d) => ({
+              ...d.data(),
+              id: d.id,
+            }))
+          );
+        }
+      } catch {}
+    }
+
+    if (chapterByNumber.size === 0) {
+      try {
+        const novelDoc = await getDoc(doc(db, 'novels', targetNovelId));
+        if (novelDoc.exists()) {
+          const data = novelDoc.data();
+          if (Array.isArray(data?.chapters) && data.chapters.length > 0) {
+            mergeChapters(data.chapters);
+          }
+        }
+      } catch {}
+    }
+
+    if (chapterByNumber.size > 0) break;
+  }
+
+  if (fallbackNovel && Array.isArray(fallbackNovel.chapters) && fallbackNovel.chapters.length > 0) {
+    for (const ch of filterOutDummyChapters(fallbackNovel.chapters)) {
+      const num = Number(ch?.number) || 0;
+      if (num <= 0) continue;
+      const existing = chapterByNumber.get(num);
+      if (!existing) {
+        chapterByNumber.set(num, { ...ch });
+      } else if (!existing.content && ch.content) {
+        chapterByNumber.set(num, { ...existing, content: ch.content });
+      }
+    }
+  }
+
+  return Array.from(chapterByNumber.values()).sort(
+    (a, b) => (Number(a.number) || 0) - (Number(b.number) || 0)
+  );
+}
+
+/**
  * Khôi phục nội dung trọn vẹn của chương truyện.
  * Tôn trọng 100% văn bản thật do người dùng tải lên, không chèn nội dung ảo.
  */
@@ -4705,6 +4804,8 @@ export async function saveEditedChaptersToSubcollection(
         isVip: Boolean(ch.isVip),
         priceXu: ch.isVip ? Number(ch.priceXu || 0) : 0,
         isHidden: Boolean(ch.isHidden),
+        isDraft: Boolean(ch.isDraft),
+        isSensitive: Boolean(ch.isSensitive),
         authorNote: typeof ch.authorNote === 'string' && ch.authorNote.trim() ? ch.authorNote.trim() : undefined,
         ...extractChapterAudioFields(ch),
         updatedAt: nowTs,
@@ -4727,6 +4828,116 @@ export async function saveEditedChaptersToSubcollection(
     novelId,
     chapters.map((c) => ({ id: c.id, number: c.number }))
   );
+}
+
+/**
+ * Lưu chỉnh sửa 1 chương từ trang Chỉnh sửa chương của Tác giả / Danh sách chương (1 batch write nguyên tử)
+ * Đồng bộ cả subcollection chapter lẫn danh sách metadata chapters trên root novel doc.
+ */
+export async function saveAuthorChapterUpdate(
+  novelId: string,
+  updatedChapter: Chapter,
+  allChaptersMetadata: Chapter[]
+): Promise<void> {
+  if (!novelId || !updatedChapter) return;
+  const nowTs = Date.now();
+  const chNumId = String(updatedChapter.number);
+  const pubAt = getChapterPublishAt(updatedChapter);
+  const batch = writeBatch(db);
+
+  const chapterPayload: Record<string, any> = cleanUndefinedFields({
+    id: updatedChapter.id || `${novelId}-c${updatedChapter.number}`,
+    number: Number(updatedChapter.number),
+    title: (updatedChapter.title || `Chương ${updatedChapter.number}`).trim(),
+    slug: updatedChapter.slug || `chuong-${updatedChapter.number}`,
+    wordCount:
+      updatedChapter.wordCount ||
+      (updatedChapter.content ? updatedChapter.content.split(/\s+/).filter(Boolean).length : 0),
+    publishedDate: updatedChapter.publishedDate || new Date().toISOString().split('T')[0],
+    isVip: Boolean(updatedChapter.isVip),
+    priceXu: updatedChapter.isVip ? Number(updatedChapter.priceXu || 0) : 0,
+    isHidden: Boolean(updatedChapter.isHidden || updatedChapter.isDraft),
+    isDraft: Boolean(updatedChapter.isDraft),
+    isSensitive: Boolean(updatedChapter.isSensitive),
+    ...extractChapterAudioFields(updatedChapter),
+    updatedAt: nowTs,
+  });
+
+  if (typeof updatedChapter.content === 'string') {
+    chapterPayload.content = updatedChapter.content;
+  }
+
+  if (typeof pubAt === 'number' && pubAt > 0) {
+    chapterPayload.publishAt = pubAt;
+    chapterPayload.scheduledPublishAt = pubAt;
+  }
+
+  batch.set(doc(db, 'novels', novelId, 'chapters', chNumId), chapterPayload, { merge: true });
+
+  const strippedChapters = (allChaptersMetadata || [])
+    .map((ch) =>
+      stripChapterContent({
+        ...ch,
+        isHidden: Boolean(ch.isHidden || ch.isDraft),
+      })
+    )
+    .sort((a, b) => Number(a.number) - Number(b.number));
+
+  const latestInfo = resolvePublicLatestChapterInfo(
+    strippedChapters,
+    updatedChapter.title,
+    updatedChapter.number,
+    strippedChapters.length
+  );
+
+  batch.set(
+    doc(db, 'novels', novelId),
+    cleanUndefinedFields({
+      chapters: strippedChapters,
+      totalChapters: strippedChapters.length,
+      latestChapterTitle: latestInfo.latestChapterTitle,
+      latestChapterNumber: latestInfo.latestChapterNumber,
+      updatedAt: nowTs,
+    }),
+    { merge: true }
+  );
+
+  await withTimeout(batch.commit(), 15000, 'Lưu chỉnh sửa chương');
+  clearChapterAudioCache(novelId, [{ id: updatedChapter.id, number: updatedChapter.number }]);
+  try {
+    invalidateNovelsCache();
+  } catch {}
+}
+
+/**
+ * Cập nhật ĐÚNG 1 LỆNH GHI (1 Firestore Write) chỉ chứa các trường thay đổi của 1 chương
+ * (dùng khi bấm Lưu chỉnh sửa chương hoặc gạt công tắc Công khai / Nhạy cảm).
+ */
+export async function patchAuthorChapterFieldsSingleWrite(
+  novelId: string,
+  chapterNumber: number,
+  chapterId: string,
+  changedFields: Record<string, any>
+): Promise<void> {
+  if (!novelId || !changedFields || Object.keys(changedFields).length === 0) return;
+  const nowTs = Date.now();
+  const chNumId = String(chapterNumber);
+  const payload = cleanUndefinedFields({
+    ...changedFields,
+    id: chapterId || `${novelId}-c${chapterNumber}`,
+    number: Number(chapterNumber),
+    updatedAt: nowTs,
+  });
+
+  await withTimeout(
+    setDoc(doc(db, 'novels', novelId, 'chapters', chNumId), payload, { merge: true }),
+    15000,
+    'Cập nhật chương'
+  );
+  clearChapterAudioCache(novelId, [{ id: chapterId, number: chapterNumber }]);
+  try {
+    invalidateNovelsCache();
+  } catch {}
 }
 
 /**

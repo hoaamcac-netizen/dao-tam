@@ -12,10 +12,17 @@ import {
   getChapterPublishAt,
   formatScheduleFull,
   formatScheduleShort,
+  isDeviceFallbackVoice,
 } from '../utils/rulesAndVoices';
 import { useAudio } from '../contexts/AudioContext';
 import { fetchFullChapterContent } from '../firebase/services';
-import { safeSetItem, safeGetItem, safeSessionGetItem, safeSessionSetItem } from '../utils/safeStorage';
+import {
+  safeSetItem,
+  safeGetItem,
+  safeSessionGetItem,
+  safeSessionSetItem,
+  makeChapterCacheKey,
+} from '../utils/safeStorage';
 import { FONT_FAMILY_OPTIONS, resolveReaderFontCss } from '../hooks/useReaderSettings';
 import { AudioChunk, chunkChapterContent } from '../utils/audioChunker';
 import { CommentsSection } from './CommentsSection';
@@ -74,6 +81,14 @@ const DECOY_WARNING_SENTENCES = [
   'Truyện đang đọc tại Đạo Tâm. Mọi trang web sao chép lại đều vi phạm đạo đức và pháp luật.',
   'Đọc bản chính thức tại Đạo Tâm để ủng hộ dịch giả và tác giả.'
 ];
+
+const normalizeParagraphLeadingWhitespace = (value: string): string =>
+  (value || '').replace(/^[\s\u00A0\u3000\u200B]+/u, '');
+
+const isDialogueParagraph = (value: string): boolean => {
+  const trimmed = normalizeParagraphLeadingWhitespace(value);
+  return /^["“\-—]/.test(trimmed);
+};
 
 interface ChapterReaderProps {
   novel: Novel;
@@ -462,12 +477,25 @@ export const ChapterReader: React.FC<ChapterReaderProps> = ({
     chapterAudioMetaTick,
   ]);
 
+  const [chapterVoiceOverride, setChapterVoiceOverride] = useState<{
+    chapterKey: string;
+    voiceId: string;
+  } | null>(null);
+
   const effectiveReaderVoiceId = useMemo(() => {
     void chapterAudioMetaTick;
-    const isCurrentActiveNovel = audioContext.activeNovel?.id === novel.id;
-    const baseVoice = isCurrentActiveNovel
+    const currentChapterKey = makeChapterCacheKey(novel.id, chapter.id);
+    const explicitForChapter =
+      chapterVoiceOverride && chapterVoiceOverride.chapterKey === currentChapterKey
+        ? chapterVoiceOverride.voiceId
+        : null;
+    const isActiveAudioThisChapter =
+      isCurrentChapterAudio && Boolean(audioContext.activeChapter);
+    const baseVoice = explicitForChapter
+      ? explicitForChapter
+      : isActiveAudioThisChapter && !isDeviceFallbackVoice(audioContext.voiceId)
       ? audioContext.voiceId
-      : readerSettings.selectedVoiceId;
+      : 'vi-VN-NamMinhNeural';
     const mergedChapter: Chapter =
       isCurrentChapterAudio && audioContext.activeChapter
         ? {
@@ -483,20 +511,18 @@ export const ChapterReader: React.FC<ChapterReaderProps> = ({
           }
         : chapter;
     return resolveEffectiveVoiceForNovel(baseVoice, readerVoiceAvailability, mergedChapter, {
-      isUserExplicitDevice: Boolean(readerSettings.selectedVoiceExplicitDevice),
+      isUserExplicitDevice: explicitForChapter === 'device-fallback',
       chapterLinksLoaded: !isLoadingFullContent,
     });
   }, [
-    audioContext.activeNovel?.id,
     audioContext.activeChapter,
     audioContext.voiceId,
+    chapterVoiceOverride,
     novel.id,
     chapter,
     isCurrentChapterAudio,
     isLoadingFullContent,
     chapterAudioMetaTick,
-    readerSettings.selectedVoiceId,
-    readerSettings.selectedVoiceExplicitDevice,
     readerVoiceAvailability,
   ]);
 
@@ -577,7 +603,7 @@ export const ChapterReader: React.FC<ChapterReaderProps> = ({
   const groupedParagraphs = useMemo(() => {
     if ((chunks?.length || 0) === 0) {
       return ((chapterFullContent || '').split(/\r?\n+/) || [])
-        .map((p) => p.trim())
+        .map((p) => normalizeParagraphLeadingWhitespace(p).trimEnd())
         .filter(Boolean)
         .map((text, idx) => ({
           paraIndex: idx,
@@ -598,7 +624,9 @@ export const ChapterReader: React.FC<ChapterReaderProps> = ({
       .map(([paraIndex, paraChunks]) => ({
         paraIndex,
         chunks: paraChunks || [],
-        rawText: (paraChunks || []).map((c) => c.text).join(' '),
+        rawText: normalizeParagraphLeadingWhitespace(
+          (paraChunks || []).map((c) => c.rawText || c.text).join(' ')
+        ),
       }));
   }, [chunks, chapterFullContent]);
 
@@ -703,20 +731,34 @@ export const ChapterReader: React.FC<ChapterReaderProps> = ({
   const handleChangeVoice = (newVoiceId: string) => {
     const normalized = normalizeEdgeVoiceId(newVoiceId);
     const isExplicitDevice = normalized === 'device-fallback';
-    setReaderSettings((prev) => {
-      const updated = {
-        ...prev,
-        selectedVoiceId: normalized,
-        selectedVoiceExplicitDevice: isExplicitDevice,
-      };
-      safeSetItem('daotam_reader_settings', JSON.stringify(updated));
-      return updated;
-    });
-    setVoiceId(normalized);
-    if (!isCurrentChapterAudio && isChapterUnlocked && (audioContext.isBarVisible || isAudioActive)) {
+    const currentChapterKey = makeChapterCacheKey(novel.id, chapter.id);
+    setChapterVoiceOverride({ chapterKey: currentChapterKey, voiceId: normalized });
+
+    if (!isExplicitDevice) {
+      setReaderSettings((prev) => {
+        const updated = {
+          ...prev,
+          selectedVoiceId: normalized,
+          selectedVoiceExplicitDevice: false,
+        };
+        safeSetItem('daotam_reader_settings', JSON.stringify(updated));
+        return updated;
+      });
+    }
+
+    if (isCurrentChapterAudio) {
+      setVoiceId(normalized);
+    } else if (isChapterUnlocked) {
       setIsAudioActive(true);
+      safeSetItem('daotam_audio_bar_visible', 'true');
       safeSetItem('daotam_audio_active', 'true');
-      audioContext.playChapter(novel, chapter, true, safeChapters, true).catch(() => {});
+      audioContext.setIsBarVisible(true);
+      audioContext
+        .playChapter(novel, chapter, true, safeChapters, true)
+        .then(() => {
+          setVoiceId(normalized);
+        })
+        .catch(() => {});
     }
   };
 
@@ -884,26 +926,53 @@ export const ChapterReader: React.FC<ChapterReaderProps> = ({
     setTimeout(() => setSavedToast(false), 2000);
   };
 
-  const isDocDark = typeof document !== 'undefined' && document.documentElement.classList.contains('dark');
+  const resolvedReaderTheme: 'light' | 'sepia' | 'dark' =
+    readerSettings.theme === 'light'
+      ? 'light'
+      : readerSettings.theme === 'sepia'
+      ? 'sepia'
+      : 'dark';
+
+  const readerPalette =
+    resolvedReaderTheme === 'light'
+      ? { bg: '#FFFFFF', text: '#111111', meta: '#475569', border: '#e2e8f0' }
+      : resolvedReaderTheme === 'sepia'
+      ? { bg: '#F5ECD7', text: '#1F1F1F', meta: '#5c4b37', border: '#e2d4b7' }
+      : { bg: '#121212', text: '#EAEAEA', meta: '#a1a1aa', border: '#27272a' };
+
+  const activeTextAlign: 'left' | 'center' | 'right' =
+    readerSettings.textAlign === 'center'
+      ? 'center'
+      : readerSettings.textAlign === 'right'
+      ? 'right'
+      : 'left';
+
+  const alignClass =
+    activeTextAlign === 'center'
+      ? 'text-center'
+      : activeTextAlign === 'right'
+      ? 'text-right'
+      : 'text-left';
 
   const getThemeClasses = () => {
-    if (isDocDark || readerSettings.theme === 'dark' || readerSettings.theme === 'midnight') {
-      if (readerSettings.theme === 'midnight') {
-        return 'bg-[#06070a] text-white';
-      }
-      return 'bg-slate-950 text-white';
+    if (resolvedReaderTheme === 'light') {
+      return 'bg-[#FFFFFF] text-[#111111]';
     }
-    if (readerSettings.theme === 'sepia') {
-      return 'reader-theme-sepia bg-[#f8f5eb] text-[#2c2214]';
+    if (resolvedReaderTheme === 'sepia') {
+      return 'reader-theme-sepia bg-[#F5ECD7] text-[#1F1F1F]';
     }
-    return 'bg-slate-50 text-slate-900';
+    return 'bg-[#121212] text-[#EAEAEA]';
   };
 
   if (isAccessBlocked) {
     const latestPublishedChapter =
       safeChapters.length > 0 ? safeChapters[safeChapters.length - 1] : null;
     return (
-      <div className={`min-h-screen overflow-x-hidden pt-20 pb-24 px-4 flex items-center justify-center ${getThemeClasses()}`}>
+      <div
+        data-reader-theme={resolvedReaderTheme}
+        style={{ backgroundColor: readerPalette.bg, color: readerPalette.text }}
+        className={`reader-container min-h-screen overflow-x-hidden pt-20 pb-24 px-4 flex items-center justify-center ${getThemeClasses()}`}
+      >
         <div className="w-full max-w-lg rounded-3xl bg-white dark:bg-slate-900 border border-amber-200 dark:border-amber-800/70 shadow-xl p-6 sm:p-8 text-center space-y-4">
           <div className="w-16 h-16 mx-auto rounded-2xl bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-700/60 flex items-center justify-center text-amber-600 dark:text-amber-400">
             <Clock className="w-8 h-8" />
@@ -960,6 +1029,8 @@ export const ChapterReader: React.FC<ChapterReaderProps> = ({
 
   return (
     <div
+      data-reader-theme={resolvedReaderTheme}
+      style={{ backgroundColor: readerPalette.bg, color: readerPalette.text }}
       className={`reader-container min-h-screen overflow-x-hidden relative transition-colors duration-300 pt-14 ${
         audioContext.isBarVisible && !audioContext.isMinimized
           ? 'pb-64 sm:pb-48'
@@ -1214,9 +1285,9 @@ export const ChapterReader: React.FC<ChapterReaderProps> = ({
           </div>
         </div>
 
-        {/* Reader Settings Panel (Borderless & Flat) */}
+        {/* Reader Settings Panel (Borderless & Flat, cuộn gọn trên điện thoại nhỏ) */}
         {showSettings && (
-          <div className="max-w-4xl mx-auto mt-2.5 p-4 bg-white dark:bg-slate-800 rounded-2xl shadow-[0_4px_25px_-4px_rgba(0,0,0,0.08)] dark:shadow-2xl grid grid-cols-1 sm:grid-cols-3 gap-4 text-xs text-slate-700 dark:text-slate-300">
+          <div className="max-w-4xl mx-auto mt-2.5 p-3.5 sm:p-4 max-h-[calc(100dvh-4.5rem)] overflow-y-auto overscroll-contain bg-white dark:bg-slate-800 rounded-2xl shadow-[0_4px_25px_-4px_rgba(0,0,0,0.08)] dark:shadow-2xl grid grid-cols-1 sm:grid-cols-3 gap-3.5 sm:gap-4 text-xs text-slate-700 dark:text-slate-300">
             {/* Speed Selector */}
             <div>
               <label className="block text-slate-500 dark:text-slate-400 mb-1.5 font-medium">Tốc độ đọc Audio:</label>
@@ -1294,7 +1365,7 @@ export const ChapterReader: React.FC<ChapterReaderProps> = ({
                   setReaderSettings(updated);
                   safeSetItem('daotam_reader_settings', JSON.stringify(updated));
                 }}
-                className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 px-2.5 py-1.5 text-xs font-semibold text-slate-800 dark:text-slate-200 cursor-pointer"
+                className="w-full min-h-[42px] rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 px-2.5 py-1.5 text-[16px] sm:text-xs font-semibold text-slate-800 dark:text-slate-200 cursor-pointer"
               >
                 {(FONT_FAMILY_OPTIONS || []).map((font) => (
                   <option key={font.id} value={font.id}>
@@ -1309,22 +1380,52 @@ export const ChapterReader: React.FC<ChapterReaderProps> = ({
               <label className="block text-slate-500 dark:text-slate-400 mb-1.5 font-medium">Màu nền:</label>
               <div className="grid grid-cols-3 gap-1.5">
                 {[
-                  { id: 'light', label: 'Sáng', bg: 'bg-slate-100 text-slate-800' },
-                  { id: 'sepia', label: 'Ấm', bg: 'bg-[#f8f5eb] text-[#2c2214]' },
-                  { id: 'dark', label: 'Tối', bg: 'bg-slate-900 text-white' },
+                  { id: 'light', label: 'Sáng', bg: 'reader-theme-btn-light bg-[#FFFFFF] text-[#111111] border border-slate-300' },
+                  { id: 'sepia', label: 'Ấm', bg: 'reader-theme-btn-sepia bg-[#F5ECD7] text-[#1F1F1F] border border-amber-300' },
+                  { id: 'dark', label: 'Tối', bg: 'reader-theme-btn-dark bg-[#121212] text-[#EAEAEA] border border-slate-700' },
                 ].map((th) => (
                   <button
                     key={th.id}
+                    type="button"
                     onClick={() => {
-                      const updated = { ...readerSettings, theme: th.id as any };
+                      const updated = { ...readerSettings, theme: th.id as ReaderSettings['theme'] };
                       setReaderSettings(updated);
                       safeSetItem('daotam_reader_settings', JSON.stringify(updated));
                     }}
-                    className={`py-1.5 rounded-lg font-medium text-center transition-all cursor-pointer text-xs ${th.bg} ${
-                      readerSettings.theme === th.id ? 'ring-2 ring-blue-600 font-bold' : ''
+                    className={`min-h-[42px] py-1.5 px-1 rounded-lg font-medium text-center transition-all cursor-pointer text-xs whitespace-nowrap ${th.bg} ${
+                      resolvedReaderTheme === th.id ? 'ring-2 ring-pink-600 font-bold' : ''
                     }`}
                   >
                     {th.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Text Alignment (Căn lề) */}
+            <div>
+              <label className="block text-slate-500 dark:text-slate-400 mb-1.5 font-medium">Căn lề:</label>
+              <div className="grid grid-cols-3 gap-1.5">
+                {[
+                  { id: 'left' as const, label: 'Căn trái' },
+                  { id: 'center' as const, label: 'Căn giữa' },
+                  { id: 'right' as const, label: 'Căn phải' },
+                ].map((alignOpt) => (
+                  <button
+                    key={alignOpt.id}
+                    type="button"
+                    onClick={() => {
+                      const updated = { ...readerSettings, textAlign: alignOpt.id };
+                      setReaderSettings(updated);
+                      safeSetItem('daotam_reader_settings', JSON.stringify(updated));
+                    }}
+                    className={`min-h-[42px] py-1.5 px-1 rounded-lg font-medium text-center transition-all cursor-pointer text-xs whitespace-nowrap ${
+                      activeTextAlign === alignOpt.id
+                        ? 'bg-pink-600 text-white font-bold shadow-sm'
+                        : 'bg-slate-100 dark:bg-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-600'
+                    }`}
+                  >
+                    {alignOpt.label}
                   </button>
                 ))}
               </div>
@@ -1386,11 +1487,17 @@ export const ChapterReader: React.FC<ChapterReaderProps> = ({
           </span>
         </div>
 
-        <h1 className="text-xl sm:text-2xl font-bold text-center text-slate-900 dark:text-slate-100 leading-snug mb-2">
+        <h1
+          style={{ color: readerPalette.text }}
+          className="text-xl sm:text-2xl font-bold text-center leading-snug mb-2"
+        >
           {chapter.title}
         </h1>
 
-        <div className="flex items-center justify-center gap-3 text-xs text-slate-500 dark:text-slate-400 mb-5 sm:mb-8 pb-3 sm:pb-4 border-b border-slate-200 dark:border-slate-800/80 flex-wrap">
+        <div
+          style={{ color: readerPalette.meta, borderColor: readerPalette.border }}
+          className="flex items-center justify-center gap-3 text-xs mb-5 sm:mb-8 pb-3 sm:pb-4 border-b flex-wrap"
+        >
           <span>{displayWordCount} từ</span>
           <span>•</span>
           <span>Cập nhật: {chapter.publishedDate || 'Hôm nay'}</span>
@@ -1416,84 +1523,110 @@ export const ChapterReader: React.FC<ChapterReaderProps> = ({
             fontSize: `${readerSettings.fontSize}px`,
             lineHeight: readerSettings.lineHeight || 1.85,
             fontFamily: resolveReaderFontCss(readerSettings.fontFamily),
+            color: readerPalette.text,
           }}
-          className="text-justify leading-relaxed space-y-4 select-none relative z-10"
+          className={`${alignClass} leading-relaxed space-y-4 select-none relative z-10`}
         >
           {isChapterUnlocked ? (
             isLoadingFullContent && !chapterFullContent ? (
-              <div className="py-12 text-center text-sm text-slate-500 dark:text-slate-400">
+              <div className="py-12 text-center text-sm opacity-75">
                 Đang tải trọn vẹn nội dung chương...
               </div>
             ) : (groupedParagraphs?.length || 0) > 0 ? (
-              <div className="space-y-4 text-justify leading-relaxed">
-                {(groupedParagraphs || []).map((para, idx) => (
-                  <React.Fragment key={para.paraIndex}>
-                    <p className="chapter-paragraph indent-6 text-justify leading-relaxed text-slate-800 dark:text-white">
-                      {(para?.chunks?.length || 0) > 0 ? (
-                        (para?.chunks || []).map((chunk) => {
-                          const isCurrentSentence = currentChunkIndex === chunk.id;
-                          return (
-                            <span
-                              key={chunk.id}
-                              ref={(el) => {
-                                sentenceRefs.current[chunk.id] = el;
-                              }}
-                              onClick={() => seekToChunk(chunk.id)}
-                              className={`chapter-sentence inline rounded-md px-0.5 py-0.5 transition-all duration-150 cursor-pointer text-slate-800 dark:text-white ${
-                                isCurrentSentence
-                                  ? 'tts-karaoke-active font-semibold shadow-xs'
-                                  : 'tts-karaoke-chunk hover:text-pink-600 dark:hover:text-pink-300'
-                              }`}
-                              title="Bấm để nghe từ đoạn này"
-                            >
-                              {(chunk.rawText || chunk.text).split('\n').map((segment, segIdx, arr) => (
-                                <React.Fragment key={segIdx}>
-                                  {segment}
-                                  {segIdx < arr.length - 1 ? (
-                                    <span className="block h-3" aria-hidden="true" />
-                                  ) : (
-                                    ' '
-                                  )}
-                                </React.Fragment>
-                              ))}
-                            </span>
-                          );
-                        })
-                      ) : (
-                        para.rawText
-                      )}
-                    </p>
-
-                    {/* LỚP 4: BẪY CHỮ RÁC (DECOY WATERMARK) - ẨN HOÀN TOÀN KHỎI MẮT ĐỘC GIẢ, NHƯNG LÀM HỎNG TOOL CÀO INNERTEXT */}
-                    {idx % 3 === 1 && (
-                      <span
-                        aria-hidden="true"
-                        className="decoy-watermark select-none pointer-events-none"
+              <div className={`space-y-4 ${alignClass} leading-relaxed`}>
+                {(groupedParagraphs || []).map((para, idx) => {
+                  const shouldIndentDialogue =
+                    activeTextAlign === 'left' && isDialogueParagraph(para.rawText);
+                  return (
+                    <React.Fragment key={para.paraIndex}>
+                      <p
                         style={{
-                          position: 'absolute',
-                          opacity: 0,
-                          userSelect: 'none',
-                          left: '-9999px',
-                          top: '-9999px',
-                          height: 0,
-                          width: 0,
-                          overflow: 'hidden',
-                          pointerEvents: 'none',
+                          textIndent: shouldIndentDialogue ? '1.5em' : '0',
+                          color: readerPalette.text,
                         }}
+                        className={`chapter-paragraph ${alignClass} leading-relaxed`}
                       >
-                        {DECOY_WARNING_SENTENCES[idx % (DECOY_WARNING_SENTENCES?.length || 1)]}
-                      </span>
-                    )}
-                  </React.Fragment>
-                ))}
+                        {(para?.chunks?.length || 0) > 0 ? (
+                          (para?.chunks || []).map((chunk, cIdx) => {
+                            const isCurrentSentence = currentChunkIndex === chunk.id;
+                            const rawChunkText = chunk.rawText || chunk.text;
+                            const normalizedChunkText =
+                              cIdx === 0
+                                ? normalizeParagraphLeadingWhitespace(rawChunkText)
+                                : rawChunkText;
+                            return (
+                              <span
+                                key={chunk.id}
+                                ref={(el) => {
+                                  sentenceRefs.current[chunk.id] = el;
+                                }}
+                                onClick={() => seekToChunk(chunk.id)}
+                                className={`chapter-sentence inline rounded-md px-0.5 py-0.5 transition-all duration-150 cursor-pointer ${
+                                  isCurrentSentence
+                                    ? 'tts-karaoke-active font-semibold shadow-xs'
+                                    : 'tts-karaoke-chunk hover:text-pink-600 dark:hover:text-pink-300'
+                                }`}
+                                title="Bấm để nghe từ đoạn này"
+                              >
+                                {normalizedChunkText.split('\n').map((segment, segIdx, arr) => (
+                                  <React.Fragment key={segIdx}>
+                                    {segment}
+                                    {segIdx < arr.length - 1 ? (
+                                      <span className="block h-3" aria-hidden="true" />
+                                    ) : (
+                                      ' '
+                                    )}
+                                  </React.Fragment>
+                                ))}
+                              </span>
+                            );
+                          })
+                        ) : (
+                          normalizeParagraphLeadingWhitespace(para.rawText)
+                        )}
+                      </p>
+
+                      {/* LỚP 4: BẪY CHỮ RÁC (DECOY WATERMARK) - ẨN HOÀN TOÀN KHỎI MẮT ĐỘC GIẢ, NHƯNG LÀM HỎNG TOOL CÀO INNERTEXT */}
+                      {idx % 3 === 1 && (
+                        <span
+                          aria-hidden="true"
+                          className="decoy-watermark select-none pointer-events-none"
+                          style={{
+                            position: 'absolute',
+                            opacity: 0,
+                            userSelect: 'none',
+                            left: '-9999px',
+                            top: '-9999px',
+                            height: 0,
+                            width: 0,
+                            overflow: 'hidden',
+                            pointerEvents: 'none',
+                          }}
+                        >
+                          {DECOY_WARNING_SENTENCES[idx % (DECOY_WARNING_SENTENCES?.length || 1)]}
+                        </span>
+                      )}
+                    </React.Fragment>
+                  );
+                })}
               </div>
             ) : ((chapterFullContent || '').trim()?.length || 0) > 0 ? (
-              <div className="space-y-4 text-justify leading-relaxed">
-                {((chapterFullContent || '').split(/\r?\n+/).filter(Boolean) || []).map((para: string, idx: number) => (
-                  <React.Fragment key={idx}>
-                    <p className="chapter-paragraph indent-6 text-justify leading-relaxed text-slate-800 dark:text-white">
-                      {para}
-                    </p>
+              <div className={`space-y-4 ${alignClass} leading-relaxed`}>
+                {((chapterFullContent || '').split(/\r?\n+/).filter(Boolean) || []).map((para: string, idx: number) => {
+                  const normalizedPara = normalizeParagraphLeadingWhitespace(para);
+                  const shouldIndentDialogue =
+                    activeTextAlign === 'left' && isDialogueParagraph(normalizedPara);
+                  return (
+                    <React.Fragment key={idx}>
+                      <p
+                        style={{
+                          textIndent: shouldIndentDialogue ? '1.5em' : '0',
+                          color: readerPalette.text,
+                        }}
+                        className={`chapter-paragraph ${alignClass} leading-relaxed`}
+                      >
+                        {normalizedPara}
+                      </p>
                     {/* LỚP 4: BẪY CHỮ RÁC CHO BẢN VĂN BẢN TRUYỀN THỐNG */}
                     {idx % 3 === 1 && (
                       <span
@@ -1514,8 +1647,9 @@ export const ChapterReader: React.FC<ChapterReaderProps> = ({
                         {DECOY_WARNING_SENTENCES[idx % (DECOY_WARNING_SENTENCES?.length || 1)]}
                       </span>
                     )}
-                  </React.Fragment>
-                ))}
+                    </React.Fragment>
+                  );
+                })}
               </div>
             ) : (
               <div className="py-16 text-center text-slate-500 dark:text-slate-400 bg-slate-50/50 dark:bg-slate-900/30 rounded-2xl border border-dashed border-slate-200 dark:border-slate-800 p-8 my-4">

@@ -23,6 +23,7 @@ import {
   getVietnamYearMonthKey,
   getVietnamDateKey,
   updateNovelMetadataInFirestore,
+  fetchAllChaptersWithContent,
   type FinanceStats
 } from '../firebase/services';
 import { extractYouTubeVideoId, buildYouTubeShareUrl } from '../utils/youtube';
@@ -81,7 +82,8 @@ import {
   Calendar,
   Mail,
   ZoomIn,
-  ZoomOut
+  ZoomOut,
+  Download
 } from 'lucide-react';
 import { DaoTamLogo } from './DaoTamLogo';
 import { AdminNovelMp3DrawerModal } from './AdminGitHubAudioManager';
@@ -634,6 +636,62 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
   const [novelStatusFilter, setNovelStatusFilter] = useState<'all' | 'visible' | 'hidden' | 'short_stories' | 'missing_male' | 'missing_female'>('all');
   const [confirmDeleteNovel, setConfirmDeleteNovel] = useState<Novel | null>(null);
   const [isReloadingNovels, setIsReloadingNovels] = useState(false);
+  const [downloadingTxtNovelId, setDownloadingTxtNovelId] = useState<string | null>(null);
+
+  const handleDownloadNovelTxt = async (novel: Novel) => {
+    if (!novel?.id || downloadingTxtNovelId) return;
+    setDownloadingTxtNovelId(novel.id);
+    try {
+      const chapters = await fetchAllChaptersWithContent(novel.id, novel);
+      if (!chapters || chapters.length === 0) {
+        alert(`Truyện "${novel.title}" chưa có chương nào để tải xuống.`);
+        return;
+      }
+
+      const lines: string[] = [
+        `Tên truyện: ${novel.title || ''}`,
+        `Tác giả: ${novel.author || 'Đang cập nhật'}`,
+        '==================================================',
+        '',
+      ];
+
+      for (const ch of chapters) {
+        const rawTitle = (ch.title || '').trim();
+        const heading = /^chương\s+\d+/i.test(rawTitle)
+          ? rawTitle
+          : rawTitle
+          ? `Chương ${ch.number}: ${rawTitle}`
+          : `Chương ${ch.number}`;
+        lines.push(heading);
+        lines.push('');
+        lines.push((ch.content || '').trim() || '(Chương này chưa có nội dung chữ)');
+        lines.push('');
+        lines.push('--------------------------------------------------');
+        lines.push('');
+      }
+
+      const txtContent = '\uFEFF' + lines.join('\n');
+      const blob = new Blob([txtContent], { type: 'text/plain;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const safeFileName = (novel.title || 'truyen')
+        .replace(/[\\/:*?"<>|]+/g, '')
+        .trim()
+        .replace(/\s+/g, '-') || 'truyen';
+
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = `${safeFileName}.txt`;
+      document.body.appendChild(anchor);
+      anchor.click();
+      document.body.removeChild(anchor);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (err: any) {
+      console.error('[AdminDashboardModal] Lỗi tải TXT truyện:', err);
+      alert(`Không thể tải file TXT cho "${novel.title}": ${err?.message || 'Lỗi kết nối hệ thống'}`);
+    } finally {
+      setDownloadingTxtNovelId(null);
+    }
+  };
 
   const openYoutubeManager = (novel: Novel) => {
     setYoutubeManagingNovel(novel);
@@ -1856,7 +1914,7 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
                 <div className="grid grid-cols-2 sm:flex sm:flex-wrap gap-2 pt-1">
                   {(
                     [
-                      { key: 'pending', label: 'Chờ duyệt', count: topUpTabCounts.pending, activeClass: 'bg-amber-500 text-white border-amber-600' },
+                      { key: 'pending', label: 'Chờ duyệt', count: topUpTabCounts.pending, activeClass: 'bg-amber-500 text-slate-950 dark:!text-slate-950 border-amber-600' },
                       { key: 'approved', label: 'Đã duyệt', count: topUpTabCounts.approved, activeClass: 'bg-emerald-600 text-white border-emerald-700' },
                       { key: 'rejected', label: 'Đã từ chối', count: topUpTabCounts.rejected, activeClass: 'bg-rose-600 text-white border-rose-700' },
                       { key: 'all', label: 'Tất cả', count: topUpTabCounts.all, activeClass: 'bg-pink-600 text-white border-pink-700' },
@@ -3013,6 +3071,21 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
 
                       <button
                         type="button"
+                        onClick={() => handleDownloadNovelTxt(novel)}
+                        disabled={downloadingTxtNovelId === novel.id}
+                        className="min-h-[38px] px-3 py-1.5 rounded-xl bg-sky-50 hover:bg-sky-100 text-sky-700 border border-sky-200 text-xs font-bold flex items-center gap-1 cursor-pointer transition disabled:opacity-55 disabled:cursor-wait"
+                        title="Tải toàn bộ các chương của truyện dưới dạng file TXT"
+                      >
+                        {downloadingTxtNovelId === novel.id ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin text-sky-600" />
+                        ) : (
+                          <Download className="w-3.5 h-3.5 text-sky-600" />
+                        )}
+                        <span>{downloadingTxtNovelId === novel.id ? 'Đang tải...' : 'Tải TXT'}</span>
+                      </button>
+
+                      <button
+                        type="button"
                         onClick={() => setMp3ManagingNovel(novel)}
                         className="min-h-[38px] px-3 py-1.5 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 text-xs font-bold flex items-center gap-1 cursor-pointer transition"
                         title="Quản lý và dán link MP3 cho từng chương (Nam Minh & Hằng Nga)"
@@ -3537,7 +3610,7 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
                       type="button"
                       onClick={handleMergeDuplicateUsers}
                       disabled={isMergingUsers || isLoadingUsers}
-                      className="px-3.5 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-white text-xs font-extrabold transition cursor-pointer flex items-center gap-1.5 shadow-xs disabled:opacity-50"
+                      className="px-3.5 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 dark:!text-slate-950 text-xs font-extrabold transition cursor-pointer flex items-center gap-1.5 shadow-xs disabled:opacity-50"
                       title="Quét toàn bộ người dùng trùng email, gộp Xu & truyện vào tài khoản chính và khóa tài khoản phụ"
                     >
                       {isMergingUsers ? (
@@ -3963,9 +4036,9 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
             </div>
           )}
 
-          {/* 11. TAB LIVE CHAT HỖ TRỢ ĐỘC GIả (REALTIME FIRESTORE) */}
+          {/* 11. TAB LIVE CHAT HỖ TRỢ ĐỘC GIẢ (REALTIME FIRESTORE) */}
           {activeTab === 'support_chat' && (
-            <div className="h-[750px] bg-white dark:bg-slate-900 rounded-2xl border border-pink-200 dark:border-pink-900/60 overflow-hidden shadow-sm flex flex-col">
+            <div className="h-[calc(100dvh-7.5rem)] md:h-[700px] lg:h-[750px] bg-white dark:bg-slate-900 rounded-2xl border border-pink-200 dark:border-pink-900/60 overflow-hidden shadow-sm flex flex-col">
               <AdminSupportChat currentUser={user} />
             </div>
           )}

@@ -60,7 +60,7 @@ export const GENRE_CONFIG: GenreConfigItem[] = [
     icon: Swords,
     colorClass:
       'text-yellow-500 border-yellow-500 hover:bg-yellow-500/10',
-    activeClass: 'bg-yellow-500 text-white border-yellow-500 shadow-sm shadow-yellow-500/25',
+    activeClass: 'bg-yellow-500 text-slate-950 border-yellow-500 shadow-sm shadow-yellow-500/25',
     badgeColorClass: 'text-yellow-500',
     href: '/?category=truyen-nam',
   },
@@ -92,7 +92,7 @@ export const GENRE_CONFIG: GenreConfigItem[] = [
     icon: PenTool,
     colorClass:
       'text-blue-300 border-blue-300 hover:bg-blue-300/10',
-    activeClass: 'bg-blue-300 text-white border-blue-300 shadow-sm shadow-blue-300/25',
+    activeClass: 'bg-blue-300 text-slate-950 border-blue-300 shadow-sm shadow-blue-300/25',
     badgeColorClass: 'text-blue-300',
     href: '/?category=truyen-sang-tac',
   },
