@@ -990,6 +990,138 @@ export function isChapterVisibleToReader(
   return !isChapterScheduledPending(chapter, nowMs);
 }
 
+const PLACEHOLDER_UPLOADER_NAMES = new Set([
+  'đạo tâm team',
+  'dao tam team',
+  'daotamteam',
+  'khách độc truyện',
+  'độc giả',
+  'admin',
+]);
+
+/**
+ * Lấy tên người đăng / dịch giả thực tế của bộ truyện (tuyệt đối không gán cứng "Đạo Tâm Team").
+ */
+export function getNovelUploaderName(novel?: Partial<Novel> | any | null): string {
+  if (!novel) return 'Người đăng truyện';
+  const candidates = [
+    novel.uploaderName,
+    novel.posterName,
+    novel.creatorName,
+    novel.editor,
+    novel.submittedBy?.userName,
+    novel.translator,
+    novel.authorName,
+    novel.author,
+  ];
+  for (const val of candidates) {
+    if (typeof val === 'string') {
+      const trimmed = val.trim();
+      if (trimmed && !PLACEHOLDER_UPLOADER_NAMES.has(trimmed.toLowerCase())) {
+        return trimmed;
+      }
+    }
+  }
+  return 'Người đăng truyện';
+}
+
+/**
+ * Kiểm tra bộ truyện có thuộc về tài khoản đang đăng nhập hay không.
+ * Khớp tất cả các trường lưu ID và Email người đăng trong Firestore (không lọc cứng theo 1 trường).
+ */
+export function doesNovelBelongToUser(
+  novel: Partial<Novel> | any | null | undefined,
+  user: any,
+  firebaseUid?: string | null,
+  firebaseEmail?: string | null
+): boolean {
+  if (!novel || !user) return false;
+
+  const uidCandidates = new Set<string>();
+  if (user.id && user.id !== 'guest') uidCandidates.add(String(user.id).trim());
+  if (firebaseUid && firebaseUid !== 'guest') uidCandidates.add(String(firebaseUid).trim());
+
+  const novelIdFields = [
+    novel.uploaderId,
+    novel.userId,
+    novel.authorId,
+    novel.creatorId,
+    novel.createdBy,
+    novel.submittedBy?.userId,
+  ];
+  for (const fieldVal of novelIdFields) {
+    if (typeof fieldVal === 'string') {
+      const clean = fieldVal.trim();
+      if (clean && uidCandidates.has(clean)) {
+        return true;
+      }
+    }
+  }
+
+  const emailCandidates = new Set<string>();
+  if (typeof user.email === 'string' && user.email.trim()) {
+    emailCandidates.add(user.email.trim().toLowerCase());
+  }
+  if (typeof firebaseEmail === 'string' && firebaseEmail.trim()) {
+    emailCandidates.add(firebaseEmail.trim().toLowerCase());
+  }
+
+  if (emailCandidates.size > 0) {
+    const novelEmailFields = [
+      novel.uploaderEmail,
+      novel.creatorEmail,
+      novel.authorEmail,
+      novel.submittedBy?.userEmail,
+      novel.email,
+    ];
+    for (const fieldVal of novelEmailFields) {
+      if (typeof fieldVal === 'string') {
+        const clean = fieldVal.trim().toLowerCase();
+        if (clean && emailCandidates.has(clean)) {
+          return true;
+        }
+      }
+    }
+  }
+
+  const cleanDisplayName =
+    typeof user.displayName === 'string' ? user.displayName.trim().toLowerCase() : '';
+  const isRealDisplayName =
+    Boolean(cleanDisplayName) && !PLACEHOLDER_UPLOADER_NAMES.has(cleanDisplayName);
+
+  const novelNameFields = [
+    novel.uploaderName,
+    novel.posterName,
+    novel.creatorName,
+    novel.authorName,
+    novel.author,
+    novel.editor,
+    novel.translator,
+    novel.submittedBy?.userName,
+  ];
+
+  if (isRealDisplayName) {
+    for (const fieldVal of novelNameFields) {
+      if (typeof fieldVal === 'string' && fieldVal.trim().toLowerCase() === cleanDisplayName) {
+        return true;
+      }
+    }
+  }
+
+  for (const em of emailCandidates) {
+    const prefix = em.split('@')[0]?.trim().toLowerCase();
+    if (prefix && prefix.length >= 3) {
+      for (const fieldVal of novelNameFields) {
+        if (typeof fieldVal === 'string' && fieldVal.trim().toLowerCase() === prefix) {
+          return true;
+        }
+      }
+    }
+  }
+
+  return false;
+}
+
 /**
  * Kiểm tra quyền Admin hoặc Chủ sở hữu (Tác giả / Editor / Người gửi truyện).
  */
@@ -997,33 +1129,7 @@ export function isUserOwnerOrAdmin(user: any, novel?: Partial<Novel> | null): bo
   if (!user) return false;
   if (user.role === 'admin' || checkIsAdmin(user.email)) return true;
   if (!novel) return false;
-
-  const userId = user.id && user.id !== 'guest' ? String(user.id).trim() : '';
-  const userEmail = typeof user.email === 'string' ? user.email.trim().toLowerCase() : '';
-  const userName = typeof user.displayName === 'string' ? user.displayName.trim().toLowerCase() : '';
-
-  if (
-    userId &&
-    ((novel as any).authorId === userId || novel.submittedBy?.userId === userId)
-  ) {
-    return true;
-  }
-  if (
-    userEmail &&
-    ((novel as any).authorEmail?.toLowerCase?.().trim() === userEmail ||
-      novel.submittedBy?.userEmail?.toLowerCase?.().trim() === userEmail)
-  ) {
-    return true;
-  }
-  if (
-    userName &&
-    (novel.author?.trim().toLowerCase() === userName ||
-      novel.editor?.trim().toLowerCase() === userName ||
-      novel.submittedBy?.userName?.trim().toLowerCase() === userName)
-  ) {
-    return true;
-  }
-  return false;
+  return doesNovelBelongToUser(novel, user);
 }
 
 function pad2(n: number): string {

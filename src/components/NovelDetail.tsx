@@ -11,6 +11,7 @@ import {
   isChapterScheduledPending,
   getChapterPublishAt,
   formatScheduleShort,
+  getNovelUploaderName,
 } from '../utils/rulesAndVoices';
 import { checkIsAdmin } from '../firebase/config';
 import { safeSetItem } from '../utils/safeStorage';
@@ -240,7 +241,7 @@ export const NovelDetail: React.FC<NovelDetailProps> = ({
 
   // Author & Uploader
   const authorName = novel.author || 'Đang cập nhật';
-  const uploaderName = novel.editor || novel.submittedBy?.userName || novel.translator || 'Đạo Tâm Team';
+  const uploaderName = getNovelUploaderName(novel);
 
   // Latest chapter
   const latestChapter = (safeChapters?.length || 0) > 0 

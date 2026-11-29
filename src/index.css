@@ -1031,6 +1031,103 @@ html.dark strong.coin-number-pink {
   -webkit-text-fill-color: #e11d48 !important;
 }
 
+/* ==========================================================================
+   KHÓA TƯƠNG PHẢN TOÀN CỤC (LIGHT & DARK MODE):
+   - Nền hồng nhạt / rose nhạt / pastel giữ sáng -> chữ & icon SVG màu #9D174D
+   - Nền trắng giữ sáng / xám nhạt (bg-gray-50..300) -> chữ tối #111827
+   - Không ảnh hưởng các card nền tối (#10121a) chữ trắng trong Dark Mode
+   ========================================================================== */
+
+/* 1. Pill / Badge nền hồng nhạt (.light-pink-pill) */
+html.light .light-pink-pill,
+html.dark .light-pink-pill,
+.light-pink-pill {
+  color: #9D174D !important;
+  -webkit-text-fill-color: #9D174D !important;
+}
+
+html.light .light-pink-pill :is(span, strong, em, p, div, small):not([class*="bg-pink-6"]):not([class*="bg-rose-6"]),
+html.dark .light-pink-pill :is(span, strong, em, p, div, small):not([class*="bg-pink-6"]):not([class*="bg-rose-6"]),
+.light-pink-pill :is(span, strong, em, p, div, small):not([class*="bg-pink-6"]):not([class*="bg-rose-6"]) {
+  color: #9D174D !important;
+  -webkit-text-fill-color: #9D174D !important;
+}
+
+html.light .light-pink-pill svg,
+html.dark .light-pink-pill svg,
+.light-pink-pill svg {
+  color: #9D174D !important;
+  stroke: #9D174D !important;
+}
+
+/* 2. Hộp thông báo quy chuẩn sáng (.light-notice-box) */
+html.light .light-notice-box,
+html.dark .light-notice-box,
+.light-notice-box {
+  background-color: #fdf2f8 !important;
+  color: #111827 !important;
+  -webkit-text-fill-color: #111827 !important;
+}
+
+html.light .light-notice-box :is(p, div, li, span:not(.text-pink-800):not(.text-rose-800):not([class*="text-[#9D174D]"])),
+html.dark .light-notice-box :is(p, div, li, span:not(.text-pink-800):not(.text-rose-800):not([class*="text-[#9D174D]"])),
+.light-notice-box :is(p, div, li, span:not(.text-pink-800):not(.text-rose-800):not([class*="text-[#9D174D]"])) {
+  color: #111827 !important;
+  -webkit-text-fill-color: #111827 !important;
+}
+
+html.light .light-notice-box :is(strong, h1, h2, h3, h4, .text-pink-800, .text-rose-800, [class*="text-[#9D174D]"]),
+html.dark .light-notice-box :is(strong, h1, h2, h3, h4, .text-pink-800, .text-rose-800, [class*="text-[#9D174D]"]),
+.light-notice-box :is(strong, h1, h2, h3, h4, .text-pink-800, .text-rose-800, [class*="text-[#9D174D]"]) {
+  color: #9D174D !important;
+  -webkit-text-fill-color: #9D174D !important;
+}
+
+html.light .light-notice-box svg,
+html.dark .light-notice-box svg,
+.light-notice-box svg {
+  color: #9D174D !important;
+  stroke: #9D174D !important;
+}
+
+/* 3. Khối nền hồng nhạt / rose nhạt / sky-50 / blue-50 / cyan-50 chưa bị chuyển sang nền tối */
+html.dark :is(.bg-pink-50, .bg-pink-100, .bg-rose-50, .bg-rose-100, .bg-sky-50, .bg-sky-100, .bg-blue-50, .bg-blue-100, .bg-cyan-50, .bg-cyan-100, [class*="dark:bg-pink-50"], [class*="dark:bg-pink-100"], [class*="dark:bg-rose-50"], [class*="dark:bg-rose-100"]):not([class*="dark:bg-slate"]):not([class*="dark:bg-gray-8"]):not([class*="dark:bg-gray-9"]):not([class*="dark:bg-zinc"]):not([class*="dark:bg-neutral"]):not([class*="dark:bg-pink-9"]):not([class*="dark:bg-rose-9"]):not([class*="dark:bg-blue-9"]):not([class*="dark:bg-sky-9"]):not([class*="dark:bg-[#"]):not(.bundle-discount-block):not(.genre-filter-btn):not(.badge-reading-progress):not(.light-notice-box):not(button.bg-pink-600):not(button.bg-rose-600) {
+  color: #9D174D !important;
+  -webkit-text-fill-color: #9D174D !important;
+}
+
+html.dark :is(.bg-pink-50, .bg-pink-100, .bg-rose-50, .bg-rose-100, .bg-sky-50, .bg-sky-100, .bg-blue-50, .bg-blue-100, .bg-cyan-50, .bg-cyan-100, [class*="dark:bg-pink-50"], [class*="dark:bg-pink-100"], [class*="dark:bg-rose-50"], [class*="dark:bg-rose-100"]):not([class*="dark:bg-slate"]):not([class*="dark:bg-gray-8"]):not([class*="dark:bg-gray-9"]):not([class*="dark:bg-zinc"]):not([class*="dark:bg-neutral"]):not([class*="dark:bg-pink-9"]):not([class*="dark:bg-rose-9"]):not([class*="dark:bg-blue-9"]):not([class*="dark:bg-sky-9"]):not([class*="dark:bg-[#"]):not(.bundle-discount-block):not(.genre-filter-btn):not(.badge-reading-progress):not(.light-notice-box) :is([class*="text-pink"], [class*="text-rose"], [class*="text-sky"], [class*="text-blue"], [class*="text-cyan"], span:not([class*="bg-"]):not([class*="text-slate"]):not([class*="text-gray"]):not([class*="text-emerald"]):not([class*="text-amber"]), svg):not(button.bg-pink-600 *):not(button.bg-rose-600 *):not([class*="bg-gradient-"] *) {
+  color: #9D174D !important;
+  -webkit-text-fill-color: #9D174D !important;
+}
+
+/* 4. Khối nền xám nhạt (bg-gray-50..300) và nền trắng giữ sáng (dark:bg-white) luôn giữ chữ tối #111827 */
+html.dark :is(.bg-gray-50, .bg-gray-100, .bg-gray-200, .bg-gray-300, .dark\:bg-white, [class*="dark:bg-white"]):not([class*="dark:bg-slate"]):not([class*="dark:bg-gray-8"]):not([class*="dark:bg-gray-9"]):not([class*="dark:bg-zinc"]):not([class*="dark:bg-neutral"]):not([class*="dark:bg-[#"]):not(.dark\:bg-transparent):not(.bundle-discount-block):not(.genre-filter-btn):not(#novel-detail-hero):not(#danh-sach-chuong):not(.novel-sidebar-card):not(.reader-container) {
+  color: #111827 !important;
+  -webkit-text-fill-color: #111827 !important;
+}
+
+html.dark :is(.bg-gray-50, .bg-gray-100, .bg-gray-200, .bg-gray-300, .dark\:bg-white, [class*="dark:bg-white"]):not([class*="dark:bg-slate"]):not([class*="dark:bg-gray-8"]):not([class*="dark:bg-gray-9"]):not([class*="dark:bg-zinc"]):not([class*="dark:bg-neutral"]):not([class*="dark:bg-[#"]):not(.dark\:bg-transparent):not(.bundle-discount-block):not(.genre-filter-btn):not(#novel-detail-hero):not(#danh-sach-chuong):not(.novel-sidebar-card):not(.reader-container) :is(h1, h2, h3, h4, h5, h6, p, span, div, strong, label, a, small):not([class*="text-pink"]):not([class*="text-rose"]):not([class*="bg-pink-6"]):not([class*="bg-rose-6"]):not([class*="bg-gradient-"]):not(button.bg-pink-600 *):not(button.bg-rose-600 *):not([class*="bg-gradient-"] *):not(.coin-number-pink) {
+  color: #111827 !important;
+  -webkit-text-fill-color: #111827 !important;
+}
+
+/* 5. Khung nội dung bình luận (.comment-content-box) tách bạch Light / Dark */
+html.light .comment-content-box,
+.comment-content-box {
+  background-color: #f1f5f9 !important;
+  color: #111827 !important;
+  -webkit-text-fill-color: #111827 !important;
+}
+
+html.dark .comment-content-box {
+  background-color: #1E293B !important;
+  border-color: #334155 !important;
+  color: #ffffff !important;
+  -webkit-text-fill-color: #ffffff !important;
+}
+
+
 
 
 

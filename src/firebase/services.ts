@@ -3067,6 +3067,79 @@ export async function fetchFullChapterContent(
   return { content: '', wordCount: 0 };
 }
 
+function normalizeNovelDocMetadata(docSnap: { id: string; data: () => any }): Novel {
+  const novelData = (docSnap.data() || {}) as Novel;
+
+  const rawChapters: Chapter[] = Array.isArray(novelData.chapters) ? novelData.chapters : [];
+  const lightweightChapters: Chapter[] = (filterOutDummyChapters(rawChapters) || []).map((c: any) => {
+    const pubAt = getChapterPublishAt(c);
+    return {
+      id: c.id || `c-${docSnap.id}-${c.number}`,
+      number: Number(c.number) || 0,
+      title: c.title || `Chương ${c.number}`,
+      slug: c.slug || `chuong-${c.number}`,
+      publishedDate: c.publishedDate || '',
+      isVip: Boolean(c.isVip),
+      priceXu: Number(c.priceXu || 0),
+      wordCount: Number(c.wordCount || 0),
+      isHidden: Boolean(c.isHidden),
+      publishAt: pubAt,
+      scheduledPublishAt: pubAt,
+      ...extractChapterAudioFields(c),
+      content: '', // KHÔNG BAO GIỜ tải text nội dung trong danh sách truyện
+    };
+  });
+
+  const maxNum = lightweightChapters.reduce((max, c) => Math.max(max, Number(c.number) || 0), 0);
+  const resolvedTotal = (novelData.totalChapters !== undefined && Number(novelData.totalChapters) > 0)
+    ? Number(novelData.totalChapters)
+    : Math.max(lightweightChapters?.length || 0, maxNum, (novelData as any).latestChapterNumber || 0, 1);
+
+  const latestChap = (lightweightChapters?.length || 0) > 0 ? lightweightChapters[(lightweightChapters?.length || 0) - 1] : null;
+  const latestChapterTitle = novelData.latestChapterTitle || (latestChap?.title ? (latestChap.title.startsWith('Chương') ? latestChap.title : `Chương ${latestChap.number}: ${latestChap.title}`) : `Chương ${resolvedTotal}`);
+  const latestChapterNumber = Number((novelData as any).latestChapterNumber) || latestChap?.number || resolvedTotal;
+  const resolvedCreatedAt = resolveTimestampMs((novelData as any).createdAt) || 0;
+  const resolvedUpdatedAt = resolveTimestampMs(novelData.updatedAt) || resolvedCreatedAt || 0;
+  const resolvedLastChapterUpdatedAt = resolveTimestampMs((novelData as any).lastChapterUpdatedAt) || resolvedUpdatedAt || 0;
+  const resolvedCategories = Array.isArray(novelData.categories)
+    ? novelData.categories
+    : Array.isArray((novelData as any).genres)
+    ? (novelData as any).genres
+    : [];
+
+  const audioFlags = computeNovelAudioFlags(lightweightChapters, novelData);
+  const latestPublishAt = getNovelLatestPublishAt(novelData, lightweightChapters) || undefined;
+
+  return {
+    ...novelData,
+    id: docSnap.id,
+    categories: resolvedCategories,
+    genres: Array.isArray((novelData as any).genres) ? (novelData as any).genres : resolvedCategories,
+    isShortStory: Boolean(novelData.isShortStory),
+    youtubeVideoId:
+      typeof novelData.youtubeVideoId === 'string' && novelData.youtubeVideoId.trim()
+        ? novelData.youtubeVideoId.trim()
+        : '',
+    isYoutubeVipLocked: Boolean(novelData.isYoutubeVipLocked),
+    status: novelData.status || 'Đang ra',
+    flowerCount: Number(novelData.flowerCount || 0),
+    coinCount: Number(novelData.coinCount || 0),
+    createdAt: resolvedCreatedAt,
+    lastChapterUpdatedAt: resolvedLastChapterUpdatedAt,
+    updatedAt: resolvedUpdatedAt,
+    chapters: lightweightChapters,
+    totalChapters: resolvedTotal,
+    latestChapterTitle,
+    latestChapterNumber,
+    hasAudio: audioFlags.hasAudio,
+    hasMaleAudio: audioFlags.hasMaleAudio,
+    hasFemaleAudio: audioFlags.hasFemaleAudio,
+    mp3NamMinhCount: audioFlags.mp3NamMinhCount,
+    mp3HangNgaCount: audioFlags.mp3HangNgaCount,
+    latestPublishAt,
+  } as Novel;
+}
+
 /**
  * Tải danh sách truyện từ Firestore (Metadata-Only)
  * Tuyệt đối không tải subcollection hay nội dung text của các chương để giảm 99% dung lượng và số lần đọc Firestore
@@ -3081,79 +3154,7 @@ export async function fetchNovelsFromFirestore(_limitCount?: number): Promise<No
       return [];
     }
 
-    const novels: Novel[] = [];
-    for (const docSnap of snapshot?.docs || []) {
-      const novelData = (docSnap.data() || {}) as Novel;
-
-      const rawChapters: Chapter[] = Array.isArray(novelData.chapters) ? novelData.chapters : [];
-      const lightweightChapters: Chapter[] = (filterOutDummyChapters(rawChapters) || []).map((c: any) => {
-        const pubAt = getChapterPublishAt(c);
-        return {
-          id: c.id || `c-${docSnap.id}-${c.number}`,
-          number: Number(c.number) || 0,
-          title: c.title || `Chương ${c.number}`,
-          slug: c.slug || `chuong-${c.number}`,
-          publishedDate: c.publishedDate || '',
-          isVip: Boolean(c.isVip),
-          priceXu: Number(c.priceXu || 0),
-          wordCount: Number(c.wordCount || 0),
-          isHidden: Boolean(c.isHidden),
-          publishAt: pubAt,
-          scheduledPublishAt: pubAt,
-          ...extractChapterAudioFields(c),
-          content: '', // KHÔNG BAO GIỜ tải text nội dung trong danh sách truyện
-        };
-      });
-
-      const maxNum = lightweightChapters.reduce((max, c) => Math.max(max, Number(c.number) || 0), 0);
-      const resolvedTotal = (novelData.totalChapters !== undefined && Number(novelData.totalChapters) > 0)
-        ? Number(novelData.totalChapters)
-        : Math.max(lightweightChapters?.length || 0, maxNum, (novelData as any).latestChapterNumber || 0, 1);
-
-      const latestChap = (lightweightChapters?.length || 0) > 0 ? lightweightChapters[(lightweightChapters?.length || 0) - 1] : null;
-      const latestChapterTitle = novelData.latestChapterTitle || (latestChap?.title ? (latestChap.title.startsWith('Chương') ? latestChap.title : `Chương ${latestChap.number}: ${latestChap.title}`) : `Chương ${resolvedTotal}`);
-      const latestChapterNumber = Number((novelData as any).latestChapterNumber) || latestChap?.number || resolvedTotal;
-      const resolvedCreatedAt = resolveTimestampMs((novelData as any).createdAt) || 0;
-      const resolvedUpdatedAt = resolveTimestampMs(novelData.updatedAt) || resolvedCreatedAt || 0;
-      const resolvedLastChapterUpdatedAt = resolveTimestampMs((novelData as any).lastChapterUpdatedAt) || resolvedUpdatedAt || 0;
-      const resolvedCategories = Array.isArray(novelData.categories)
-        ? novelData.categories
-        : Array.isArray((novelData as any).genres)
-        ? (novelData as any).genres
-        : [];
-
-      const audioFlags = computeNovelAudioFlags(lightweightChapters, novelData);
-      const latestPublishAt = getNovelLatestPublishAt(novelData, lightweightChapters) || undefined;
-
-      novels.push({
-        ...novelData,
-        id: docSnap.id,
-        categories: resolvedCategories,
-        genres: Array.isArray((novelData as any).genres) ? (novelData as any).genres : resolvedCategories,
-        isShortStory: Boolean(novelData.isShortStory),
-        youtubeVideoId:
-          typeof novelData.youtubeVideoId === 'string' && novelData.youtubeVideoId.trim()
-            ? novelData.youtubeVideoId.trim()
-            : '',
-        isYoutubeVipLocked: Boolean(novelData.isYoutubeVipLocked),
-        status: novelData.status || 'Đang ra',
-        flowerCount: Number(novelData.flowerCount || 0),
-        coinCount: Number(novelData.coinCount || 0),
-        createdAt: resolvedCreatedAt,
-        lastChapterUpdatedAt: resolvedLastChapterUpdatedAt,
-        updatedAt: resolvedUpdatedAt,
-        chapters: lightweightChapters,
-        totalChapters: resolvedTotal,
-        latestChapterTitle,
-        latestChapterNumber,
-        hasAudio: audioFlags.hasAudio,
-        hasMaleAudio: audioFlags.hasMaleAudio,
-        hasFemaleAudio: audioFlags.hasFemaleAudio,
-        mp3NamMinhCount: audioFlags.mp3NamMinhCount,
-        mp3HangNgaCount: audioFlags.mp3HangNgaCount,
-        latestPublishAt,
-      } as Novel);
-    }
+    const novels: Novel[] = (snapshot?.docs || []).map((docSnap) => normalizeNovelDocMetadata(docSnap));
 
     novels.sort((a, b) => {
       const timeB = b.updatedAt || b.createdAt || b.lastChapterUpdatedAt || 0;
@@ -3165,6 +3166,90 @@ export async function fetchNovelsFromFirestore(_limitCount?: number): Promise<No
     console.warn('Không thể tải danh sách truyện từ máy chủ:', error);
     throw new Error('Không thể tải danh sách truyện lúc này, vui lòng thử lại');
   }
+}
+
+// Bộ nhớ đệm theo phiên cho trang "Truyện của bạn" (tránh gọi lại Firestore khi chuyển qua lại)
+const userOwnedNovelsSessionCache = new Map<string, Novel[]>();
+
+export function invalidateUserOwnedNovelsCache(): void {
+  userOwnedNovelsSessionCache.clear();
+}
+
+/**
+ * Truy vấn dự phòng danh sách truyện của người dùng theo tất cả các trường ID & Email người đăng
+ * (Chỉ gọi khi danh sách truyền vào chưa có truyện khớp hoặc khi làm mới, kết quả được cache theo phiên).
+ */
+export async function fetchUserOwnedNovelsFromFirestore(options: {
+  userIds?: string[];
+  emails?: string[];
+  forceRefresh?: boolean;
+}): Promise<Novel[]> {
+  const cleanIds = Array.from(
+    new Set(
+      (options.userIds || [])
+        .map((id) => String(id || '').trim())
+        .filter((id) => Boolean(id) && id !== 'guest')
+    )
+  );
+  const rawEmails = Array.from(
+    new Set(
+      (options.emails || [])
+        .map((em) => String(em || '').trim())
+        .filter(Boolean)
+    )
+  );
+  const emailVariants = Array.from(
+    new Set(rawEmails.flatMap((em) => [em, em.toLowerCase()]))
+  );
+
+  if (cleanIds.length === 0 && emailVariants.length === 0) return [];
+
+  const cacheKey = `${cleanIds.join('|')}::${emailVariants.join('|')}`;
+  if (!options.forceRefresh && userOwnedNovelsSessionCache.has(cacheKey)) {
+    return userOwnedNovelsSessionCache.get(cacheKey) || [];
+  }
+
+  const novelsCol = collection(db, 'novels');
+  const idFieldNames = ['uploaderId', 'userId', 'authorId', 'creatorId', 'createdBy', 'submittedBy.userId'];
+  const emailFieldNames = ['uploaderEmail', 'creatorEmail', 'authorEmail', 'submittedBy.userEmail', 'email'];
+
+  const queries: Promise<Novel[]>[] = [];
+
+  for (const uid of cleanIds) {
+    for (const field of idFieldNames) {
+      queries.push(
+        getDocs(query(novelsCol, where(field, '==', uid)))
+          .then((snap) => snap.docs.map((d) => normalizeNovelDocMetadata(d)))
+          .catch(() => [])
+      );
+    }
+  }
+
+  for (const em of emailVariants) {
+    for (const field of emailFieldNames) {
+      queries.push(
+        getDocs(query(novelsCol, where(field, '==', em)))
+          .then((snap) => snap.docs.map((d) => normalizeNovelDocMetadata(d)))
+          .catch(() => [])
+      );
+    }
+  }
+
+  const settled = await Promise.all(queries);
+  const byId = new Map<string, Novel>();
+  for (const group of settled) {
+    for (const item of group) {
+      if (item?.id && !byId.has(item.id)) {
+        byId.set(item.id, item);
+      }
+    }
+  }
+
+  const result = Array.from(byId.values()).sort(
+    (a, b) => (b.updatedAt || b.createdAt || 0) - (a.updatedAt || a.createdAt || 0)
+  );
+  userOwnedNovelsSessionCache.set(cacheKey, result);
+  return result;
 }
 
 /**
@@ -6318,11 +6403,16 @@ export async function updateWithdrawalRequestStatusInFirestore(
   const path = `withdrawal_requests/${requestId}`;
   try {
     const reqRef = doc(db, 'withdrawal_requests', requestId);
-    await setDoc(reqRef, {
+    const updatePayload: Record<string, any> = {
       status,
-      approvedAt: status === 'approved' ? Date.now() : undefined,
-      rejectionReason: reason || '',
-    }, { merge: true });
+      processedAt: Date.now(),
+    };
+    if (status === 'approved') {
+      updatePayload.approvedAt = Date.now();
+    } else {
+      updatePayload.rejectionReason = reason || '';
+    }
+    await updateDoc(reqRef, updatePayload);
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
@@ -6330,7 +6420,7 @@ export async function updateWithdrawalRequestStatusInFirestore(
 
 /**
  * Admin xác nhận đã chuyển tiền và duyệt yêu cầu rút xu:
- * Cập nhật Firestore và tự động gửi thông báo rút xu thành công tới tài khoản tác giả
+ * Cập nhật Firestore (1 Write vào đơn rút) và tự động gửi thông báo rút xu thành công tới tài khoản tác giả
  */
 export async function approveWithdrawalAndNotifyAuthor(
   requestId: string,
@@ -6339,10 +6429,12 @@ export async function approveWithdrawalAndNotifyAuthor(
   const path = `withdrawal_requests/${requestId}`;
   try {
     const reqRef = doc(db, 'withdrawal_requests', requestId);
-    await setDoc(reqRef, {
+    const now = Date.now();
+    await updateDoc(reqRef, {
       status: 'approved',
-      approvedAt: Date.now(),
-    }, { merge: true });
+      approvedAt: now,
+      processedAt: now,
+    });
 
     const notifPayload: UserNotification = {
       id: `payout-approved-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -7339,48 +7431,81 @@ export async function fetchNovelCommentsFromFirestore(novelId: string): Promise<
 }
 
 /**
- * Tải toàn bộ bình luận thật của hệ thống để Quản Trị Viên (Admin) kiểm duyệt
+ * Tải bình luận thật của hệ thống theo trang (mặc định 25 bình luận/lần) để tối ưu tuyệt đối Firestore Reads.
+ * Ưu tiên tra tên truyện từ danh sách novels sẵn có trong RAM (0 Reads) trước khi truy vấn bù.
  */
-export async function fetchAllCommentsForAdmin(): Promise<Comment[]> {
+export async function fetchCommentsPageForAdmin(options?: {
+  pageSize?: number;
+  cursor?: QueryDocumentSnapshot<DocumentData> | null;
+  knownNovelTitles?: Map<string, string>;
+}): Promise<{
+  comments: Comment[];
+  lastDoc: QueryDocumentSnapshot<DocumentData> | null;
+  hasMore: boolean;
+}> {
   const path = 'comments';
+  const pageSize = Math.min(Math.max(Number(options?.pageSize || 25), 5), 50);
   try {
     const colRef = collection(db, path);
-    const q = query(colRef, orderBy('createdAt', 'desc'), limit(50));
+    const q = options?.cursor
+      ? query(colRef, orderBy('createdAt', 'desc'), startAfter(options.cursor), limit(pageSize + 1))
+      : query(colRef, orderBy('createdAt', 'desc'), limit(pageSize + 1));
+
     const snap = await getDocs(q);
-    const rawList: Comment[] = (snap?.docs || []).map((d) => ({
+    const docs = snap?.docs || [];
+    const hasMore = docs.length > pageSize;
+    const pageDocs = hasMore ? docs.slice(0, pageSize) : docs;
+    const lastDoc = pageDocs.length > 0 ? pageDocs[pageDocs.length - 1] : null;
+
+    const rawList: Comment[] = pageDocs.map((d) => ({
       ...(d.data() as Comment),
       id: d.id,
     }));
 
-    // Bổ sung tên truyện nếu comment trong database thiếu trường novelTitle
-    const missingNovelIds = Array.from(new Set(rawList.filter((c) => !c.novelTitle && c.novelId).map((c) => c.novelId)));
-    if ((missingNovelIds?.length || 0) > 0) {
-      const titlesMap = new Map<string, string>();
+    const titlesMap = new Map<string, string>(options?.knownNovelTitles || []);
+    const missingNovelIds = Array.from(
+      new Set(
+        rawList
+          .filter((c) => !c.novelTitle && c.novelId && !titlesMap.has(c.novelId))
+          .map((c) => c.novelId)
+      )
+    );
+
+    if (missingNovelIds.length > 0) {
       await Promise.all(
-        (missingNovelIds || []).map(async (nId) => {
+        missingNovelIds.map(async (nId) => {
           try {
             const nDoc = await getDoc(doc(db, 'novels', nId));
             if (nDoc.exists()) {
               titlesMap.set(nId, nDoc.data().title || nId);
-            } else {
-              const sDoc = await getDoc(doc(db, 'stories', nId));
-              if (sDoc.exists()) titlesMap.set(nId, sDoc.data().title || nId);
             }
           } catch {}
         })
       );
-
-      return (rawList || []).map((c) => ({
-        ...c,
-        novelTitle: c.novelTitle || titlesMap.get(c.novelId) || c.novelId,
-      }));
     }
 
-    return rawList;
+    const enriched = rawList.map((c) => ({
+      ...c,
+      novelTitle: c.novelTitle || titlesMap.get(c.novelId) || c.novelId,
+    }));
+
+    return {
+      comments: enriched,
+      lastDoc,
+      hasMore,
+    };
   } catch (error) {
-    console.warn('Lỗi tải toàn bộ bình luận cho Admin:', error);
-    return [];
+    console.warn('Lỗi tải bình luận phân trang cho Admin:', error);
+    return { comments: [], lastDoc: null, hasMore: false };
   }
+}
+
+/**
+ * Tải danh sách bình luận gần nhất cho Quản Trị Viên (mặc định 25 bình luận để tiết kiệm Reads)
+ */
+export async function fetchAllCommentsForAdmin(knownNovelTitles?: Map<string, string>): Promise<Comment[]> {
+  const res = await fetchCommentsPageForAdmin({ pageSize: 25, knownNovelTitles });
+  return res.comments;
 }
 
 /**

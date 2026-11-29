@@ -1,7 +1,8 @@
 import React, { useState, useMemo } from 'react';
 import { Novel, Chapter, UserProfile, WithdrawalRequest, MainCategory, SubmissionChapterDraft, StoryRole, DonationRecord } from '../types';
 import { fetchDonationsForRecipient } from '../firebase/services';
-import { formatXu } from '../utils/rulesAndVoices';
+import { formatXu, doesNovelBelongToUser } from '../utils/rulesAndVoices';
+import { auth } from '../firebase/config';
 import { 
   X, 
   BookOpen, 
@@ -87,21 +88,12 @@ export const AuthorDashboardModal: React.FC<AuthorDashboardModalProps> = ({
   const [activeTab, setActiveTab] = useState<'novels' | 'editor' | 'earnings'>('novels');
   const [novelViewMode, setNovelViewMode] = useState<'table' | 'cards'>('table');
   
-  // Tác phẩm của người dùng hiện tại (lọc theo tên hoặc email/id)
+  // Tác phẩm của người dùng hiện tại (khớp tất cả trường ID và Email người đăng trong database)
   const myNovels = useMemo(() => {
     const list = Array.isArray(novels) ? novels : [];
-    const cleanEmail = user?.email?.toLowerCase().trim();
-    const cleanName = user?.displayName?.toLowerCase().trim();
-    return list.filter((n) => {
-      const isOwner = (Boolean(user?.id) && user?.id !== 'guest' && (n?.submittedBy?.userId === user?.id || (n as any)?.authorId === user?.id)) ||
-        (Boolean(cleanEmail) && (n?.submittedBy?.userEmail?.toLowerCase().trim() === cleanEmail || (n as any)?.authorEmail?.toLowerCase().trim() === cleanEmail));
-      const isAuthorName = Boolean(cleanName) && (
-        n?.author?.toLowerCase().trim() === cleanName ||
-        n?.submittedBy?.userName?.toLowerCase().trim() === cleanName
-      );
-      const isEditorName = Boolean(cleanName) && n?.editor?.toLowerCase().trim() === cleanName;
-      return isOwner || isAuthorName || isEditorName;
-    });
+    const fbUid = auth.currentUser?.uid;
+    const fbEmail = auth.currentUser?.email;
+    return list.filter((n) => doesNovelBelongToUser(n, user, fbUid, fbEmail));
   }, [novels, user]);
 
   // Hiển thị chính xác các tác phẩm của tác giả này (nếu chưa có thì trống)

@@ -36,6 +36,8 @@ import {
   isUserOwnerOrAdmin,
   getChapterPublishAt,
   computeChapterAudioCounts,
+  doesNovelBelongToUser,
+  getNovelUploaderName,
 } from './utils/rulesAndVoices';
 import { Header } from './components/Header';
 import { NovelCard } from './components/NovelCard';
@@ -135,7 +137,8 @@ import {
   createWithdrawalWithTransaction,
   refundRejectedWithdrawalWithTransaction,
   readLocalSavedNovelsFromStorage,
-  saveLocalSavedStoryIds
+  saveLocalSavedStoryIds,
+  invalidateUserOwnedNovelsCache
 } from './firebase/services';
 import { auth, db, checkIsAdmin } from './firebase/config';
 import { doc, getDoc } from 'firebase/firestore';
@@ -462,9 +465,9 @@ function DaoTamApp() {
 
   // Mở modal tặng Xu ủng hộ người đăng truyện
   const handleOpenDonateNovel = (targetNovel: Novel) => {
-    const uploaderId = targetNovel.submittedBy?.userId || (targetNovel as any).authorId || `author-${targetNovel.author}`;
-    const uploaderName = targetNovel.editor || targetNovel.submittedBy?.userName || targetNovel.author || 'Người đăng truyện';
-    const uploaderEmail = targetNovel.submittedBy?.userEmail || (targetNovel as any).authorEmail;
+    const uploaderId = targetNovel.uploaderId || targetNovel.submittedBy?.userId || (targetNovel as any).authorId || `author-${targetNovel.author}`;
+    const uploaderName = getNovelUploaderName(targetNovel);
+    const uploaderEmail = targetNovel.uploaderEmail || targetNovel.submittedBy?.userEmail || (targetNovel as any).authorEmail;
 
     setDonatingNovel(targetNovel);
     setDonatingCreator({
@@ -1143,9 +1146,7 @@ function DaoTamApp() {
     // Cập nhật bút danh và ảnh mới cho toàn bộ tác phẩm của tác giả này
     setNovels((prev) => {
       const updatedNovels = prev.map((n) => {
-        const isAuthor = (targetUserId && n.submittedBy?.userId === targetUserId) || 
-          (base.email && n.submittedBy?.userEmail?.toLowerCase() === base.email.toLowerCase()) ||
-          n.author?.toLowerCase().trim() === base.displayName?.toLowerCase().trim();
+        const isAuthor = doesNovelBelongToUser(n, { ...base, id: targetUserId }, auth.currentUser?.uid, auth.currentUser?.email);
         
         if (isAuthor) {
           const nextAuthor = n.author === base.displayName ? name : n.author;
@@ -1156,10 +1157,14 @@ function DaoTamApp() {
           const updatedNovel: Novel = {
             ...n,
             author: nextAuthor,
+            uploaderName: n.uploaderName === base.displayName ? name : (n.uploaderName || name),
+            creatorName: n.creatorName === base.displayName ? name : (n.creatorName || name),
             submittedBy: nextSubmittedBy,
           };
           updateNovelMetadataInFirestore(n.id, {
             author: nextAuthor,
+            uploaderName: updatedNovel.uploaderName,
+            creatorName: updatedNovel.creatorName,
             submittedBy: nextSubmittedBy,
           }).catch(() => {});
           return updatedNovel;
@@ -1182,32 +1187,27 @@ function DaoTamApp() {
     });
   };
 
-  // Cập nhật các cờ trạng thái truyện (nhạy cảm, sáng tác, hoàn thành) và lưu vào Firestore
+  // Cập nhật các cờ trạng thái truyện (nhạy cảm, sáng tác, hoàn thành) - đúng 1 Write cho trường thay đổi
   const handleUpdateNovelFlags = async (novelId: string, flags: {
     isSensitive?: boolean;
     isOriginal?: boolean;
     isCompleted?: boolean;
   }) => {
+    const partialFlags: Partial<Novel> = {
+      ...(flags.isSensitive !== undefined && { isSensitive: flags.isSensitive }),
+      ...(flags.isOriginal !== undefined && { isOriginal: flags.isOriginal }),
+      ...(flags.isCompleted !== undefined && { status: flags.isCompleted ? 'Hoàn thành' : 'Đang ra' }),
+    };
+    if (Object.keys(partialFlags).length === 0) return;
+
     setNovels((prev) => {
-      const updated = prev.map((n) => {
-        if (n.id === novelId) {
-          const partialFlags: Partial<Novel> = {
-            ...(flags.isSensitive !== undefined && { isSensitive: flags.isSensitive }),
-            ...(flags.isOriginal !== undefined && { isOriginal: flags.isOriginal }),
-            ...(flags.isCompleted !== undefined && { status: flags.isCompleted ? 'Hoàn thành' : 'Đang ra' }),
-          };
-          const updatedNovel: Novel = {
-            ...n,
-            ...partialFlags,
-          };
-          updateNovelMetadataInFirestore(novelId, partialFlags).catch((err) => console.warn('Lỗi lưu cờ truyện vào Firestore:', err));
-          return updatedNovel;
-        }
-        return n;
-      });
+      const updated = prev.map((n) => (n.id === novelId ? { ...n, ...partialFlags } : n));
       saveNovelsToStorage(updated);
       return updated;
     });
+    await updateNovelMetadataInFirestore(novelId, partialFlags).catch((err) =>
+      console.warn('Lỗi lưu cờ truyện vào Firestore:', err)
+    );
   };
 
   // Reading Progress auto-save: Lưu 100% trên localStorage thiết bị (0 Firestore writes khi đọc/lướt chương)
@@ -1690,20 +1690,27 @@ function DaoTamApp() {
     }
   };
 
-  // Admin approves withdrawal payout and records in Firestore
-  const handleApproveWithdrawal = async (requestId: string) => {
-    const req = withdrawalRequests.find((r) => r.id === requestId);
-    if (!req) return;
+  const processingWithdrawalRef = useRef<Set<string>>(new Set());
 
+  // Admin approves withdrawal payout and records in Firestore (chống bấm đúp)
+  const handleApproveWithdrawal = async (requestId: string) => {
+    if (processingWithdrawalRef.current.has(requestId)) return;
+    const req = withdrawalRequests.find((r) => r.id === requestId);
+    if (!req || req.status !== 'pending') return;
+
+    processingWithdrawalRef.current.add(requestId);
     try {
-      // Cập nhật trạng thái duyệt trên Firestore và tự động ghi thông báo vào document tác giả
+      const now = Date.now();
       const sentNotif = await approveWithdrawalAndNotifyAuthor(requestId, req);
 
       setWithdrawalRequests((prev) =>
-        prev.map((r) => (r.id === requestId ? { ...r, status: 'approved', approvedAt: Date.now() } : r))
+        prev.map((r) =>
+          r.id === requestId
+            ? { ...r, status: 'approved', approvedAt: now, processedAt: now }
+            : r
+        )
       );
 
-      // Nếu người đăng nhập hiện tại là tác giả đó
       if (req.authorId === user?.id || (user?.email && req.authorEmail?.toLowerCase() === user.email.toLowerCase())) {
         setUser((prev) => {
           if (!prev) return null;
@@ -1731,18 +1738,27 @@ function DaoTamApp() {
         message: 'Không thể duyệt yêu cầu rút tiền do lỗi kết nối. Vui lòng thử lại!',
       });
       setTimeout(() => setGlobalBanner(null), 5000);
+    } finally {
+      processingWithdrawalRef.current.delete(requestId);
     }
   };
 
-  // Admin rejects withdrawal payout and refunds Xu in Firestore using increment()
+  // Admin rejects withdrawal payout and refunds Xu in Firestore using increment() (chống bấm đúp)
   const handleRejectWithdrawal = async (requestId: string, reason?: string) => {
+    if (processingWithdrawalRef.current.has(requestId)) return;
     const req = withdrawalRequests.find((r) => r.id === requestId);
-    if (!req) return;
+    if (!req || req.status !== 'pending') return;
 
+    processingWithdrawalRef.current.add(requestId);
     try {
+      const now = Date.now();
       await updateWithdrawalRequestStatusInFirestore(requestId, 'rejected', reason);
       setWithdrawalRequests((prev) =>
-        prev.map((r) => (r.id === requestId ? { ...r, status: 'rejected', rejectionReason: reason } : r))
+        prev.map((r) =>
+          r.id === requestId
+            ? { ...r, status: 'rejected', rejectionReason: reason || '', processedAt: now }
+            : r
+        )
       );
 
       const refundNotif: UserNotification = {
@@ -1775,6 +1791,8 @@ function DaoTamApp() {
       }
     } catch (err) {
       console.error('Lỗi từ chối rút tiền:', err);
+    } finally {
+      processingWithdrawalRef.current.delete(requestId);
     }
   };
 
@@ -2077,8 +2095,23 @@ function DaoTamApp() {
 
   // Direct Publish novel by Author / Admin handler: Ghi thẳng vào collection novels bằng WriteBatch
   const handleDirectPublishNovel = async (newNovel: Novel) => {
-    (newNovel as any).authorId = (newNovel as any).authorId || activeUser.id;
-    (newNovel as any).authorEmail = (newNovel as any).authorEmail || activeUser.email;
+    const resolvedUid = newNovel.uploaderId || newNovel.authorId || newNovel.submittedBy?.userId || activeUser.id;
+    const resolvedEmail = newNovel.uploaderEmail || newNovel.authorEmail || newNovel.submittedBy?.userEmail || activeUser.email || '';
+    const resolvedName = getNovelUploaderName(newNovel) !== 'Người đăng truyện'
+      ? getNovelUploaderName(newNovel)
+      : (activeUser.displayName || newNovel.author || 'Người đăng truyện');
+
+    newNovel.uploaderId = newNovel.uploaderId || resolvedUid;
+    newNovel.uploaderName = newNovel.uploaderName || resolvedName;
+    newNovel.uploaderEmail = newNovel.uploaderEmail || resolvedEmail;
+    newNovel.creatorId = newNovel.creatorId || resolvedUid;
+    newNovel.creatorName = newNovel.creatorName || resolvedName;
+    newNovel.creatorEmail = newNovel.creatorEmail || resolvedEmail;
+    newNovel.createdBy = newNovel.createdBy || resolvedUid;
+    newNovel.userId = newNovel.userId || resolvedUid;
+    newNovel.authorId = newNovel.authorId || resolvedUid;
+    newNovel.authorEmail = newNovel.authorEmail || resolvedEmail;
+
     setNovels((prev) => [newNovel, ...prev.filter((n) => n.id !== newNovel.id)]);
     try {
       if (Array.isArray(newNovel.chapters) && (newNovel.chapters?.length || 0) > 0) {
@@ -2086,13 +2119,14 @@ function DaoTamApp() {
       } else {
         await saveNovelToFirestore(newNovel, { syncChapters: false });
       }
+      invalidateUserOwnedNovelsCache();
       // Bắn thông báo cho độc giả đang theo dõi tác giả / nhà đăng truyện
       notifyFollowersOfNewNovel(newNovel.author, newNovel.title, newNovel.id, {
-        creatorId: (newNovel as any).authorId || newNovel.submittedBy?.userId || activeUser.id,
-        creatorEmail: (newNovel as any).authorEmail || newNovel.submittedBy?.userEmail || activeUser.email,
+        creatorId: resolvedUid,
+        creatorEmail: resolvedEmail,
         editorName: newNovel.editor,
         submittedByUserName: newNovel.submittedBy?.userName,
-        displayLabel: newNovel.editor || newNovel.submittedBy?.userName || newNovel.author,
+        displayLabel: resolvedName,
       }).catch((err) => {
         console.error('Lỗi gửi thông báo cho follower:', err);
       });
@@ -2162,6 +2196,10 @@ function DaoTamApp() {
         };
       });
 
+      const uploaderUid = sub.submittedBy?.userId || '';
+      const uploaderEmailVal = sub.submittedBy?.userEmail || '';
+      const uploaderDisplayName = sub.editor || sub.submittedBy?.userName || sub.author || 'Người đăng truyện';
+
       const approvedNovel: Novel = {
         id: novelId,
         title: sub.title,
@@ -2189,7 +2227,7 @@ function DaoTamApp() {
         rating: 5.0,
         categories: sub.categories,
         description: sub.description,
-        translator: sub.editor || sub.submittedBy.userName,
+        translator: sub.editor || sub.submittedBy?.userName,
         updatedAt: Date.now(),
         lastChapterUpdatedAt: Date.now(),
         lastUpdated: 'Vừa duyệt xong',
@@ -2198,15 +2236,23 @@ function DaoTamApp() {
         fullBookDiscountPriceXu: 85,
         chapters: approvedChapters,
         submittedBy: sub.submittedBy,
+        uploaderId: uploaderUid,
+        uploaderName: uploaderDisplayName,
+        uploaderEmail: uploaderEmailVal,
+        creatorId: uploaderUid,
+        creatorName: uploaderDisplayName,
+        creatorEmail: uploaderEmailVal,
+        createdBy: uploaderUid,
+        userId: uploaderUid,
+        authorId: uploaderUid,
+        authorEmail: uploaderEmailVal,
       };
-
-      (approvedNovel as any).authorId = sub.submittedBy?.userId;
-      (approvedNovel as any).authorEmail = sub.submittedBy?.userEmail;
 
       setNovels((prev) => [approvedNovel, ...prev.filter((n) => n.id !== approvedNovel.id)]);
 
       // Batch Write cho luật 5 chương: gom 1 thao tác ghi truyện, 5 thao tác ghi chương và cập nhật submission vào chung 1 luồng WriteBatch
       await saveNovelWithInitialChaptersBatch(approvedNovel, approvedChapters, submissionId);
+      invalidateUserOwnedNovelsCache();
 
       // Gửi thông báo cho tất cả độc giả đang theo dõi tác giả / nhà đăng truyện
       notifyFollowersOfNewNovel(sub.author, sub.title, approvedNovel.id, {
@@ -2385,6 +2431,7 @@ function DaoTamApp() {
         title: targetNovel?.title,
         totalChapters: targetNovel?.totalChapters,
       });
+      invalidateUserOwnedNovelsCache();
       showGlobalBanner(`Đã xóa vĩnh viễn "${novelTitle}" và toàn bộ dữ liệu chương thành công!`, 'success');
       setTimeout(() => {
         deletingNovelIdsRef.current.delete(novelId);
@@ -4043,14 +4090,7 @@ function DaoTamApp() {
       activeUser.role === 'admin' ||
       (activeUser.authorEarnedXu && activeUser.authorEarnedXu > 0) ||
       Boolean((activeUser as any).isCreator) ||
-      (novels || []).some((n) => 
-        (n.author && activeUser.displayName && n.author.toLowerCase() === activeUser.displayName.toLowerCase()) ||
-        (n.editor && activeUser.displayName && n.editor.toLowerCase() === activeUser.displayName.toLowerCase()) ||
-        (n.submittedBy && (
-          n.submittedBy.userId === activeUser.id || 
-          (activeUser.email && n.submittedBy.userEmail && n.submittedBy.userEmail.toLowerCase() === activeUser.email.toLowerCase())
-        ))
-      )
+      (novels || []).some((n) => doesNovelBelongToUser(n, activeUser, auth.currentUser?.uid, auth.currentUser?.email))
     )
   );
 

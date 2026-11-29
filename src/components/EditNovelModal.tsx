@@ -621,8 +621,11 @@ export const EditNovelModal: React.FC<EditNovelModalProps> = ({
     setIsNewChapter(false);
   };
 
+  const savingRef = useRef(false);
+
   // Save entire novel changes
   const handleSaveAllChanges = async () => {
+    if (savingRef.current || isSaving) return;
     if (!title.trim()) {
       setSaveErrorMsg('Vui lòng nhập tên truyện.');
       return;
@@ -699,11 +702,13 @@ export const EditNovelModal: React.FC<EditNovelModalProps> = ({
       lastUpdated: hasChapterChanges ? 'Vừa xong' : (novel.lastUpdated || 'Vừa chỉnh sửa xong'),
     };
 
+    savingRef.current = true;
     setIsSaving(true);
     setSaveErrorMsg('');
 
     // Watchdog timer 30s để không bao giờ bị kẹt trạng thái đang lưu
     const watchdog = setTimeout(() => {
+      savingRef.current = false;
       setIsSaving(false);
       setSaveErrorMsg('Thời gian phản hồi máy chủ hơi lâu. Các thay đổi đã được lưu vào bộ nhớ tạm trên máy bạn, bạn có thể đóng hoặc thử lại.');
     }, 30000);
@@ -727,6 +732,7 @@ export const EditNovelModal: React.FC<EditNovelModalProps> = ({
       setSaveErrorMsg(err?.message || 'Không thể lưu thay đổi lên máy chủ. Vui lòng thử lại!');
     } finally {
       clearTimeout(watchdog);
+      savingRef.current = false;
       setIsSaving(false);
     }
   };

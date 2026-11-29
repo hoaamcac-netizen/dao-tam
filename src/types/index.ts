@@ -57,6 +57,18 @@ export interface Novel {
     userName: string;
     userEmail: string;
   };
+  uploaderId?: string;
+  uploaderName?: string;
+  uploaderEmail?: string;
+  posterName?: string;
+  creatorId?: string;
+  creatorName?: string;
+  creatorEmail?: string;
+  createdBy?: string;
+  userId?: string;
+  authorId?: string;
+  authorEmail?: string;
+  authorName?: string;
   isHot?: boolean;
   isOriginal?: boolean; // Đánh dấu truyện tự sáng tác chính chủ
   isShortStory?: boolean; // Đánh dấu truyện ngắn / đoản văn (thuộc tính Format bổ sung)

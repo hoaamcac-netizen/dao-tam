@@ -307,9 +307,12 @@ export const SubmitNovelModal: React.FC<SubmitNovelModalProps> = ({
     }
   };
 
+  const submittingRef = useRef(false);
+
   // Submit Handler: Bắt buộc tối thiểu 5 chương cho lần đầu gửi duyệt, awaited promises, pending status
   const handleSubmitForm = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submittingRef.current || isSubmitting) return;
     setSubmitError(null);
 
     if (!title.trim()) {
@@ -349,6 +352,7 @@ export const SubmitNovelModal: React.FC<SubmitNovelModalProps> = ({
       }
     }
 
+    submittingRef.current = true;
     setIsSubmitting(true);
     setSubmitError(null);
 
@@ -361,6 +365,9 @@ export const SubmitNovelModal: React.FC<SubmitNovelModalProps> = ({
         .replace(/\s+/g, '-');
 
       const novelId = `novel-${Date.now()}`;
+      const resolvedUploaderName = editor.trim() || user.displayName || author.trim() || 'Người đăng truyện';
+      const resolvedUid = user.id && user.id !== 'guest' ? user.id : 'creator';
+      const resolvedEmail = user.email || '';
 
       const newNovel: Novel = {
         id: novelId,
@@ -396,14 +403,21 @@ export const SubmitNovelModal: React.FC<SubmitNovelModalProps> = ({
         fullBookDiscountPriceXu: 0,
         chapters: chapters as any,
         submittedBy: {
-          userId: user.id || 'creator',
-          userName: user.displayName || author.trim(),
-          userEmail: user.email || '',
+          userId: resolvedUid,
+          userName: resolvedUploaderName,
+          userEmail: resolvedEmail,
         },
+        uploaderId: resolvedUid,
+        uploaderName: resolvedUploaderName,
+        uploaderEmail: resolvedEmail,
+        creatorId: resolvedUid,
+        creatorName: resolvedUploaderName,
+        creatorEmail: resolvedEmail,
+        createdBy: resolvedUid,
+        userId: resolvedUid,
+        authorId: resolvedUid,
+        authorEmail: resolvedEmail,
       };
-
-      (newNovel as any).authorId = user.id;
-      (newNovel as any).authorEmail = user.email;
 
       // ĐỢI FIREBASE XÁC NHẬN (AWAITED PROMISES)
       if (onDirectPublishByAdmin && isAdmin) {
@@ -462,6 +476,7 @@ export const SubmitNovelModal: React.FC<SubmitNovelModalProps> = ({
       console.error('Lỗi khi đăng truyện:', err);
       setSubmitError(err?.message || 'Có lỗi xảy ra khi gửi dữ liệu lên hệ thống. Vui lòng kiểm tra lại mạng và thử lại!');
     } finally {
+      submittingRef.current = false;
       setIsSubmitting(false);
     }
   };
@@ -470,21 +485,21 @@ export const SubmitNovelModal: React.FC<SubmitNovelModalProps> = ({
     <div className={`w-full ${isPageView ? 'bg-white dark:bg-slate-900 rounded-2xl shadow-sm border border-slate-200 dark:border-slate-800' : 'max-w-6xl bg-white dark:bg-slate-900 rounded-2xl shadow-2xl border border-slate-200 dark:border-slate-800 my-auto max-h-[96vh]'} overflow-hidden flex flex-col animate-in fade-in zoom-in-95 duration-200`}>
       
       {/* Top Header / Breadcrumbs */}
-      <div className="px-6 py-4 bg-slate-50 dark:bg-slate-800/80 border-b border-slate-200 dark:border-slate-700 flex items-center justify-between">
-        <div>
+      <div className="px-4 sm:px-6 py-4 bg-slate-50 dark:bg-slate-800/80 border-b border-slate-200 dark:border-slate-700 flex items-start sm:items-center justify-between gap-3">
+        <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400 mb-1">
             <span>Trang chủ</span>
             <span>&gt;</span>
             <span className="text-slate-800 dark:text-slate-200 font-medium">Thêm truyện mới</span>
           </div>
-          <div className="flex items-center gap-3 flex-wrap">
-            <h2 className="text-xl font-bold text-slate-900 dark:text-white flex items-center gap-2">
-              <BookOpen className="w-5 h-5 text-pink-600 dark:text-pink-400 dark:stroke-pink-400" />
+          <div className="flex items-center gap-2.5 sm:gap-3 flex-wrap">
+            <h2 className="text-lg sm:text-xl font-bold text-slate-900 dark:text-white flex items-center gap-2">
+              <BookOpen className="w-5 h-5 text-pink-600 dark:text-pink-400 dark:stroke-pink-400 shrink-0" />
               <span>Thêm truyện mới</span>
             </h2>
-            <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold bg-pink-50 dark:bg-pink-100 text-pink-700 dark:text-black border border-pink-200 dark:border-pink-300 shadow-2xs">
-              <Sparkles className="w-3.5 h-3.5 text-pink-600 dark:text-black" />
-              <span>Khu vực đăng truyện dành cho Tác Giả &amp; Editor / Người Dịch</span>
+            <span className="light-pink-pill inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl sm:rounded-full text-xs font-bold bg-pink-50 dark:bg-pink-100 !text-[#9D174D] border border-pink-200 dark:border-pink-300 shadow-2xs max-w-full leading-snug">
+              <Sparkles className="w-3.5 h-3.5 shrink-0 !text-[#9D174D] stroke-[#9D174D]" />
+              <span className="!text-[#9D174D]">Khu vực đăng truyện dành cho Tác Giả &amp; Editor / Người Dịch</span>
             </span>
           </div>
         </div>

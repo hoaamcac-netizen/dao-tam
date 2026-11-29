@@ -2,7 +2,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import { TopUpRequest, UserProfile, Novel, Chapter, NovelSubmission, WithdrawalRequest, NovelReport, Comment } from '../types';
 import { parseBatchChapters, calculateChapterVip, getNovelMp3Counts } from '../utils/rulesAndVoices';
 import { 
-  fetchAllCommentsForAdmin, 
+  fetchCommentsPageForAdmin,
   deleteNovelCommentFromFirestore,
   approveTopUpTransactionInFirestore,
   rejectTopUpTransactionInFirestore,
@@ -600,34 +600,90 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
     }
   };
 
-  // Comments Moderation State
+  // Comments Moderation State (Phân trang 25 bình luận + Cache phiên + Chống bấm đúp xóa)
   const [adminComments, setAdminComments] = useState<Comment[]>([]);
   const [isLoadingComments, setIsLoadingComments] = useState<boolean>(false);
+  const [isLoadingMoreComments, setIsLoadingMoreComments] = useState<boolean>(false);
+  const [commentsLastDoc, setCommentsLastDoc] = useState<QueryDocumentSnapshot<DocumentData> | null>(null);
+  const [hasMoreComments, setHasMoreComments] = useState<boolean>(false);
+  const commentsLoadedOnceRef = useRef<boolean>(false);
   const [commentSearchQuery, setCommentSearchQuery] = useState<string>('');
+  const [confirmDeleteCommentId, setConfirmDeleteCommentId] = useState<string | null>(null);
+  const [deletingCommentIds, setDeletingCommentIds] = useState<Set<string>>(new Set());
+  const deletingCommentRef = useRef<Set<string>>(new Set());
 
-  // Tải bình luận thật của hệ thống khi mở tab bình luận
+  const buildKnownNovelTitlesMap = () => {
+    const map = new Map<string, string>();
+    for (const n of novels || []) {
+      if (n?.id && n?.title) map.set(n.id, n.title);
+    }
+    return map;
+  };
+
+  const loadCommentsInitial = async (forceRefresh = false) => {
+    if (!forceRefresh && commentsLoadedOnceRef.current) return;
+    setIsLoadingComments(true);
+    try {
+      const res = await fetchCommentsPageForAdmin({
+        pageSize: 25,
+        knownNovelTitles: buildKnownNovelTitlesMap(),
+      });
+      setAdminComments(Array.isArray(res.comments) ? res.comments : []);
+      setCommentsLastDoc(res.lastDoc);
+      setHasMoreComments(res.hasMore);
+      commentsLoadedOnceRef.current = true;
+    } catch {
+      // keep existing
+    } finally {
+      setIsLoadingComments(false);
+    }
+  };
+
+  const handleLoadMoreComments = async () => {
+    if (isLoadingMoreComments || !hasMoreComments || !commentsLastDoc) return;
+    setIsLoadingMoreComments(true);
+    try {
+      const res = await fetchCommentsPageForAdmin({
+        pageSize: 25,
+        cursor: commentsLastDoc,
+        knownNovelTitles: buildKnownNovelTitlesMap(),
+      });
+      setAdminComments((prev) => {
+        const existingIds = new Set(prev.map((c) => c.id));
+        const nextItems = (res.comments || []).filter((c) => !existingIds.has(c.id));
+        return [...prev, ...nextItems];
+      });
+      setCommentsLastDoc(res.lastDoc);
+      setHasMoreComments(res.hasMore);
+    } finally {
+      setIsLoadingMoreComments(false);
+    }
+  };
+
+  // Chỉ tải bình luận thật từ Firebase 1 lần trong phiên khi mở tab Bình luận
   useEffect(() => {
-    if (isOpen && activeTab === 'comments') {
-      setIsLoadingComments(true);
-      fetchAllCommentsForAdmin()
-        .then((list) => {
-          setAdminComments(Array.isArray(list) ? list : []);
-          setIsLoadingComments(false);
-        })
-        .catch(() => setIsLoadingComments(false));
+    if (isOpen && activeTab === 'comments' && !commentsLoadedOnceRef.current) {
+      loadCommentsInitial(false);
     }
   }, [isOpen, activeTab]);
 
-  const handleDeleteCommentByAdmin = async (commentId: string, authorName: string) => {
-    if (!window.confirm(`[BQT Đạo Tâm] Bạn có chắc muốn xóa bình luận của độc giả "${authorName}"? Thao tác này sẽ gỡ bỏ bình luận ngay lập tức khỏi hệ thống.`)) {
-      return;
-    }
+  const handleDeleteCommentByAdmin = async (commentId: string) => {
+    if (deletingCommentRef.current.has(commentId)) return;
+    deletingCommentRef.current.add(commentId);
+    setDeletingCommentIds(new Set(deletingCommentRef.current));
     try {
       await deleteNovelCommentFromFirestore(commentId);
       setAdminComments((prev) => (prev || []).filter((c) => c.id !== commentId));
+      setConfirmDeleteCommentId((curr) => (curr === commentId ? null : curr));
     } catch (err) {
       console.error('Lỗi xóa bình luận:', err);
-      alert('Không thể xóa bình luận, vui lòng thử lại.');
+      setTopUpFeedback({
+        type: 'warning_error',
+        text: 'Không thể xóa bình luận, vui lòng thử lại.',
+      });
+    } finally {
+      deletingCommentRef.current.delete(commentId);
+      setDeletingCommentIds(new Set(deletingCommentRef.current));
     }
   };
 
@@ -765,6 +821,12 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
   const [rejectingSubId, setRejectingSubId] = useState<string | null>(null);
   const [rejectionReasonText, setRejectionReasonText] = useState<string>('');
   const [confirmingWithdrawId, setConfirmingWithdrawId] = useState<string | null>(null);
+  const [rejectingWithdrawId, setRejectingWithdrawId] = useState<string | null>(null);
+  const [rejectWithdrawReason, setRejectWithdrawReason] = useState<string>('');
+  const [payoutFilterStatus, setPayoutFilterStatus] = useState<'all' | 'pending' | 'approved' | 'rejected'>('all');
+  const [payoutVisibleLimit, setPayoutVisibleLimit] = useState<number>(20);
+  const [processingWithdrawIds, setProcessingWithdrawIds] = useState<Set<string>>(new Set());
+  const processingWithdrawUiRef = useRef<Set<string>>(new Set());
   const [withdrawSuccessMsg, setWithdrawSuccessMsg] = useState<string | null>(null);
 
   // 12. Thông Báo Toàn Trang (Global Banner) State
@@ -2260,8 +2322,11 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
              ========================================================================= */}
           {activeTab === 'submissions' && (
             <div className="space-y-4">
-              <div className="p-4 rounded-2xl bg-pink-50 border border-pink-200 text-xs text-slate-700 shadow-xs leading-relaxed">
-                <strong className="text-pink-700">Quy chuẩn kiểm duyệt Tác Giả &amp; Editor:</strong> Bất kỳ độc giả nào nộp bản thảo khi được Admin phê duyệt sẽ tự động được nâng cấp lên quyền Tác Giả / Editor. Người đó sẽ có toàn quyền đăng truyện mới xuất bản trực tiếp không cần qua kiểm duyệt, tất cả truyện người đó đăng đều hiển thị đầy đủ tại mục "Truyện của bạn", và có đầy đủ quyền tác giả (thêm chương, đăng nhiều chương, chỉnh sửa truyện, nhận 95% - 98% nhuận bút Xu). Truyện đã duyệt sẽ xuất hiện ngay trên trang chủ và rời khỏi danh sách chờ để bảng luôn gọn gàng.
+              <div className="light-notice-box p-4 rounded-2xl bg-pink-50 dark:bg-pink-100 border border-pink-200 dark:border-pink-300 text-xs sm:text-[13px] !text-[#111827] shadow-xs leading-relaxed">
+                <strong className="!text-[#9D174D] font-extrabold">Quy chuẩn kiểm duyệt Tác Giả &amp; Editor:</strong>{' '}
+                <span className="!text-[#111827]">
+                  Bất kỳ độc giả nào nộp bản thảo khi được Admin phê duyệt sẽ tự động được nâng cấp lên quyền Tác Giả / Editor. Người đó sẽ có toàn quyền đăng truyện mới xuất bản trực tiếp không cần qua kiểm duyệt, tất cả truyện người đó đăng đều hiển thị đầy đủ tại mục "Truyện của bạn", và có đầy đủ quyền tác giả (thêm chương, đăng nhiều chương, chỉnh sửa truyện, nhận 95% - 98% nhuận bút Xu). Truyện đã duyệt sẽ xuất hiện ngay trên trang chủ và rời khỏi danh sách chờ để bảng luôn gọn gàng.
+                </span>
               </div>
 
               {/* Bộ lọc: Chờ duyệt (Mặc định) vs Đã xử lý xong */}
@@ -2547,152 +2612,300 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
 
               {/* Moderation Payout Requests Table */}
               <div className="space-y-3">
-                <div className="flex items-center justify-between">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
                   <h3 className="font-bold text-sm text-slate-900 flex items-center gap-2">
-                    <Building2 className="w-4 h-4 text-emerald-600" />
-                    Danh Sách Yêu Cầu Rút Xu Nhuận Bút (Đủ &gt;= 1000 Xu)
+                    <Building2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                    <span>Danh Sách Yêu Cầu Rút Xu Nhuận Bút (&gt;= 1000 Xu)</span>
                   </h3>
-                  <span className="text-xs text-pink-600 font-bold bg-pink-50 px-2.5 py-0.5 rounded-full border border-pink-200">
+                  <span className="light-pink-pill self-start sm:self-auto text-xs !text-[#9D174D] font-bold bg-pink-50 dark:bg-pink-100 px-3 py-1 rounded-full border border-pink-200 whitespace-nowrap">
                     Quy chuẩn: 1 Xu = 1 VNĐ
                   </span>
                 </div>
 
+                {/* Bộ lọc trạng thái rút lương */}
+                <div className="flex items-center gap-2 flex-wrap">
+                  {(
+                    [
+                      { key: 'all', label: `Tất cả (${safeWithdrawalRequests.length})` },
+                      {
+                        key: 'pending',
+                        label: `Chờ duyệt (${safeWithdrawalRequests.filter((r) => r.status === 'pending').length})`,
+                      },
+                      {
+                        key: 'approved',
+                        label: `Đã duyệt (${safeWithdrawalRequests.filter((r) => r.status === 'approved').length})`,
+                      },
+                      {
+                        key: 'rejected',
+                        label: `Từ chối (${safeWithdrawalRequests.filter((r) => r.status === 'rejected').length})`,
+                      },
+                    ] as const
+                  ).map((item) => (
+                    <button
+                      key={item.key}
+                      type="button"
+                      onClick={() => {
+                        setPayoutFilterStatus(item.key);
+                        setPayoutVisibleLimit(20);
+                      }}
+                      className={`min-h-[40px] px-3.5 py-1.5 rounded-xl text-xs font-bold border transition cursor-pointer ${
+                        payoutFilterStatus === item.key
+                          ? 'bg-pink-600 text-white border-pink-600 shadow-xs'
+                          : 'bg-white border-slate-200 text-slate-700 hover:bg-pink-50'
+                      }`}
+                    >
+                      {item.label}
+                    </button>
+                  ))}
+                </div>
+
                 {withdrawSuccessMsg && (
-                  <div className="p-3 bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-bold rounded-xl flex items-center gap-2 animate-in fade-in duration-200">
+                  <div className="p-3 bg-emerald-50 border border-emerald-200 !text-[#065f46] text-xs font-bold rounded-xl flex items-center gap-2 animate-in fade-in duration-200">
                     <CheckCircle2 className="w-4 h-4 text-emerald-600 flex-shrink-0" />
                     <span>{withdrawSuccessMsg}</span>
                   </div>
                 )}
 
-                {(safeWithdrawalRequests?.length || 0) === 0 ? (
-                  <div className="p-8 rounded-2xl bg-white border border-slate-200 shadow-xs text-xs text-slate-400 text-center">
-                    Hiện chưa có yêu cầu rút tiền nào từ tác giả hoặc editor.
-                  </div>
-                ) : (
-                  <div className="space-y-3">
-                    {(safeWithdrawalRequests || []).map((req) => (
-                      <div
-                        key={req.id}
-                        className="p-4 sm:p-5 rounded-2xl bg-white border border-slate-200 shadow-xs hover:border-pink-300 transition-all space-y-3"
-                      >
-                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                          <div>
-                            <div className="flex items-center gap-2 flex-wrap">
-                              <span className="font-bold text-slate-900 text-sm">
-                                {req.authorName}
-                              </span>
-                              <span className="text-xs text-slate-500">
-                                ({req.authorEmail})
-                              </span>
-                              <span className="font-mono text-[11px] font-bold px-2 py-0.5 rounded-md bg-sky-50 text-sky-700 border border-sky-200">
-                                {req.code || ('WR' + (req.id ? req.id.replace(/\D/g, '').slice(-8).padStart(8, '0') : '85143792'))}
-                              </span>
-                              <span className={`text-[10px] font-bold px-2.5 py-0.5 rounded-full border ${
-                                req.status === 'approved'
-                                  ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                                  : req.status === 'rejected'
-                                  ? 'bg-rose-50 text-rose-700 border-rose-200'
-                                  : 'bg-amber-50 text-amber-700 border-amber-200'
-                              }`}>
-                                {req.status === 'approved' ? '✓ Đã duyệt' : req.status === 'rejected' ? '✕ Từ chối' : '⏳ Chưa duyệt'}
-                              </span>
-                            </div>
+                {(() => {
+                  const filteredWithdrawals = safeWithdrawalRequests.filter((r) =>
+                    payoutFilterStatus === 'all' ? true : r.status === payoutFilterStatus
+                  );
+                  const visibleWithdrawals = filteredWithdrawals.slice(0, payoutVisibleLimit);
+                  const hasMoreWithdrawals = filteredWithdrawals.length > payoutVisibleLimit;
 
-                            <div className="text-xs text-slate-700 mt-1 flex items-center gap-4 flex-wrap">
-                              <span>Số xu rút: <strong className="text-emerald-600 text-sm font-extrabold">{req.amountXu} Xu</strong></span>
-                              <span>Số tiền VNĐ cần chuyển: <strong className="text-pink-600 text-sm font-extrabold">{req.amountVnd.toLocaleString('vi-VN')} VNĐ</strong></span>
-                              <span>Số xu còn lại sau khi rút: <strong className="text-slate-900 font-bold">{req.remainingXu} Xu</strong></span>
-                            </div>
-                          </div>
+                  if (filteredWithdrawals.length === 0) {
+                    return (
+                      <div className="p-8 rounded-2xl bg-white border border-slate-200 shadow-xs text-xs text-slate-400 text-center">
+                        Hiện chưa có yêu cầu rút tiền nào phù hợp bộ lọc.
+                      </div>
+                    );
+                  }
 
-                          <div className="text-[11px] text-slate-500">
-                            Thời gian: {new Date(req.createdAt).toLocaleString('vi-VN')}
-                          </div>
-                        </div>
+                  return (
+                    <div className="space-y-3">
+                      {visibleWithdrawals.map((req) => {
+                        const isProcessing = processingWithdrawIds.has(req.id);
+                        const orderCode =
+                          req.code ||
+                          'WR' + (req.id ? req.id.replace(/\D/g, '').slice(-8).padStart(8, '0') : '85143792');
 
-                        {/* STK Details Box */}
-                        <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
-                          <div className="space-y-0.5">
-                            <div className="text-slate-600">
-                              Ngân hàng: <strong className="text-slate-900 font-bold">{req.bankName}</strong>
-                            </div>
-                            <div className="text-slate-600 flex items-center gap-2">
-                              <span>Số tài khoản (STK): <strong className="text-emerald-700 font-mono text-sm font-black">{req.accountNumber}</strong></span>
-                              <button
-                                onClick={() => handleCopyStk(req.id, req.accountNumber)}
-                                className="p-1 rounded-md hover:bg-slate-200 text-slate-500 hover:text-slate-800 cursor-pointer transition"
-                                title="Sao chép STK"
-                              >
-                                {copiedStkId === req.id ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
-                              </button>
-                            </div>
-                            <div className="text-slate-600">
-                              Chủ tài khoản: <strong className="text-slate-900 uppercase font-bold">{req.accountHolder}</strong>
-                            </div>
-                            {req.note && (
-                              <div className="text-[11px] text-slate-500 italic">
-                                Ghi chú: "{req.note}"
+                        return (
+                          <div
+                            key={req.id}
+                            className="p-4 sm:p-5 rounded-2xl bg-white border border-slate-200 shadow-xs hover:border-pink-300 transition-all space-y-3"
+                          >
+                            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-2 flex-wrap">
+                                  <span className="font-bold text-slate-900 text-sm break-words">
+                                    {req.authorName}
+                                  </span>
+                                  <span className="text-xs text-slate-500 break-all">
+                                    ({req.authorEmail})
+                                  </span>
+                                  <span className="light-pink-pill font-mono text-[11px] font-bold px-2.5 py-0.5 rounded-md bg-pink-50 dark:bg-pink-100 !text-[#9D174D] border border-pink-200">
+                                    {orderCode}
+                                  </span>
+                                  <span
+                                    className={`text-[10.5px] font-bold px-2.5 py-0.5 rounded-full border ${
+                                      req.status === 'approved'
+                                        ? 'bg-emerald-50 !text-[#065f46] border-emerald-200'
+                                        : req.status === 'rejected'
+                                        ? 'light-pink-pill bg-rose-50 dark:bg-rose-100 !text-[#9D174D] border-rose-200'
+                                        : 'bg-amber-50 !text-[#92400e] border-amber-200'
+                                    }`}
+                                  >
+                                    {req.status === 'approved'
+                                      ? '✓ Đã duyệt'
+                                      : req.status === 'rejected'
+                                      ? '✕ Từ chối'
+                                      : '⏳ Chưa duyệt'}
+                                  </span>
+                                </div>
+
+                                <div className="text-xs text-slate-700 mt-1.5 flex items-center gap-x-4 gap-y-1 flex-wrap">
+                                  <span>
+                                    Số xu rút: <strong className="text-emerald-600 text-sm font-extrabold">{req.amountXu} Xu</strong>
+                                  </span>
+                                  <span>
+                                    Số tiền VNĐ cần chuyển: <strong className="text-pink-600 text-sm font-extrabold">{req.amountVnd.toLocaleString('vi-VN')} VNĐ</strong>
+                                  </span>
+                                  <span>
+                                    Còn lại: <strong className="text-slate-900 font-bold">{req.remainingXu} Xu</strong>
+                                  </span>
+                                </div>
                               </div>
-                            )}
-                          </div>
 
-                          {req.status === 'pending' && onApproveWithdrawal && (
-                            <div className="flex items-center gap-2 flex-shrink-0">
-                              {confirmingWithdrawId === req.id ? (
-                                <div className="flex items-center gap-2 p-1.5 bg-emerald-50 border border-emerald-200 rounded-xl animate-in fade-in duration-150">
+                              <div className="text-[11px] text-slate-500 shrink-0">
+                                Thời gian: {new Date(req.createdAt).toLocaleString('vi-VN')}
+                              </div>
+                            </div>
+
+                            {/* STK Details Box */}
+                            <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 flex flex-col lg:flex-row lg:items-center justify-between gap-3 text-xs">
+                              <div className="space-y-1 min-w-0">
+                                <div className="text-slate-600">
+                                  Ngân hàng: <strong className="text-slate-900 font-bold">{req.bankName}</strong>
+                                </div>
+                                <div className="text-slate-600 flex items-center gap-2 flex-wrap">
+                                  <span>
+                                    Số tài khoản (STK): <strong className="text-emerald-700 font-mono text-sm font-black">{req.accountNumber}</strong>
+                                  </span>
                                   <button
                                     type="button"
-                                    onClick={async () => {
-                                      try {
-                                        await onApproveWithdrawal(req.id);
-                                        setConfirmingWithdrawId(null);
-                                        setWithdrawSuccessMsg(`✓ Đã duyệt và gửi thông báo thành công cho ${req.authorName}!`);
-                                        setTimeout(() => setWithdrawSuccessMsg(null), 5000);
-                                      } catch (e) {
-                                        setConfirmingWithdrawId(null);
-                                      }
-                                    }}
-                                    className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs flex items-center gap-1.5 shadow-sm cursor-pointer transition active:scale-95"
+                                    onClick={() => handleCopyStk(req.id, req.accountNumber)}
+                                    className="min-h-[36px] min-w-[36px] p-1.5 rounded-lg hover:bg-slate-200 text-slate-500 hover:text-slate-800 cursor-pointer transition inline-flex items-center justify-center"
+                                    title="Sao chép STK"
                                   >
-                                    <CheckCircle2 className="w-4 h-4" />
-                                    <span>Xác Nhận ĐÃ CHUYỂN TIỀN</span>
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => setConfirmingWithdrawId(null)}
-                                    className="px-3 py-2 rounded-lg bg-slate-200 hover:bg-slate-300 text-slate-700 font-semibold text-xs cursor-pointer transition"
-                                  >
-                                    Hủy
+                                    {copiedStkId === req.id ? <Check className="w-4 h-4 text-emerald-600" /> : <Copy className="w-4 h-4" />}
                                   </button>
                                 </div>
-                              ) : (
-                                <button
-                                  type="button"
-                                  onClick={() => setConfirmingWithdrawId(req.id)}
-                                  className="px-5 py-2.5 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white font-black text-xs flex items-center gap-1.5 shadow-md shadow-emerald-600/25 cursor-pointer transition-all hover:scale-102 active:scale-98"
-                                  title="Bấm Duyệt sau khi Admin đã chuyển tiền thành công"
-                                >
-                                  <CheckCircle2 className="w-4 h-4" />
-                                  <span>Duyệt (Đã Chuyển Tiền)</span>
-                                </button>
-                              )}
+                                <div className="text-slate-600">
+                                  Chủ tài khoản: <strong className="text-slate-900 uppercase font-bold">{req.accountHolder}</strong>
+                                </div>
+                                {req.note && (
+                                  <div className="text-[11px] text-slate-500 italic">
+                                    Ghi chú: "{req.note}"
+                                  </div>
+                                )}
+                                {req.status === 'rejected' && req.rejectionReason && (
+                                  <div className="text-[11px] text-rose-600 font-medium">
+                                    Lý do từ chối: {req.rejectionReason}
+                                  </div>
+                                )}
+                              </div>
 
-                              {onRejectWithdrawal && (
-                                <button
-                                  type="button"
-                                  onClick={() => onRejectWithdrawal(req.id)}
-                                  className="px-3.5 py-2.5 rounded-xl bg-slate-100 hover:bg-rose-50 text-slate-600 hover:text-rose-600 border border-slate-200 text-xs font-semibold cursor-pointer transition"
-                                >
-                                  Từ chối
-                                </button>
+                              {req.status === 'pending' && onApproveWithdrawal && (
+                                <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 flex-shrink-0 w-full lg:w-auto">
+                                  {confirmingWithdrawId === req.id ? (
+                                    <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 p-2 bg-emerald-50 border border-emerald-200 rounded-xl animate-in fade-in duration-150">
+                                      <button
+                                        type="button"
+                                        disabled={isProcessing}
+                                        onClick={async () => {
+                                          if (processingWithdrawUiRef.current.has(req.id)) return;
+                                          processingWithdrawUiRef.current.add(req.id);
+                                          setProcessingWithdrawIds(new Set(processingWithdrawUiRef.current));
+                                          try {
+                                            await onApproveWithdrawal(req.id);
+                                            setConfirmingWithdrawId(null);
+                                            setWithdrawSuccessMsg(`✓ Đã duyệt và gửi thông báo thành công cho ${req.authorName}!`);
+                                            setTimeout(() => setWithdrawSuccessMsg(null), 5000);
+                                          } catch {
+                                            setConfirmingWithdrawId(null);
+                                          } finally {
+                                            processingWithdrawUiRef.current.delete(req.id);
+                                            setProcessingWithdrawIds(new Set(processingWithdrawUiRef.current));
+                                          }
+                                        }}
+                                        className="min-h-[44px] px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white font-bold text-xs flex items-center justify-center gap-1.5 shadow-sm cursor-pointer transition active:scale-95"
+                                      >
+                                        {isProcessing ? <Loader2 className="w-4 h-4 animate-spin" /> : <CheckCircle2 className="w-4 h-4" />}
+                                        <span>Xác Nhận ĐÃ CHUYỂN TIỀN</span>
+                                      </button>
+                                      <button
+                                        type="button"
+                                        disabled={isProcessing}
+                                        onClick={() => setConfirmingWithdrawId(null)}
+                                        className="min-h-[44px] px-3 py-2 rounded-lg bg-slate-200 hover:bg-slate-300 !text-[#111827] font-semibold text-xs cursor-pointer transition"
+                                      >
+                                        Hủy
+                                      </button>
+                                    </div>
+                                  ) : rejectingWithdrawId === req.id ? (
+                                    <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 p-2 bg-rose-50 border border-rose-200 rounded-xl w-full sm:w-auto">
+                                      <input
+                                        type="text"
+                                        value={rejectWithdrawReason}
+                                        onChange={(e) => setRejectWithdrawReason(e.target.value)}
+                                        placeholder="Nhập lý do từ chối (tùy chọn)..."
+                                        className="min-h-[44px] px-3 py-2 rounded-lg bg-white border border-rose-200 text-[16px] sm:text-xs !text-[#111827] focus:outline-none focus:border-rose-500"
+                                      />
+                                      <button
+                                        type="button"
+                                        disabled={isProcessing}
+                                        onClick={async () => {
+                                          if (!onRejectWithdrawal || processingWithdrawUiRef.current.has(req.id)) return;
+                                          processingWithdrawUiRef.current.add(req.id);
+                                          setProcessingWithdrawIds(new Set(processingWithdrawUiRef.current));
+                                          try {
+                                            await onRejectWithdrawal(req.id, rejectWithdrawReason.trim());
+                                            setRejectingWithdrawId(null);
+                                            setRejectWithdrawReason('');
+                                          } finally {
+                                            processingWithdrawUiRef.current.delete(req.id);
+                                            setProcessingWithdrawIds(new Set(processingWithdrawUiRef.current));
+                                          }
+                                        }}
+                                        className="min-h-[44px] px-4 py-2 rounded-lg bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white font-bold text-xs cursor-pointer transition"
+                                      >
+                                        {isProcessing ? 'Đang xử lý...' : 'Xác nhận Từ chối'}
+                                      </button>
+                                      <button
+                                        type="button"
+                                        disabled={isProcessing}
+                                        onClick={() => {
+                                          setRejectingWithdrawId(null);
+                                          setRejectWithdrawReason('');
+                                        }}
+                                        className="min-h-[44px] px-3 py-2 rounded-lg bg-slate-200 hover:bg-slate-300 !text-[#111827] font-semibold text-xs cursor-pointer transition"
+                                      >
+                                        Hủy
+                                      </button>
+                                    </div>
+                                  ) : (
+                                    <>
+                                      <button
+                                        type="button"
+                                        disabled={isProcessing}
+                                        onClick={() => {
+                                          setRejectingWithdrawId(null);
+                                          setConfirmingWithdrawId(req.id);
+                                        }}
+                                        className="min-h-[44px] px-5 py-2.5 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 disabled:opacity-50 text-white font-black text-xs flex items-center justify-center gap-1.5 shadow-md shadow-emerald-600/25 cursor-pointer transition-all"
+                                        title="Bấm Duyệt sau khi Admin đã chuyển tiền thành công"
+                                      >
+                                        <CheckCircle2 className="w-4 h-4 shrink-0" />
+                                        <span>Duyệt (Đã Chuyển Tiền)</span>
+                                      </button>
+
+                                      {onRejectWithdrawal && (
+                                        <button
+                                          type="button"
+                                          disabled={isProcessing}
+                                          onClick={() => {
+                                            setConfirmingWithdrawId(null);
+                                            setRejectWithdrawReason('');
+                                            setRejectingWithdrawId(req.id);
+                                          }}
+                                          className="light-pink-pill min-h-[44px] px-4 py-2.5 rounded-xl bg-rose-50 dark:bg-rose-100 hover:bg-rose-100 !text-[#9D174D] border border-rose-200 text-xs font-bold cursor-pointer transition"
+                                        >
+                                          Từ chối
+                                        </button>
+                                      )}
+                                    </>
+                                  )}
+                                </div>
                               )}
                             </div>
-                          )}
+                          </div>
+                        );
+                      })}
+
+                      {hasMoreWithdrawals && (
+                        <div className="pt-2 flex justify-center">
+                          <button
+                            type="button"
+                            onClick={() => setPayoutVisibleLimit((prev) => prev + 20)}
+                            className="min-h-[44px] px-5 py-2.5 rounded-xl bg-pink-50 dark:bg-pink-100 hover:bg-pink-100 !text-[#9D174D] border border-pink-200 text-xs font-bold cursor-pointer transition"
+                          >
+                            Xem thêm 20 đơn ({filteredWithdrawals.length - payoutVisibleLimit} đơn còn lại)
+                          </button>
                         </div>
-                      </div>
-                    ))}
-                  </div>
-                )}
+                      )}
+                    </div>
+                  );
+                })()}
               </div>
 
             </div>
@@ -3214,13 +3427,13 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
           {activeTab === 'comments' && (
             <div className="space-y-4">
               {/* Header Tab Bình Luận */}
-              <div className="p-5 sm:p-6 rounded-2xl bg-white border border-slate-200 shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div className="p-4 sm:p-6 rounded-2xl bg-white border border-slate-200 shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                 <div className="space-y-1">
                   <div className="flex items-center gap-2">
-                    <span className="w-2.5 h-2.5 rounded-full bg-emerald-500" />
+                    <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 shrink-0" />
                     <h3 className="font-extrabold text-base text-slate-900 flex items-center gap-2">
-                      <MessageSquare className="w-5 h-5 text-pink-600" />
-                      Kiểm Duyệt Bình Luận Độc Giả (100% Thật)
+                      <MessageSquare className="w-5 h-5 text-pink-600 shrink-0" />
+                      <span>Kiểm Duyệt Bình Luận Độc Giả (100% Thật)</span>
                     </h3>
                   </div>
                   <p className="text-xs text-slate-500">
@@ -3228,45 +3441,38 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
                   </p>
                 </div>
 
-                <div className="flex items-center gap-2">
-                  <span className="px-3 py-1.5 rounded-xl bg-pink-50 border border-pink-200 text-pink-700 text-xs font-bold">
-                    Tổng: {adminComments?.length || 0} bình luận thật
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="light-pink-pill px-3 py-1.5 rounded-xl bg-pink-50 dark:bg-pink-100 border border-pink-200 !text-[#9D174D] text-xs font-bold">
+                    Đã tải: {adminComments?.length || 0} bình luận
                   </span>
                   <button
                     type="button"
-                    onClick={() => {
-                      setIsLoadingComments(true);
-                      fetchAllCommentsForAdmin()
-                        .then((list) => {
-                          setAdminComments(Array.isArray(list) ? list : []);
-                          setIsLoadingComments(false);
-                        })
-                        .catch(() => setIsLoadingComments(false));
-                    }}
-                    className="px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold cursor-pointer transition flex items-center gap-1.5"
+                    disabled={isLoadingComments}
+                    onClick={() => loadCommentsInitial(true)}
+                    className="min-h-[40px] px-3.5 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 !text-[#111827] text-xs font-semibold cursor-pointer transition flex items-center gap-1.5 disabled:opacity-50"
                   >
-                    <span>Làm mới</span>
+                    <span>{isLoadingComments ? 'Đang tải...' : 'Làm mới'}</span>
                   </button>
                 </div>
               </div>
 
               {/* Ô tìm kiếm bình luận */}
-              <div className="p-4 rounded-2xl bg-white border border-slate-200 shadow-xs flex items-center gap-3">
+              <div className="p-3 sm:p-4 rounded-2xl bg-white border border-slate-200 shadow-xs flex items-center gap-3">
                 <Search className="w-4 h-4 text-slate-400 flex-shrink-0" />
                 <input
                   type="text"
                   value={commentSearchQuery}
                   onChange={(e) => setCommentSearchQuery(e.target.value)}
                   placeholder="Tìm kiếm theo nội dung bình luận, tên độc giả hoặc tên truyện..."
-                  className="w-full bg-transparent text-xs text-slate-800 placeholder-slate-400 focus:outline-none"
+                  className="w-full min-h-[40px] bg-transparent text-[16px] sm:text-xs text-slate-800 placeholder-slate-400 focus:outline-none"
                 />
                 {commentSearchQuery && (
                   <button
                     type="button"
                     onClick={() => setCommentSearchQuery('')}
-                    className="p-1 rounded-full hover:bg-slate-100 text-slate-400 hover:text-slate-600 cursor-pointer"
+                    className="min-h-[40px] min-w-[40px] p-1.5 rounded-full hover:bg-slate-100 text-slate-400 hover:text-slate-600 cursor-pointer flex items-center justify-center"
                   >
-                    <X className="w-3.5 h-3.5" />
+                    <X className="w-4 h-4" />
                   </button>
                 )}
               </div>
@@ -3305,74 +3511,116 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
 
                   return (
                     <div className="space-y-3">
-                      {(filtered || []).map((c) => (
-                        <div
-                          key={c.id}
-                          className="p-4 sm:p-5 rounded-2xl bg-white border border-slate-200 shadow-xs flex flex-col sm:flex-row sm:items-start justify-between gap-4 transition hover:border-pink-200"
-                        >
-                          <div className="flex items-start gap-3.5 min-w-0">
-                            {/* Avatar */}
-                            {c.userAvatar ? (
-                              <img
-                                src={c.userAvatar}
-                                alt={c.userName}
-                                className="w-10 h-10 rounded-full object-cover border border-slate-200 flex-shrink-0"
-                              />
-                            ) : (
-                              <div className="w-10 h-10 rounded-full bg-gradient-to-br from-pink-500 to-rose-600 text-white font-bold text-sm flex items-center justify-center flex-shrink-0">
-                                {c.userName?.charAt(0).toUpperCase() || 'U'}
-                              </div>
-                            )}
+                      {(filtered || []).map((c) => {
+                        const isDeleting = deletingCommentIds.has(c.id);
+                        const isConfirming = confirmDeleteCommentId === c.id;
+                        return (
+                          <div
+                            key={c.id}
+                            className="p-4 sm:p-5 rounded-2xl bg-white border border-slate-200 shadow-xs flex flex-col sm:flex-row sm:items-start justify-between gap-4 transition hover:border-pink-200"
+                          >
+                            <div className="flex items-start gap-3 sm:gap-3.5 min-w-0 flex-1">
+                              {/* Avatar */}
+                              {c.userAvatar ? (
+                                <img
+                                  src={c.userAvatar}
+                                  alt={c.userName}
+                                  className="w-10 h-10 rounded-full object-cover border border-slate-200 flex-shrink-0"
+                                />
+                              ) : (
+                                <div className="w-10 h-10 rounded-full bg-gradient-to-br from-pink-500 to-rose-600 text-white font-bold text-sm flex items-center justify-center flex-shrink-0">
+                                  {c.userName?.charAt(0).toUpperCase() || 'U'}
+                                </div>
+                              )}
 
-                            {/* Thông tin bình luận */}
-                            <div className="min-w-0 space-y-1.5 flex-1">
-                              <div className="flex flex-wrap items-center gap-2">
-                                <span className="text-xs font-bold text-slate-900">{c.userName}</span>
-                                <span className="text-[11px] text-slate-400">
-                                  {new Date(c.createdAt).toLocaleString('vi-VN')}
-                                </span>
-                                <span className="font-bold text-xs text-pink-700">
-                                  [{c.novelTitle || 'Truyện Đạo Tâm'}]
-                                </span>
-                                {(typeof c.chapterNumber === 'number' || c.chapterId) && (
-                                  <a
-                                    href={`/truyen/${encodeURIComponent(c.novelId)}/chuong/${encodeURIComponent(c.chapterId || `chuong-${c.chapterNumber || 1}`)}#comments`}
-                                    className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg bg-pink-50 hover:bg-pink-100 text-pink-700 text-[10.5px] font-bold border border-pink-200 transition cursor-pointer"
-                                    title="Mở chương này và cuộn tới khu vực bình luận"
-                                  >
-                                    <BookOpen className="w-3 h-3 text-pink-600" />
-                                    <span>Chương {c.chapterNumber || c.chapterId?.replace('chuong-', '') || 1}</span>
-                                    <ExternalLink className="w-2.5 h-2.5 ml-0.5 opacity-70" />
-                                  </a>
-                                )}
-                              </div>
+                              {/* Thông tin bình luận */}
+                              <div className="min-w-0 space-y-2 flex-1">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <span className="text-xs font-bold text-slate-900">{c.userName}</span>
+                                  <span className="text-[11px] text-slate-400">
+                                    {new Date(c.createdAt).toLocaleString('vi-VN')}
+                                  </span>
+                                  <span className="font-bold text-xs text-pink-600 break-words">
+                                    [{c.novelTitle || 'Truyện Đạo Tâm'}]
+                                  </span>
+                                  {(typeof c.chapterNumber === 'number' || c.chapterId) && (
+                                    <a
+                                      href={`/truyen/${encodeURIComponent(c.novelId)}/chuong/${encodeURIComponent(c.chapterId || `chuong-${c.chapterNumber || 1}`)}#comments`}
+                                      className="light-pink-pill inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-pink-50 dark:bg-pink-100 hover:bg-pink-100 !text-[#9D174D] text-[11px] font-bold border border-pink-200 transition cursor-pointer"
+                                      title="Mở chương này và cuộn tới khu vực bình luận"
+                                    >
+                                      <BookOpen className="w-3 h-3 shrink-0 !text-[#9D174D] stroke-[#9D174D]" />
+                                      <span className="!text-[#9D174D]">Chương {c.chapterNumber || c.chapterId?.replace('chuong-', '') || 1}</span>
+                                      <ExternalLink className="w-2.5 h-2.5 ml-0.5 shrink-0 !text-[#9D174D] stroke-[#9D174D]" />
+                                    </a>
+                                  )}
+                                </div>
 
-                              <p className="text-xs text-slate-700 leading-relaxed whitespace-pre-line break-words bg-slate-50/70 p-3 rounded-xl border border-slate-100">
-                                {c.content}
-                              </p>
+                                <p className="comment-content-box text-xs sm:text-[13px] !text-[#111827] dark:!text-white leading-relaxed whitespace-pre-line break-words bg-slate-100 dark:bg-[#1E293B] p-3 rounded-xl border border-slate-200 dark:border-slate-700">
+                                  {c.content}
+                                </p>
 
-                              <div className="flex items-center gap-3 text-[11px] text-slate-400">
-                                <span>❤️ {c.likes || 0} lượt thích</span>
-                                <span>•</span>
-                                <span className="font-mono text-[10px]">ID: {c.id}</span>
+                                <div className="flex items-center gap-3 text-[11px] text-slate-400 flex-wrap">
+                                  <span>❤️ {c.likes || 0} lượt thích</span>
+                                  <span>•</span>
+                                  <span className="font-mono text-[10px] break-all">ID: {c.id}</span>
+                                </div>
                               </div>
                             </div>
-                          </div>
 
-                          {/* Nút Xóa Bình Luận Vi Phạm Dành Cho Admin */}
-                          <div className="flex items-center sm:self-center flex-shrink-0">
-                            <button
-                              type="button"
-                              onClick={() => handleDeleteCommentByAdmin(c.id, c.userName)}
-                              className="px-3 py-1.5 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-600 text-xs font-bold flex items-center gap-1.5 border border-rose-200 cursor-pointer transition active:scale-95"
-                              title="Xóa vĩnh viễn bình luận này khỏi hệ thống"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                              <span>Xóa Bình Luận</span>
-                            </button>
+                            {/* Nút Xóa Bình Luận Vi Phạm Dành Cho Admin */}
+                            <div className="flex items-center sm:self-center flex-shrink-0 w-full sm:w-auto">
+                              {isConfirming ? (
+                                <div className="flex items-center gap-2 w-full sm:w-auto">
+                                  <button
+                                    type="button"
+                                    disabled={isDeleting}
+                                    onClick={() => handleDeleteCommentByAdmin(c.id)}
+                                    className="flex-1 sm:flex-initial min-h-[44px] px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white text-xs font-bold cursor-pointer transition"
+                                  >
+                                    {isDeleting ? 'Đang xóa...' : 'Xác nhận xóa'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={isDeleting}
+                                    onClick={() => setConfirmDeleteCommentId(null)}
+                                    className="min-h-[44px] px-3 py-2 rounded-xl bg-slate-200 hover:bg-slate-300 !text-[#111827] text-xs font-semibold cursor-pointer transition"
+                                  >
+                                    Hủy
+                                  </button>
+                                </div>
+                              ) : (
+                                <button
+                                  type="button"
+                                  disabled={isDeleting}
+                                  onClick={() => setConfirmDeleteCommentId(c.id)}
+                                  className="light-pink-pill w-full sm:w-auto min-h-[44px] px-3.5 py-2 rounded-xl bg-rose-50 dark:bg-rose-100 hover:bg-rose-100 !text-[#9D174D] text-xs font-bold flex items-center justify-center gap-1.5 border border-rose-200 cursor-pointer transition active:scale-95 disabled:opacity-50"
+                                  title="Xóa vĩnh viễn bình luận này khỏi hệ thống"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5 shrink-0 !text-[#9D174D] stroke-[#9D174D]" />
+                                  <span className="!text-[#9D174D]">Xóa Bình Luận</span>
+                                </button>
+                              )}
+                            </div>
                           </div>
+                        );
+                      })}
+
+                      {hasMoreComments && (
+                        <div className="pt-2 flex justify-center">
+                          <button
+                            type="button"
+                            disabled={isLoadingMoreComments}
+                            onClick={handleLoadMoreComments}
+                            className="light-pink-pill min-h-[44px] px-5 py-2.5 rounded-xl bg-pink-50 dark:bg-pink-100 hover:bg-pink-100 !text-[#9D174D] border border-pink-200 text-xs font-bold flex items-center gap-2 cursor-pointer transition disabled:opacity-50"
+                          >
+                            {isLoadingMoreComments && <Loader2 className="w-4 h-4 animate-spin !text-[#9D174D]" />}
+                            <span className="!text-[#9D174D]">
+                              {isLoadingMoreComments ? 'Đang tải thêm...' : 'Tải thêm bình luận cũ (25)'}
+                            </span>
+                          </button>
                         </div>
-                      ))}
+                      )}
                     </div>
                   );
                 })()
