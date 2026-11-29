@@ -124,6 +124,9 @@ import {
   creditUserXuAndNotify,
   notifyFollowersOfNewNovel,
   fetchChaptersForNovel,
+  fetchSingleChapterMetadata,
+  invalidateChapterPageCacheForNovel,
+  fetchAdminPendingCountsFromServer,
   addSingleChapterToFirestore,
   updateNovelMetadataInFirestore,
   incrementNovelInteractionStatsInFirestore,
@@ -132,6 +135,7 @@ import {
   processDonationInFirestore,
   creditAuthorRoyaltyAndNotify,
   incrementNovelRealViewsInFirestore,
+  scheduleReadingHistorySyncToFirestore,
   updateUserProfileInFirestore,
   markNotificationsCollectionAsRead,
   purchaseVipItemWithTransaction,
@@ -171,6 +175,8 @@ import {
   safeSetItem,
   safeGetItem,
   safeRemoveItem,
+  safeSessionGetItem,
+  safeSessionSetItem,
   safeJsonParse,
   saveNovelsToStorage,
   getCachedNovelsIfFresh,
@@ -324,10 +330,22 @@ function DaoTamApp() {
   const [isNominateOpen, setIsNominateOpen] = useState(false);
   const [nominatingNovel, setNominatingNovel] = useState<Novel | null>(null);
 
-  // Novel Report Violations: Khởi tạo rỗng, đồng bộ Firestore thực
+  // Novel Report Violations: Khởi tạo rỗng, đồng bộ Firestore thực (chỉ tải khi Admin bấm đúng Tab)
   const [isReportOpen, setIsReportOpen] = useState(false);
   const [reportingNovel, setReportingNovel] = useState<Novel | null>(null);
   const [novelReports, setNovelReports] = useState<NovelReport[]>([]);
+  const [adminServerPendingCounts, setAdminServerPendingCounts] = useState<{
+    topups: number;
+    submissions: number;
+    withdrawals: number;
+    reports: number;
+    total: number;
+  }>({ topups: 0, submissions: 0, withdrawals: 0, reports: 0, total: 0 });
+  const adminLoadedTabsRef = useRef<Set<string>>(new Set());
+  const hasLoadedUserTopUpsRef = useRef<string>('');
+  const hasLoadedUserSubmissionsRef = useRef<string>('');
+  const hasLoadedUserWithdrawalsRef = useRef<string>('');
+  const prevChatWidgetOpenRef = useRef<boolean>(false);
 
   // Dedicated Reader Profile Editor & Creator Registration Modals
   const [isEditProfileOpen, setIsEditProfileOpen] = useState(false);
@@ -694,16 +712,41 @@ function DaoTamApp() {
     }
   }, [activeUser?.xuBalance, activeUser?.id]);
 
-  // Kiểm tra 1 lần (getDocs) số lượng tin nhắn chưa đọc khi đăng nhập / đóng mở khung chat (không giữ onSnapshot toàn cục)
+  // Kiểm tra 1 lần (getDocs + cache sessionStorage 5 phút) số lượng tin nhắn chưa đọc, không gọi lặp khi reload trang
   useEffect(() => {
+    const justClosedChat = prevChatWidgetOpenRef.current && !isChatWidgetOpen;
+    prevChatWidgetOpenRef.current = isChatWidgetOpen;
+
     if (!activeUser?.id || activeUser.id === 'guest' || !activeUser.isLoggedIn) {
       setUnreadChatCount(0);
       return;
     }
+
+    const cacheKey = `daotam_unread_chat_v1_${activeUser.id}`;
+    if (!justClosedChat && !isChatWidgetOpen) {
+      const cachedRaw = safeSessionGetItem(cacheKey);
+      if (cachedRaw) {
+        try {
+          const parsed = JSON.parse(cachedRaw) as { count: number; ts: number };
+          if (parsed && typeof parsed.count === 'number' && Date.now() - parsed.ts < 5 * 60 * 1000) {
+            setUnreadChatCount(parsed.count);
+            return;
+          }
+        } catch {
+          // fallback
+        }
+      }
+    }
+
+    if (isChatWidgetOpen) return;
+
     let isActive = true;
     fetchUnreadMessageCount(activeUser.id)
       .then((count) => {
-        if (isActive) setUnreadChatCount(count);
+        if (isActive) {
+          setUnreadChatCount(count);
+          safeSessionSetItem(cacheKey, JSON.stringify({ count, ts: Date.now() }));
+        }
       })
       .catch(() => {
         if (isActive) setUnreadChatCount(0);
@@ -863,80 +906,173 @@ function DaoTamApp() {
   }, [reloadNovels]);
 
   // ==========================================================================
-  // PHÂN QUYỀN TRUY XUẤT DỮ LIỆU 1 LẦN (ROLE-BASED GETDOCS, ZERO GLOBAL ONSNAPSHOT)
+  // PHÂN QUYỀN TRUY XUẤT DỮ LIỆU THEO NHU CẦU (LAZY LOAD THEO TỪNG TAB ADMIN)
   // ==========================================================================
+  // 1. Reset state khi đổi tài khoản / đăng xuất & chỉ đếm nhẹ số đơn chờ cho Admin (~1 read/collection, cache session 5 phút)
   useEffect(() => {
     if (isAuthLoading) return;
+
+    adminLoadedTabsRef.current = new Set();
+    hasLoadedUserTopUpsRef.current = '';
+    hasLoadedUserSubmissionsRef.current = '';
+    hasLoadedUserWithdrawalsRef.current = '';
+    setTopUpRequests([]);
+    setNovelSubmissions([]);
+    setWithdrawalRequests([]);
+    setNovelReports([]);
+    setAdminServerPendingCounts({ topups: 0, submissions: 0, withdrawals: 0, reports: 0, total: 0 });
 
     let isMounted = true;
     const currentUser = auth.currentUser;
     const isUserAdmin = (checkIsAdmin(user?.email) || user?.role === 'admin') && Boolean(currentUser);
 
-    if (isUserAdmin) {
-      const loadAdminData = async () => {
+    if (isUserAdmin && user?.id) {
+      const countCacheKey = `daotam_admin_pending_counts_v2_${user.id}`;
+      const cachedRaw = safeSessionGetItem(countCacheKey);
+      if (cachedRaw) {
         try {
-          const [topups, subs, withdrawals, reports] = await Promise.all([
-            fetchTopUpRequestsFromFirestore(),
-            fetchNovelSubmissionsFromFirestore(),
-            fetchWithdrawalRequestsFromFirestore(),
-            fetchNovelReportsFromFirestore(),
-          ]);
-          if (isMounted) {
-            setTopUpRequests(Array.isArray(topups) ? topups : []);
-            setNovelSubmissions(Array.isArray(subs) ? subs : []);
-            setWithdrawalRequests(Array.isArray(withdrawals) ? withdrawals : []);
-            setNovelReports(Array.isArray(reports) ? reports : []);
+          const parsed = JSON.parse(cachedRaw) as {
+            topups: number;
+            submissions: number;
+            withdrawals: number;
+            reports: number;
+            total: number;
+            ts: number;
+          };
+          if (parsed && typeof parsed.total === 'number' && Date.now() - parsed.ts < 5 * 60 * 1000) {
+            setAdminServerPendingCounts({
+              topups: parsed.topups || 0,
+              submissions: parsed.submissions || 0,
+              withdrawals: parsed.withdrawals || 0,
+              reports: parsed.reports || 0,
+              total: parsed.total || 0,
+            });
+            return () => {
+              isMounted = false;
+            };
           }
-        } catch (err) {
-          console.warn('Lỗi tải dữ liệu Quản trị viên từ Firestore:', err);
+        } catch {
+          // fallback
         }
-      };
-      loadAdminData();
-    } else if (user?.role === 'author' && user?.id && user?.id !== 'guest' && Boolean(currentUser)) {
-      const loadAuthorData = async () => {
-        try {
-          const [myTopups, authorSubs, authorWithdrawals] = await Promise.all([
-            fetchTopUpRequestsFromFirestore(user.id),
-            fetchNovelSubmissionsFromFirestore(user.id),
-            fetchWithdrawalRequestsFromFirestore(user.id),
-          ]);
+      }
+
+      fetchAdminPendingCountsFromServer()
+        .then((counts) => {
           if (isMounted) {
-            setTopUpRequests(Array.isArray(myTopups) ? myTopups : []);
-            setNovelSubmissions(Array.isArray(authorSubs) ? authorSubs : []);
-            setWithdrawalRequests(Array.isArray(authorWithdrawals) ? authorWithdrawals : []);
-            setNovelReports([]);
+            const normalized = {
+              topups: counts.topUp || 0,
+              submissions: counts.submissions || 0,
+              withdrawals: counts.withdrawals || 0,
+              reports: counts.reports || 0,
+              total: counts.total || 0,
+            };
+            setAdminServerPendingCounts(normalized);
+            safeSessionSetItem(countCacheKey, JSON.stringify({ ...normalized, ts: Date.now() }));
           }
-        } catch (err) {
-          console.warn('Lỗi tải dữ liệu Tác giả từ Firestore:', err);
-        }
-      };
-      loadAuthorData();
-    } else if (user?.id && user?.id !== 'guest' && Boolean(currentUser)) {
-      const loadReaderData = async () => {
-        try {
-          const myTopups = await fetchTopUpRequestsFromFirestore(user.id);
-          if (isMounted) {
-            setTopUpRequests(Array.isArray(myTopups) ? myTopups : []);
-            setNovelSubmissions([]);
-            setWithdrawalRequests([]);
-            setNovelReports([]);
-          }
-        } catch (err) {
-          console.warn('Lỗi tải lịch sử nạp của độc giả:', err);
-        }
-      };
-      loadReaderData();
-    } else {
-      setTopUpRequests([]);
-      setNovelSubmissions([]);
-      setWithdrawalRequests([]);
-      setNovelReports([]);
+        })
+        .catch(() => {});
     }
 
     return () => {
       isMounted = false;
     };
   }, [user?.role, user?.id, user?.email, isAuthLoading]);
+
+  // 2. LAZY LOAD THEO ĐÚNG TAB ADMIN ĐANG BẤM XEM (0 đọc thừa cho các tab chưa mở!)
+  const handleAdminTabLazyLoad = useCallback(
+    (tab: string) => {
+      if (isAuthLoading || !auth.currentUser || !checkIsAdmin(user?.email)) return;
+      if (adminLoadedTabsRef.current.has(tab)) return;
+
+      if (tab === 'submissions') {
+        adminLoadedTabsRef.current.add('submissions');
+        fetchNovelSubmissionsFromFirestore()
+          .then((subs) => setNovelSubmissions(Array.isArray(subs) ? subs : []))
+          .catch((err) => {
+            adminLoadedTabsRef.current.delete('submissions');
+            console.warn('Lỗi tải tab Kiểm Duyệt Tác Giả:', err);
+          });
+      } else if (tab === 'payouts') {
+        adminLoadedTabsRef.current.add('payouts');
+        fetchWithdrawalRequestsFromFirestore()
+          .then((withdrawals) => setWithdrawalRequests(Array.isArray(withdrawals) ? withdrawals : []))
+          .catch((err) => {
+            adminLoadedTabsRef.current.delete('payouts');
+            console.warn('Lỗi tải tab Rút Lương:', err);
+          });
+      } else if (tab === 'reports') {
+        adminLoadedTabsRef.current.add('reports');
+        fetchNovelReportsFromFirestore()
+          .then((reports) => setNovelReports(Array.isArray(reports) ? reports : []))
+          .catch((err) => {
+            adminLoadedTabsRef.current.delete('reports');
+            console.warn('Lỗi tải tab Báo Cáo Vi Phạm:', err);
+          });
+      }
+      // Lưu ý: Tab 'requests' tự tải đúng 1 tháng trong AdminDashboardModal;
+      // các tab 'comments', 'users', 'global_banner', 'support_chat' cũng tự lazy-load khi bấm mở tab.
+    },
+    [isAuthLoading, user?.email]
+  );
+
+  // 3. Độc giả / Tác giả: chỉ tải lịch sử nạp/đơn đăng ký/rút xu khi THỰC SỰ mở modal tương ứng (0 Reads trên trang chủ)
+  useEffect(() => {
+    if (isAuthLoading || !user?.id || user.id === 'guest' || !auth.currentUser) return;
+    if (checkIsAdmin(user?.email) || user?.role === 'admin') return;
+
+    let isMounted = true;
+    const uid = user.id;
+
+    if (isAccountModalOpen && hasLoadedUserTopUpsRef.current !== uid) {
+      hasLoadedUserTopUpsRef.current = uid;
+      fetchTopUpRequestsFromFirestore(uid)
+        .then((list) => {
+          if (isMounted) setTopUpRequests(Array.isArray(list) ? list : []);
+        })
+        .catch(() => {
+          hasLoadedUserTopUpsRef.current = '';
+        });
+    }
+
+    if (
+      (isAccountModalOpen || isRegisterCreatorOpen || activePageView === 'submit-novel') &&
+      hasLoadedUserSubmissionsRef.current !== uid
+    ) {
+      hasLoadedUserSubmissionsRef.current = uid;
+      fetchNovelSubmissionsFromFirestore(uid)
+        .then((list) => {
+          if (isMounted) setNovelSubmissions(Array.isArray(list) ? list : []);
+        })
+        .catch(() => {
+          hasLoadedUserSubmissionsRef.current = '';
+        });
+    }
+
+    if ((isWithdrawOpen || isAuthorShowcaseOpen) && hasLoadedUserWithdrawalsRef.current !== uid) {
+      hasLoadedUserWithdrawalsRef.current = uid;
+      fetchWithdrawalRequestsFromFirestore(uid)
+        .then((list) => {
+          if (isMounted) setWithdrawalRequests(Array.isArray(list) ? list : []);
+        })
+        .catch(() => {
+          hasLoadedUserWithdrawalsRef.current = '';
+        });
+    }
+
+    return () => {
+      isMounted = false;
+    };
+  }, [
+    isAuthLoading,
+    user?.id,
+    user?.role,
+    user?.email,
+    isAccountModalOpen,
+    isRegisterCreatorOpen,
+    isWithdrawOpen,
+    isAuthorShowcaseOpen,
+    activePageView,
+  ]);
 
   // Lưu ý: KHÔNG gọi saveNovelsToStorage(novels) trong useEffect([novels]) để không làm mới TTL cache ngoài ý muốn hoặc gây vòng lặp
 
@@ -1224,7 +1360,7 @@ function DaoTamApp() {
       );
   };
 
-  // Reading Progress auto-save: Lưu 100% trên localStorage thiết bị (0 Firestore writes khi đọc/lướt chương)
+  // Reading Progress auto-save: Lưu tức thì vào localStorage; CHỈ đồng bộ lên Firebase với debounce 12s khi đổi sang CHƯƠNG MỚI (0 Firestore writes khi cuộn trang)
   const handleSaveProgress = (progress: ReadingProgress) => {
     try {
       const raw = safeGetItem('daotam_reading_history');
@@ -1249,7 +1385,15 @@ function DaoTamApp() {
     setUser((prev) => {
       if (!prev) return null;
       const filtered = (prev.readingHistory || []).filter((item) => item.novelId !== progress.novelId);
-      const nextHistory = [progress, ...filtered];
+      const nextHistory = [progress, ...filtered].slice(0, 50);
+      if (prev.isLoggedIn && prev.id && prev.id !== 'guest') {
+        scheduleReadingHistorySyncToFirestore(
+          prev.id,
+          nextHistory,
+          `${progress.novelId}::${progress.chapterNumber}`,
+          12000
+        );
+      }
       return {
         ...prev,
         readingHistory: nextHistory,
@@ -1257,10 +1401,11 @@ function DaoTamApp() {
     });
   };
 
-  // Google Analytics Engaged Session Real View Tracker: Ghi nhận view thật vào Firestore
+  // Real View Tracker: Chống cộng view trùng bằng sessionStorage (tối đa 1 lượt xem / 1 bộ truyện / 30 phút)
   const handleRecordRealView = async (novelId: string) => {
     try {
-      await incrementNovelRealViewsInFirestore(novelId);
+      const didIncrement = await incrementNovelRealViewsInFirestore(novelId);
+      if (!didIncrement) return;
       setNovels((prev) =>
         prev.map((n) => {
           if (n.id === novelId) {
@@ -1969,6 +2114,7 @@ function DaoTamApp() {
     onProgress?: (savedCount: number, totalCount: number) => void
   ) => {
     const safeNewChapters = Array.isArray(newChapters) ? newChapters : [];
+    invalidateChapterPageCacheForNovel(novelId);
     const currentNovel = (novels || []).find((n) => n.id === novelId) || (selectedNovel && selectedNovel.id === novelId ? selectedNovel : null) || (batchUploadingNovel && batchUploadingNovel.id === novelId ? batchUploadingNovel : null);
     const existingChapters = (Array.isArray(currentNovel?.chapters) ? currentNovel.chapters : []).map((c) => ({
       ...c,
@@ -2680,6 +2826,7 @@ function DaoTamApp() {
       scheduledPublishAt: effectivePublishAt,
     };
 
+    invalidateChapterPageCacheForNovel(novelId);
     const currentNovel = (novels || []).find((n) => n.id === novelId) 
       || (selectedNovel && selectedNovel.id === novelId ? selectedNovel : null) 
       || (publishingChapterNovel && publishingChapterNovel.id === novelId ? publishingChapterNovel : null);
@@ -3212,56 +3359,67 @@ function DaoTamApp() {
           return;
         }
 
-        // Tải đầy đủ chương nếu truyện chưa có mảng chapters
-        let fullNovel = novelItem;
-        if (!fullNovel.chapters || (fullNovel.chapters?.length || 0) === 0) {
-          try {
-            const remoteChapters = await fetchChaptersForNovel(fullNovel.id);
-            if ((remoteChapters?.length || 0) > 0) {
-              fullNovel = {
-                ...fullNovel,
-                chapters: remoteChapters || [],
-                totalChapters: Math.max(fullNovel.totalChapters || 0, remoteChapters?.length || 0),
-              };
-            } else {
-              fullNovel = {
-                ...fullNovel,
-                chapters: fullNovel.chapters || [],
-              };
-            }
-          } catch (e) {
-            fullNovel = {
-              ...fullNovel,
-              chapters: fullNovel.chapters || [],
-            };
-          }
-        }
-
-        setSelectedNovel(fullNovel);
-        setActivePageView(null);
-        setSelectedCreator(null);
+        // KHÔNG tải toàn bộ 300-500 chương cùng lúc:
+        // - Trang chi tiết truyện (/truyen/:slug): để NovelDetail tự tải phân trang 50 chương đầu (limit(50)).
+        // - Trang đọc chương (/truyen/:slug/chuong-:num): chỉ gọi fetchSingleChapterMetadata (1 getDoc) nếu chương chưa có trong RAM.
+        let fullNovel: Novel = {
+          ...novelItem,
+          chapters: Array.isArray(novelItem.chapters) ? novelItem.chapters : [],
+        };
 
         if (novelMatch) {
+          setSelectedNovel(fullNovel);
+          setActivePageView(null);
+          setSelectedCreator(null);
           setSelectedChapter(null);
         } else if (chapterMatch) {
           const rawChapParam = decodeURIComponent(chapterMatch[2]);
           const chapNum = parseInt(rawChapParam.replace(/[^0-9]/g, ''), 10);
           const ownerOrAdmin = isUserOwnerOrAdmin(currentUserRef.current, fullNovel);
-          const visibleFallbackChapter =
-            fullNovel.chapters?.find((c) => isChapterVisibleToReader(c, ownerOrAdmin)) ||
-            fullNovel.chapters?.[0] ||
-            null;
 
-          const matchedChap =
-            fullNovel.chapters?.find(
+          let matchedChap =
+            fullNovel.chapters.find(
               (c) =>
-                (chapNum > 0 && c.number === chapNum) ||
+                (chapNum > 0 && Number(c.number) === chapNum) ||
                 c.slug === rawChapParam ||
                 c.id === rawChapParam ||
                 c.slug === `chuong-${chapNum}` ||
                 c.id === `c-${chapNum}`
-            ) || visibleFallbackChapter;
+            ) || null;
 
+          if (!matchedChap && (chapNum > 0 || rawChapParam)) {
+            try {
+              const singleChap = await fetchSingleChapterMetadata(
+                fullNovel.id,
+                chapNum > 0 ? chapNum : 1,
+                rawChapParam
+              );
+              if (singleChap) {
+                matchedChap = singleChap;
+                const mergedPool = [...fullNovel.chapters, singleChap].sort(
+                  (a, b) => (Number(a.number) || 0) - (Number(b.number) || 0)
+                );
+                fullNovel = {
+                  ...fullNovel,
+                  chapters: mergedPool,
+                  totalChapters: Math.max(fullNovel.totalChapters || 0, singleChap.number || 0, mergedPool.length),
+                };
+              }
+            } catch (e) {
+              console.warn('Lỗi tải metadata 1 chương trực tiếp:', e);
+            }
+          }
+
+          if (!matchedChap) {
+            matchedChap =
+              fullNovel.chapters.find((c) => isChapterVisibleToReader(c, ownerOrAdmin)) ||
+              fullNovel.chapters[0] ||
+              null;
+          }
+
+          setSelectedNovel(fullNovel);
+          setActivePageView(null);
+          setSelectedCreator(null);
           setSelectedChapter(matchedChap);
 
           // 3. ĐÓN LUỒNG AUTO-PLAY: Chỉ kích hoạt nếu chương đã đến giờ phát hành với độc giả
@@ -4230,10 +4388,18 @@ function DaoTamApp() {
   };
 
   const pendingTopUpCount = (topUpRequests || []).filter((r) => r.status === 'pending')?.length || 0;
-  const pendingSubmissionsCount = (novelSubmissions || []).filter((s) => s.status === 'pending')?.length || 0;
-  const pendingReportsCount = (novelReports || []).filter((r) => r.status === 'pending')?.length || 0;
-  const pendingWithdrawalCount = (withdrawalRequests || []).filter((w) => w.status === 'pending')?.length || 0;
-  const totalPendingAdminCount = pendingTopUpCount + pendingSubmissionsCount + pendingReportsCount + pendingWithdrawalCount;
+  const pendingSubmissionsCount = adminLoadedTabsRef.current.has('submissions')
+    ? (novelSubmissions || []).filter((s) => s.status === 'pending')?.length || 0
+    : adminServerPendingCounts.submissions;
+  const pendingReportsCount = adminLoadedTabsRef.current.has('reports')
+    ? (novelReports || []).filter((r) => r.status === 'pending')?.length || 0
+    : adminServerPendingCounts.reports;
+  const pendingWithdrawalCount = adminLoadedTabsRef.current.has('payouts')
+    ? (withdrawalRequests || []).filter((w) => w.status === 'pending')?.length || 0
+    : adminServerPendingCounts.withdrawals;
+  const effectiveTopUpPendingCount = pendingTopUpCount > 0 ? pendingTopUpCount : adminServerPendingCounts.topups;
+  const totalPendingAdminCount =
+    effectiveTopUpPendingCount + pendingSubmissionsCount + pendingReportsCount + pendingWithdrawalCount;
 
   // Người đăng truyện: Tác giả, Editor, Admin, hoặc đã có truyện sáng tác/đăng tải
   const isStoryPublisher = Boolean(
@@ -5178,6 +5344,8 @@ function DaoTamApp() {
         onBatchChaptersAudioUpdated={handleBatchChaptersAudioUpdated}
         onNovelMp3CountsSynced={handleNovelMp3CountsSynced}
         onUpdateNovelYoutubeSettings={handleUpdateNovelYoutubeSettings}
+        onTabChange={handleAdminTabLazyLoad}
+        serverPendingCounts={adminServerPendingCounts}
       />
 
       {/* Edit Novel & Chapters (Page View is primary in-web flow) */}

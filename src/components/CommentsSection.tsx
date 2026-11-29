@@ -107,16 +107,37 @@ export const CommentsSection: React.FC<CommentsSectionProps> = ({
     }
   }, [isLoading, novelId, chapterNumber]);
 
-  // Tải bình luận thật từ Firestore
+  // Tải bình luận thật từ Firestore 1 lần (tận dụng cache localStorage 5 phút để không đọc lặp khi chuyển chương / F5)
   useEffect(() => {
     let isMounted = true;
-    setIsLoading(true);
+    const COMMENTS_CACHE_TTL_MS = 5 * 60 * 1000;
+    const cacheKey = `dao_tam_real_comments_${novelId}`;
+    const cacheTsKey = `dao_tam_real_comments_ts_${novelId}`;
 
+    try {
+      const savedRaw = safeGetItem(cacheKey);
+      const savedTs = Number(safeGetItem(cacheTsKey) || '0');
+      if (savedRaw !== null && savedTs > 0 && Date.now() - savedTs < COMMENTS_CACHE_TTL_MS) {
+        const parsed = safeJsonParse<Comment[]>(savedRaw, []);
+        if (Array.isArray(parsed)) {
+          setCommentList(parsed);
+          setIsLoading(false);
+          return () => {
+            isMounted = false;
+          };
+        }
+      }
+    } catch {
+      // fallback fetch
+    }
+
+    setIsLoading(true);
     fetchNovelCommentsFromFirestore(novelId)
       .then((comments) => {
         if (isMounted) {
           setCommentList(comments);
-          safeSetItem(`dao_tam_real_comments_${novelId}`, JSON.stringify(comments));
+          safeSetItem(cacheKey, JSON.stringify(comments));
+          safeSetItem(cacheTsKey, String(Date.now()));
           setIsLoading(false);
         }
       })

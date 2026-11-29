@@ -11,12 +11,12 @@ import {
   where,
   orderBy, 
   limit,
-  onSnapshot,
   arrayUnion,
   arrayRemove,
   increment,
   writeBatch,
   runTransaction,
+  startAt,
   startAfter,
   getCountFromServer,
   serverTimestamp,
@@ -2695,6 +2695,252 @@ export async function fetchChaptersForNovel(novelId: string): Promise<Chapter[]>
   return [];
 }
 
+// ============================================================================
+// PHÂN TRANG MỤC LỤC CHƯƠNG (TỐI ĐA 50 CHƯƠNG/TRANG) + ĐỌC ĐÚNG 1 CHƯƠNG (getDoc)
+// ============================================================================
+
+const chapterPageMemoryCache = new Map<string, { chapters: Chapter[]; hasMore: boolean; cachedAt: number }>();
+const novelRootChaptersMemoryCache = new Map<string, { chapters: Chapter[]; cachedAt: number }>();
+const novelHasSubcollectionOnlySet = new Set<string>();
+const CHAPTER_PAGE_CACHE_TTL_MS = 10 * 60 * 1000; // 10 phút
+
+export function invalidateChapterPageCacheForNovel(novelId: string): void {
+  if (!novelId) return;
+  const norm = normalizeStoryId(novelId);
+  novelRootChaptersMemoryCache.delete(novelId);
+  if (norm) novelRootChaptersMemoryCache.delete(norm);
+  novelHasSubcollectionOnlySet.delete(novelId);
+  if (norm) novelHasSubcollectionOnlySet.delete(norm);
+  for (const key of Array.from(chapterPageMemoryCache.keys())) {
+    if (key.startsWith(`${novelId}::`) || (norm && key.startsWith(`${norm}::`))) {
+      chapterPageMemoryCache.delete(key);
+    }
+  }
+}
+
+/**
+ * Tải ĐÚNG 1 trang mục lục (mặc định 50 chương: Chương 1-50, 51-100...) thay vì kéo toàn bộ 300-500 chương cùng lúc.
+ * - Nếu truyện có mảng mục lục nhẹ ngay trên root doc: chỉ tốn tối đa 1 lượt getDoc duy nhất, cache toàn phiên (chuyển tab 0 Reads).
+ * - Nếu truyện lưu chương ở subcollection novels/{novelId}/chapters: query orderBy('number', 'asc'), startAt(startNumber), limit(50) + cache từng trang.
+ */
+export async function fetchChaptersPageForNovel(
+  novelId: string,
+  options?: {
+    pageIndex?: number;
+    pageSize?: number;
+    startNumber?: number;
+    knownChapters?: Chapter[];
+  }
+): Promise<{
+  chapters: Chapter[];
+  hasMore: boolean;
+  totalLoadedFromRoot?: number;
+}> {
+  if (!novelId) return { chapters: [], hasMore: false };
+
+  const pageSize = Math.min(Math.max(Number(options?.pageSize || 50), 10), 100);
+  const pageIndex = Math.max(0, Number(options?.pageIndex || 0));
+  const startNumber =
+    typeof options?.startNumber === 'number' && options.startNumber > 0
+      ? options.startNumber
+      : pageIndex * pageSize + 1;
+
+  const candidateNovelIds = Array.from(
+    new Set([novelId.trim(), normalizeStoryId(novelId)].filter(Boolean))
+  );
+  const primaryId = candidateNovelIds[0];
+  const pageCacheKey = `${primaryId}::p${pageIndex}::s${startNumber}::l${pageSize}`;
+
+  // 1. Trả về ngay từ cache RAM nếu còn hạn (0 Reads)
+  const memPage = chapterPageMemoryCache.get(pageCacheKey);
+  if (memPage && Date.now() - memPage.cachedAt < CHAPTER_PAGE_CACHE_TTL_MS) {
+    return { chapters: memPage.chapters, hasMore: memPage.hasMore };
+  }
+
+  // 2. Kiểm tra cache root-chapters trong RAM (0 Reads)
+  const cachedRoot = novelRootChaptersMemoryCache.get(primaryId);
+  if (cachedRoot && Date.now() - cachedRoot.cachedAt < CHAPTER_PAGE_CACHE_TTL_MS) {
+    const startIdx = pageIndex * pageSize;
+    const slice = cachedRoot.chapters.slice(startIdx, startIdx + pageSize);
+    return {
+      chapters: slice,
+      hasMore: startIdx + pageSize < cachedRoot.chapters.length,
+      totalLoadedFromRoot: cachedRoot.chapters.length,
+    };
+  }
+
+  // 3. Nếu chưa biết truyện lưu ở root hay subcollection, đọc 1 lượt root doc (chỉ 1 Read duy nhất)
+  if (!novelHasSubcollectionOnlySet.has(primaryId)) {
+    for (const targetNovelId of candidateNovelIds) {
+      try {
+        const novelDoc = await getDoc(doc(db, 'novels', targetNovelId));
+        if (novelDoc.exists()) {
+          const data = novelDoc.data();
+          if (Array.isArray(data?.chapters) && data.chapters.length > 0) {
+            const cleaned = filterOutDummyChapters(data.chapters)
+              .map((c: any) => {
+                const pubAt = getChapterPublishAt(c);
+                return {
+                  ...c,
+                  ...extractChapterAudioFields(c),
+                  publishAt: pubAt,
+                  scheduledPublishAt: pubAt,
+                  number: Number(c.number) || 0,
+                  content: '',
+                } as Chapter;
+              })
+              .sort((a, b) => (Number(a.number) || 0) - (Number(b.number) || 0));
+
+            novelRootChaptersMemoryCache.set(primaryId, {
+              chapters: cleaned,
+              cachedAt: Date.now(),
+            });
+            const startIdx = pageIndex * pageSize;
+            const slice = cleaned.slice(startIdx, startIdx + pageSize);
+            return {
+              chapters: slice,
+              hasMore: startIdx + pageSize < cleaned.length,
+              totalLoadedFromRoot: cleaned.length,
+            };
+          }
+          // Root doc tồn tại nhưng không chứa mảng chapters -> đánh dấu đọc từ subcollection
+          novelHasSubcollectionOnlySet.add(primaryId);
+          break;
+        }
+      } catch (e) {
+        console.warn(`Lỗi kiểm tra root doc novels/${targetNovelId}:`, e);
+      }
+    }
+  }
+
+  // 4. Đọc phân trang từ subcollection với limit(pageSize + 1) — KHÔNG BAO GIỜ đọc 300-500 chương cùng lúc
+  for (const targetNovelId of candidateNovelIds) {
+    try {
+      const chapsCol = collection(db, 'novels', targetNovelId, 'chapters');
+      const q = query(
+        chapsCol,
+        orderBy('number', 'asc'),
+        startAt(startNumber),
+        limit(pageSize + 1)
+      );
+      const snap = await getDocs(q);
+      if (!snap.empty) {
+        const rawList: Chapter[] = [];
+        snap.docs.forEach((d) => {
+          const data = d.data() as Chapter;
+          const num = Number(data.number) || 0;
+          if (num > 0) {
+            const pubAt = getChapterPublishAt(data);
+            rawList.push({
+              ...data,
+              ...extractChapterAudioFields(data),
+              publishAt: pubAt,
+              scheduledPublishAt: pubAt,
+              id: d.id,
+              number: num,
+              content: '', // Không nạp text nặng vào mục lục
+            });
+          }
+        });
+
+        const cleaned = filterOutDummyChapters(rawList).sort(
+          (a, b) => (Number(a.number) || 0) - (Number(b.number) || 0)
+        );
+        const hasMore = cleaned.length > pageSize;
+        const pageItems = hasMore ? cleaned.slice(0, pageSize) : cleaned;
+
+        chapterPageMemoryCache.set(pageCacheKey, {
+          chapters: pageItems,
+          hasMore,
+          cachedAt: Date.now(),
+        });
+        return { chapters: pageItems, hasMore };
+      }
+    } catch (e) {
+      console.warn(`Lỗi phân trang chapters cho novels/${targetNovelId}:`, e);
+    }
+  }
+
+  return { chapters: [], hasMore: false };
+}
+
+/**
+ * Tải ĐÚNG 1 chương cụ thể bằng getDoc (hoặc query limit(1)) khi độc giả bấm đọc trực tiếp / tìm số chương / chuyển chương kế tiếp.
+ * Đã có nội dung trong kết quả thì lưu ngay vào cache trình duyệt để đọc lại tốn 0 Reads.
+ */
+export async function fetchSingleChapterMetadata(
+  novelId: string,
+  chapterNumber: number,
+  chapterId?: string
+): Promise<Chapter | null> {
+  if (!novelId || (!chapterNumber && !chapterId)) return null;
+
+  const primaryId = novelId.trim();
+  const cachedRoot = novelRootChaptersMemoryCache.get(primaryId);
+  if (cachedRoot) {
+    const found = cachedRoot.chapters.find(
+      (c) =>
+        (chapterId && c.id === chapterId) ||
+        (chapterNumber > 0 && Number(c.number) === Number(chapterNumber))
+    );
+    if (found) return found;
+  }
+
+  const candidateIds: string[] = [];
+  if (chapterId && chapterId.trim()) candidateIds.push(chapterId.trim());
+  if (chapterNumber > 0) {
+    const numStr = String(chapterNumber);
+    for (const id of [numStr, `c-${numStr}`, `c-${primaryId}-${numStr}`, `${primaryId}-c${numStr}`]) {
+      if (!candidateIds.includes(id)) candidateIds.push(id);
+    }
+  }
+
+  const normalizeSingleDoc = (docId: string, data: Record<string, any>): Chapter => {
+    const pubAt = getChapterPublishAt(data);
+    const num = Number(data.number || chapterNumber || 0);
+    return {
+      ...(data as Chapter),
+      ...extractChapterAudioFields(data),
+      id: docId,
+      number: num,
+      title: String(data.title || `Chương ${num}`),
+      slug: String(data.slug || `chuong-${num}`),
+      content: typeof data.content === 'string' ? data.content : '',
+      wordCount: Number(data.wordCount || 0),
+      publishedDate: String(data.publishedDate || ''),
+      isVip: Boolean(data.isVip),
+      priceXu: Number(data.priceXu || 0),
+      publishAt: pubAt,
+      scheduledPublishAt: pubAt,
+    };
+  };
+
+  for (const cId of candidateIds) {
+    try {
+      const snap = await getDoc(doc(db, 'novels', primaryId, 'chapters', cId));
+      if (snap.exists()) {
+        return normalizeSingleDoc(snap.id, snap.data() || {});
+      }
+    } catch {}
+  }
+
+  if (chapterNumber > 0) {
+    try {
+      const q = query(
+        collection(db, 'novels', primaryId, 'chapters'),
+        where('number', '==', Number(chapterNumber)),
+        limit(1)
+      );
+      const snap = await getDocs(q);
+      if (!snap.empty) {
+        return normalizeSingleDoc(snap.docs[0].id, snap.docs[0].data() || {});
+      }
+    } catch {}
+  }
+
+  return null;
+}
+
 /**
  * Tải toàn bộ danh sách chương ĐẦY ĐỦ NỘI DUNG của một truyện bằng tối thiểu lượt đọc Firestore (dành cho tính năng Tải TXT).
  * Sắp xếp tăng dần từ Chương 1 -> Chương cuối.
@@ -2810,10 +3056,30 @@ export function repairTruncatedChapter(
   };
 }
 
+// Cache RAM nội dung chương đã mở trong phiên (0 Reads khi lùi/tới chương đã đọc)
+const inMemoryChapterContentCache = new Map<
+  string,
+  {
+    content: string;
+    wordCount?: number;
+    audioUrl?: string;
+    audioUrlMale?: string;
+    audioUrlFemale?: string;
+    mp3Url?: string;
+    maleAudioUrl?: string;
+    audio?: string;
+    femaleAudioUrl?: string;
+    mp3Female?: string;
+    cachedAt: number;
+  }
+>();
+
+// Ghi nhớ quy tắc đặt ID document chương cho từng bộ truyện để lần đọc sau chỉ tốn ĐÚNG 1 lượt getDoc
+const novelChapterDocIdPattern = new Map<string, 'exact' | 'num' | 'c-num' | 'c-novel-num' | 'novel-cnum'>();
+
 /**
- * Tải nội dung đầy đủ của một chương truyện từ Firestore subcollection.
- * Đảm bảo lấy trọn vẹn văn bản gốc do người dùng hoặc tác giả tải lên.
- * Tuyệt đối không sinh nội dung ảo hoặc truyện mặc định.
+ * Tải nội dung đầy đủ của ĐÚNG 1 chương truyện bằng getDoc + cache trình duyệt (RAM + localStorage).
+ * Khi độc giả lùi/tới chương đã đọc sẽ lấy từ cache -> 0 lượt đọc Firebase.
  */
 export async function fetchFullChapterContent(
   novelId: string,
@@ -2850,13 +3116,21 @@ export async function fetchFullChapterContent(
 
   const saveChapterCache = (payload: CachedChapterPayload) => {
     const nowTs = Date.now();
-    const record: CachedChapterPayload = {
+    const record: CachedChapterPayload & { cachedAt: number } = {
       content: payload.content,
       wordCount:
         payload.wordCount || payload.content.split(/\s+/).filter(Boolean)?.length || 0,
       ...extractChapterAudioFields(payload),
       cachedAt: nowTs,
     };
+
+    if (chapterNumber !== undefined) {
+      inMemoryChapterContentCache.set(`${novelId}::n::${chapterNumber}`, record);
+    }
+    if (chapterId) {
+      inMemoryChapterContentCache.set(`${novelId}::id::${chapterId}`, record);
+    }
+
     const serialized = JSON.stringify(record);
     const tsStr = String(nowTs);
     if (chapterNumber !== undefined) {
@@ -2902,62 +3176,96 @@ export async function fetchFullChapterContent(
     return null;
   };
 
-  // 1. Kiểm tra cache localStorage _v4 (tốn 0 Reads khi tải lại / đọc lại)
+  // 0. Kiểm tra cache RAM siêu tốc (0 Reads)
+  const memHit =
+    (chapterNumber !== undefined
+      ? inMemoryChapterContentCache.get(`${novelId}::n::${chapterNumber}`)
+      : undefined) ||
+    (chapterId ? inMemoryChapterContentCache.get(`${novelId}::id::${chapterId}`) : undefined);
+  if (
+    memHit &&
+    memHit.content &&
+    (!expectedUpdatedAt || expectedUpdatedAt <= memHit.cachedAt + 2000)
+  ) {
+    return {
+      content: memHit.content,
+      wordCount: memHit.wordCount,
+      ...extractChapterAudioFields(memHit),
+    };
+  }
+
+  // 1. Kiểm tra cache localStorage _v4 (tốn 0 Reads khi tải lại / đọc lại / lùi-tới chương)
   if (chapterNumber !== undefined) {
     const cachedByNum = readChapterCacheKey(
       makeChapterCacheKey(novelId, chapterNumber),
       makeChapterCacheTsKey(novelId, chapterNumber)
     );
-    if (cachedByNum) return cachedByNum;
+    if (cachedByNum) {
+      inMemoryChapterContentCache.set(`${novelId}::n::${chapterNumber}`, {
+        ...cachedByNum,
+        cachedAt: Date.now(),
+      });
+      return cachedByNum;
+    }
   }
   if (chapterId) {
     const cachedById = readChapterCacheKey(
       makeChapterCacheKey(novelId, chapterId),
       makeChapterCacheTsKey(novelId, chapterId)
     );
-    if (cachedById) return cachedById;
+    if (cachedById) {
+      inMemoryChapterContentCache.set(`${novelId}::id::${chapterId}`, {
+        ...cachedById,
+        cachedAt: Date.now(),
+      });
+      return cachedById;
+    }
   }
 
-  // 2. Thử trực tiếp doc theo chapterNumber hoặc chapterId trong subcollection
-  const candidateIds: string[] = [];
-  if (chapterNumber !== undefined) {
-    candidateIds.push(String(chapterNumber));
-    candidateIds.push(`c-${chapterNumber}`);
-    candidateIds.push(`c-${novelId}-${chapterNumber}`);
-    candidateIds.push(`${novelId}-c${chapterNumber}`);
+  // 2. Ưu tiên đọc ĐÚNG 1 document theo chapterId thực tế hoặc pattern đã nhớ của truyện (tối đa 1 getDoc trong 99% trường hợp)
+  const candidateEntries: Array<{ id: string; pattern: 'exact' | 'num' | 'c-num' | 'c-novel-num' | 'novel-cnum' }> = [];
+  const pushCandidate = (
+    id: string | undefined,
+    pattern: 'exact' | 'num' | 'c-num' | 'c-novel-num' | 'novel-cnum'
+  ) => {
+    if (!id || !id.trim()) return;
+    if (!candidateEntries.some((x) => x.id === id)) {
+      candidateEntries.push({ id, pattern });
+    }
+  };
+
+  const preferredPattern = novelChapterDocIdPattern.get(novelId);
+  if (preferredPattern === 'num' && chapterNumber !== undefined) {
+    pushCandidate(String(chapterNumber), 'num');
+  } else if (preferredPattern === 'c-num' && chapterNumber !== undefined) {
+    pushCandidate(`c-${chapterNumber}`, 'c-num');
+  } else if (preferredPattern === 'c-novel-num' && chapterNumber !== undefined) {
+    pushCandidate(`c-${novelId}-${chapterNumber}`, 'c-novel-num');
+  } else if (preferredPattern === 'novel-cnum' && chapterNumber !== undefined) {
+    pushCandidate(`${novelId}-c${chapterNumber}`, 'novel-cnum');
   }
-  if (chapterId && !candidateIds.includes(chapterId)) {
-    candidateIds.push(chapterId);
+
+  // Luôn ưu tiên chapterId thật đã biết từ mục lục ngay đầu tiên!
+  if (chapterId) {
+    pushCandidate(chapterId, 'exact');
+  }
+  if (chapterNumber !== undefined) {
+    pushCandidate(String(chapterNumber), 'num');
+    pushCandidate(`c-${chapterNumber}`, 'c-num');
+    pushCandidate(`c-${novelId}-${chapterNumber}`, 'c-novel-num');
+    pushCandidate(`${novelId}-c${chapterNumber}`, 'novel-cnum');
   }
 
   let audioOnlyFallback: ReturnType<typeof extractChapterAudioFields> | null = null;
 
-  for (const cId of candidateIds) {
+  for (const entry of candidateEntries) {
     try {
-      const snap = await getDoc(doc(db, 'novels', novelId, 'chapters', cId));
+      const snap = await getDoc(doc(db, 'novels', novelId, 'chapters', entry.id));
       if (snap.exists()) {
         const data = snap.data();
         const audioFields = extractChapterAudioFields(data);
         if (data.content && (data.content.trim()?.length || 0) > 0) {
-          const result = {
-            content: data.content,
-            wordCount: data.wordCount || data.content.split(/\s+/).filter(Boolean)?.length || 0,
-            ...audioFields,
-          };
-          saveChapterCache(result);
-          return result;
-        } else if (!audioOnlyFallback && (getChapterAudioUrl(data as Chapter, 'male') || getChapterAudioUrl(data as Chapter, 'female'))) {
-          audioOnlyFallback = audioFields;
-        }
-      }
-    } catch {}
-
-    try {
-      const snap = await getDoc(doc(db, 'stories', novelId, 'chapters', cId));
-      if (snap.exists()) {
-        const data = snap.data();
-        const audioFields = extractChapterAudioFields(data);
-        if (data.content && (data.content.trim()?.length || 0) > 0) {
+          novelChapterDocIdPattern.set(novelId, entry.pattern);
           const result = {
             content: data.content,
             wordCount: data.wordCount || data.content.split(/\s+/).filter(Boolean)?.length || 0,
@@ -2972,29 +3280,13 @@ export async function fetchFullChapterContent(
     } catch {}
   }
 
-  // 3. Query subcollection 'novels/{novelId}/chapters' theo number (hỗ trợ cả number & string)
+  // 3. Fallback query subcollection 'novels/{novelId}/chapters' theo number với limit(1)
   try {
     if (chapterNumber !== undefined) {
       const chaptersCol = collection(db, 'novels', novelId, 'chapters');
-      const snapNum = await getDocs(query(chaptersCol, where('number', '==', Number(chapterNumber))));
+      const snapNum = await getDocs(query(chaptersCol, where('number', '==', Number(chapterNumber)), limit(1)));
       if (!snapNum.empty) {
         const data = snapNum.docs[0].data();
-        const audioFields = extractChapterAudioFields(data);
-        if (data.content && (data.content.trim()?.length || 0) > 0) {
-          const result = {
-            content: data.content,
-            wordCount: data.wordCount || data.content.split(/\s+/).filter(Boolean)?.length || 0,
-            ...audioFields,
-          };
-          saveChapterCache(result);
-          return result;
-        } else if (!audioOnlyFallback && (getChapterAudioUrl(data as Chapter, 'male') || getChapterAudioUrl(data as Chapter, 'female'))) {
-          audioOnlyFallback = audioFields;
-        }
-      }
-      const snapStr = await getDocs(query(chaptersCol, where('number', '==', String(chapterNumber))));
-      if (!snapStr.empty) {
-        const data = snapStr.docs[0].data();
         const audioFields = extractChapterAudioFields(data);
         if (data.content && (data.content.trim()?.length || 0) > 0) {
           const result = {
@@ -3011,7 +3303,7 @@ export async function fetchFullChapterContent(
     }
   } catch {}
 
-  // 4. Fallback đọc từ root document 'novels/{novelId}' hoặc 'novel_submissions/{novelId}'
+  // 4. Fallback đọc từ root document 'novels/{novelId}'
   try {
     const novelSnap = await getDoc(doc(db, 'novels', novelId));
     if (novelSnap.exists()) {
@@ -4017,12 +4309,15 @@ async function commitChaptersInSafeBatches(
     chunk.forEach((ch) => {
       const chNumId = String(ch.number);
       const text = ch.content || '';
+      const pubAt = getChapterPublishAt(ch);
       const docData = cleanUndefinedFields({
         ...ch,
         content: text,
         wordCount: (text.split(/\s+/).filter(Boolean)?.length || 0) || ch.wordCount || 0,
         id: `c-${novelId}-${ch.number}`,
         number: Number(ch.number),
+        publishAt: pubAt,
+        scheduledPublishAt: pubAt,
         updatedAt: nowTs,
       });
 
@@ -4405,54 +4700,18 @@ export async function saveBatchChaptersToFirestore(
     }
   });
 
-  // 2. GỘP THAO TÁC GHI BẰNG WRITEBATCH & CHUNKING (<= 400 operations mỗi batch)
-  // Nếu tổng số chương mới <= 390, có thể gộp cả subcollection chapters VÀ root doc vào cùng 1 writeBatch!
-  if ((newChapters?.length || 0) <= (FIRESTORE_BATCH_LIMIT - 10)) {
-    const batch = writeBatch(db);
-    newChapters.forEach((ch) => {
-      const chNumId = String(ch.number);
-      const text = ch.content || '';
-      const pubAt = getChapterPublishAt(ch);
-      const docData = cleanUndefinedFields({
-        ...ch,
-        content: text,
-        wordCount: (text.split(/\s+/).filter(Boolean)?.length || 0) || ch.wordCount || 0,
-        id: `c-${updatedNovel.id}-${ch.number}`,
-        number: Number(ch.number),
-        publishAt: pubAt,
-        scheduledPublishAt: pubAt,
-        updatedAt: nowTs,
-      });
-      batch.set(doc(db, 'novels', updatedNovel.id, 'chapters', chNumId), docData, { merge: true });
-    });
+  // 2. GỘP THAO TÁC GHI CHƯƠNG TRƯỚC (<= 400 operations mỗi batch), KHÔNG cập nhật truyện trong vòng lặp
+  // Sau khi TOÀN BỘ các chương đã lưu xong, chỉ cập nhật thông tin truyện (updatedAt, totalChapters, latestChapter...) ĐÚNG 1 LẦN DUY NHẤT!
+  await commitChaptersInSafeBatches('novels', updatedNovel.id, newChapters, nowTs, onProgress);
 
-    // Cập nhật root document ngay trong cùng batch đó
-    const novelRootRef = doc(db, 'novels', updatedNovel.id);
-    batch.set(novelRootRef, rootUpdateData, { merge: true });
+  await withTimeout(
+    setDoc(doc(db, 'novels', updatedNovel.id), rootUpdateData, { merge: true }),
+    15000,
+    'Cập nhật thông tin truyện sau khi lưu hàng loạt chương'
+  );
 
-    try {
-      await withTimeout(batch.commit(), 25000, 'Gộp lưu chương truyện');
-    } catch (batchErr: any) {
-      if (batchErr?.message?.includes('quota') || batchErr?.message?.includes('RESOURCE_EXHAUSTED')) {
-        console.warn('Spark Quota limit reached on single batch write. Local state preserved.');
-        throw new Error('Hệ thống lưu trữ đang tạm thời quá tải lượt ghi. Dữ liệu các chương đã được lưu trữ an toàn trong bộ nhớ máy của bạn.');
-      }
-      throw batchErr;
-    }
-
-    if (onProgress) {
-      onProgress(newChapters?.length || 0, newChapters?.length || 0);
-    }
-  } else {
-    // Nếu vượt quá 400 operations: chia nhỏ thành từng chunk <= 400 ops để xử lý dần
-    await commitChaptersInSafeBatches('novels', updatedNovel.id, newChapters, nowTs, onProgress);
-
-    // Cập nhật root document
-    await withTimeout(
-      setDoc(doc(db, 'novels', updatedNovel.id), rootUpdateData, { merge: true }),
-      15000,
-      'Cập nhật mục lục tác phẩm'
-    );
+  if (onProgress) {
+    onProgress(newChapters?.length || 0, newChapters?.length || 0);
   }
 }
 
@@ -5656,43 +5915,48 @@ export async function fetchTopUpRequestsByGmailFromFirestore(emailQuery: string)
 }
 
 /**
- * ==============================================================================
- * PHÍA ADMIN: LẮNG NGHE REAL-TIME LỆNH NẠP CHỜ DUYỆT (PENDING ONLY)
- * ==============================================================================
- * Sử dụng onSnapshot với query: where('status', '==', 'pending'), limit(20)
- * Bảo vệ Quota (Spark Plan): Tiết kiệm tối đa lượt đọc Firestore.
- * Trả về hàm unsubscribe() để caller cleanup trong useEffect khi unmount / rời trang.
+ * PHÍA ADMIN: Đếm nhanh số lượng thông báo chờ duyệt bằng getCountFromServer (chỉ tốn ~1 Read/collection thay vì đọc hàng trăm document).
  */
-export function listenToPendingTopUpRequestsRealtime(
-  onUpdate: (requests: TopUpRequest[]) => void
-): () => void {
-  const path = 'topup_requests';
+export async function fetchAdminPendingCountsFromServer(): Promise<{
+  topUp: number;
+  submissions: number;
+  withdrawals: number;
+  reports: number;
+  chats: number;
+  total: number;
+}> {
   try {
     if (!auth.currentUser) {
-      return () => {};
+      return { topUp: 0, submissions: 0, withdrawals: 0, reports: 0, chats: 0, total: 0 };
     }
-    const colRef = collection(db, path);
-    const q = query(colRef, where('status', '==', 'pending'), limit(20));
-
-    const unsubscribe = onSnapshot(
-      q,
-      (snap) => {
-        const list: TopUpRequest[] = (snap?.docs || []).map((d) => ({
-          ...(d.data() as TopUpRequest),
-          id: d.id,
-        }));
-        list.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
-        onUpdate(list);
-      },
-      (error) => {
-        console.warn('Lỗi onSnapshot pending topup:', error);
-      }
-    );
-
-    return unsubscribe;
-  } catch (error) {
-    console.warn('Lỗi khởi tạo listener pending topup:', error);
-    return () => {};
+    const [topUpCount, subCount, withdrawCount, reportCount, chatCount] = await Promise.all([
+      getCountFromServer(query(collection(db, 'topup_requests'), where('status', '==', 'pending')))
+        .then((r) => r.data().count)
+        .catch(() => 0),
+      getCountFromServer(query(collection(db, 'novel_submissions'), where('status', '==', 'pending')))
+        .then((r) => r.data().count)
+        .catch(() => 0),
+      getCountFromServer(query(collection(db, 'withdrawal_requests'), where('status', '==', 'pending')))
+        .then((r) => r.data().count)
+        .catch(() => 0),
+      getCountFromServer(query(collection(db, 'novel_reports'), where('status', '==', 'pending')))
+        .then((r) => r.data().count)
+        .catch(() => 0),
+      getCountFromServer(query(collection(db, 'support_chats'), where('unreadCount', '>', 0)))
+        .then((r) => r.data().count)
+        .catch(() => 0),
+    ]);
+    return {
+      topUp: topUpCount,
+      submissions: subCount,
+      withdrawals: withdrawCount,
+      reports: reportCount,
+      chats: chatCount,
+      total: topUpCount + subCount + withdrawCount + reportCount + chatCount,
+    };
+  } catch (err) {
+    console.warn('Lỗi đếm thông báo chờ duyệt Admin:', err);
+    return { topUp: 0, submissions: 0, withdrawals: 0, reports: 0, chats: 0, total: 0 };
   }
 }
 
@@ -6160,8 +6424,8 @@ export async function fetchNovelSubmissionsFromFirestore(filterAuthorId?: string
   try {
     const colRef = collection(db, path);
     const q = filterAuthorId
-      ? query(colRef, where('submittedBy.userId', '==', filterAuthorId))
-      : query(colRef, orderBy('submittedAt', 'desc'));
+      ? query(colRef, where('submittedBy.userId', '==', filterAuthorId), limit(50))
+      : query(colRef, orderBy('submittedAt', 'desc'), limit(50));
 
     const snap = await getDocs(q);
     const list: NovelSubmission[] = (snap?.docs || []).map((d) => {
@@ -6540,8 +6804,8 @@ export async function fetchWithdrawalRequestsFromFirestore(filterAuthorId?: stri
   try {
     const colRef = collection(db, path);
     const q = filterAuthorId
-      ? query(colRef, where('authorId', '==', filterAuthorId))
-      : query(colRef, orderBy('createdAt', 'desc'));
+      ? query(colRef, where('authorId', '==', filterAuthorId), limit(50))
+      : query(colRef, orderBy('createdAt', 'desc'), limit(50));
 
     const snap = await getDocs(q);
     const list: WithdrawalRequest[] = (snap?.docs || []).map((d) => ({
@@ -6760,7 +7024,7 @@ export async function fetchNovelReportsFromFirestore(): Promise<NovelReport[]> {
   const path = 'novel_reports';
   try {
     const colRef = collection(db, path);
-    const q = query(colRef, orderBy('createdAt', 'desc'));
+    const q = query(colRef, orderBy('createdAt', 'desc'), limit(50));
     const snap = await getDocs(q);
     return (snap?.docs || []).map((d) => ({
       ...(d.data() as NovelReport),
@@ -6945,63 +7209,8 @@ function resolveTimestampMs(val: any): number {
   return 0;
 }
 
-/**
- * Realtime listener lắng nghe biến động trên ĐÚNG 1 User Document (users/{userId}).
- * Khi Admin phê duyệt Xu hoặc gửi thông báo, listener này sẽ cập nhật ngay lập tức số dư Xu vào state của độc giả.
- */
-export function listenToUserProfile(
-  userId: string,
-  onUpdate: (user: UserProfile) => void,
-  onError?: (error: Error) => void
-): () => void {
-  if (!userId || userId === 'guest') {
-    return () => {};
-  }
-  try {
-    const userRef = doc(db, 'users', userId);
-    const unsubscribe = onSnapshot(
-      userRef,
-      (snap) => {
-        if (!snap.exists()) return;
-        const data = (snap.data() || {}) as Record<string, any>;
-        const balances = extractXuBalances(data);
-        const isBanned = Boolean(
-          data.isBanned === true ||
-          data.isLocked === true ||
-          data.status === 'banned' ||
-          data.status === 'Bị khóa'
-        );
-        onUpdate({
-          ...(data as UserProfile),
-          id: snap.id,
-          isLoggedIn: true,
-          isBanned,
-          isLocked: isBanned,
-          xuBalance: balances.xuBalance,
-          authorEarnedXu: balances.authorEarnedXu,
-          flowerBalance: balances.flowerBalance,
-          followers: Array.isArray(data.followers) ? data.followers : [],
-          followingCreators: Array.isArray(data.followingCreators) ? data.followingCreators : [],
-          notifications: Array.isArray(data.notifications) ? data.notifications : [],
-          readingHistory: Array.isArray(data.readingHistory) ? data.readingHistory : [],
-          bookmarks: Array.isArray(data.bookmarks) ? data.bookmarks : [],
-          purchasedChapters: extractPurchasedChaptersList(data),
-          unlockedChapters: extractPurchasedChaptersMap(data),
-          unlockedFullBooks: Array.isArray(data.unlockedFullBooks) ? data.unlockedFullBooks : [],
-          purchases: Array.isArray(data.purchases) ? data.purchases : [],
-        });
-      },
-      (error) => {
-        console.warn('Lỗi onSnapshot profile user:', error);
-        if (onError) onError(error);
-      }
-    );
-    return unsubscribe;
-  } catch (err: any) {
-    console.warn('Lỗi khởi tạo listener profile user:', err);
-    return () => {};
-  }
-}
+// Đã gỡ bỏ hoàn toàn listenToUserProfile (onSnapshot) để tiết kiệm lượt đọc Firestore;
+// AuthContext tải users/{uid} đúng 1 lần khi đăng nhập và chỉ gọi getDoc khi cần làm mới số dư.
 
 /**
  * Cộng xu cho độc giả khi Admin phê duyệt nạp bằng runTransaction + increment() và gửi thông báo
@@ -7456,20 +7665,30 @@ export async function processDonationInFirestore(params: {
   };
 }
 
+const donationsNovelCache = new Map<string, { list: DonationRecord[]; cachedAt: number }>();
+const DONATIONS_CACHE_TTL_MS = 10 * 60 * 1000; // 10 phút
+
 /**
- * Tải danh sách giao dịch donate thực tế của một truyện từ collection "donations"
+ * Tải danh sách giao dịch donate thực tế của một truyện từ collection "donations" (giới hạn limit 20 + cache 10 phút)
  */
-export async function fetchDonationsForNovel(novelId: string): Promise<DonationRecord[]> {
+export async function fetchDonationsForNovel(novelId: string, forceRefresh = false): Promise<DonationRecord[]> {
+  if (!novelId) return [];
+  const cached = donationsNovelCache.get(novelId);
+  if (!forceRefresh && cached && Date.now() - cached.cachedAt < DONATIONS_CACHE_TTL_MS) {
+    return cached.list;
+  }
   const path = 'donations';
   try {
     const colRef = collection(db, path);
-    const q = query(colRef, where('novelId', '==', novelId));
+    const q = query(colRef, where('novelId', '==', novelId), limit(20));
     const snap = await getDocs(q);
     const list: DonationRecord[] = (snap?.docs || []).map((d) => ({
       ...(d.data() as DonationRecord),
       id: d.id,
     }));
-    return list.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+    const sorted = list.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+    donationsNovelCache.set(novelId, { list: sorted, cachedAt: Date.now() });
+    return sorted;
   } catch (error) {
     console.warn('Lỗi tải danh sách donations cho truyện:', error);
     return [];
@@ -7621,20 +7840,30 @@ export async function creditAuthorRoyaltyAndNotify(params: {
    FIRESTORE REALTIME SERVICES: BÌNH LUẬN THẬT (REAL COMMENTS) & ADMIN MODERATION
    ========================================================================== */
 
+const commentsNovelCache = new Map<string, { list: Comment[]; cachedAt: number }>();
+const COMMENTS_CACHE_TTL_MS = 5 * 60 * 1000; // 5 phút
+
 /**
- * Tải bình luận thật của một truyện từ Firestore
+ * Tải tối đa 30 bình luận thật của một truyện từ Firestore (getDocs + cache 5 phút chống đọc lặp khi chuyển chương)
  */
-export async function fetchNovelCommentsFromFirestore(novelId: string): Promise<Comment[]> {
+export async function fetchNovelCommentsFromFirestore(novelId: string, forceRefresh = false): Promise<Comment[]> {
+  if (!novelId) return [];
+  const cached = commentsNovelCache.get(novelId);
+  if (!forceRefresh && cached && Date.now() - cached.cachedAt < COMMENTS_CACHE_TTL_MS) {
+    return cached.list;
+  }
   const path = 'comments';
   try {
     const colRef = collection(db, path);
-    const q = query(colRef, where('novelId', '==', novelId));
+    const q = query(colRef, where('novelId', '==', novelId), limit(30));
     const snap = await getDocs(q);
     const list: Comment[] = (snap?.docs || []).map((d) => ({
       ...(d.data() as Comment),
       id: d.id,
     }));
-    return list.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+    const sorted = list.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+    commentsNovelCache.set(novelId, { list: sorted, cachedAt: Date.now() });
+    return sorted;
   } catch (error) {
     console.warn('Lỗi tải comments từ Firestore:', error);
     return [];
@@ -7735,6 +7964,9 @@ export async function addNovelCommentToFirestore(
       likes: commentData.likes || 0,
     };
     await setDoc(newDocRef, newComment);
+    if (commentData.novelId) {
+      commentsNovelCache.delete(commentData.novelId);
+    }
     return newComment;
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, path);
@@ -7756,6 +7988,7 @@ export async function deleteNovelCommentFromFirestore(commentId: string): Promis
   try {
     const docRef = doc(db, 'comments', commentId);
     await deleteDoc(docRef);
+    commentsNovelCache.clear();
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
   }
@@ -7766,38 +7999,38 @@ export async function deleteNovelCommentFromFirestore(commentId: string): Promis
    ========================================================================== */
 
 // Set theo dõi các bộ truyện đã tính view trong phiên làm việc hiện tại
-const viewedNovelsInSession = new Set<string>();
+const viewedNovelTimestampsInSession = new Map<string, number>();
 
-const VIEW_COOLDOWN_24H_MS = 24 * 60 * 60 * 1000;
+const VIEW_COOLDOWN_30M_MS = 30 * 60 * 1000;
 
 /**
- * Tăng lượt view thật cho truyện (Tối đa 1 lần / 24 giờ / bộ truyện / thiết bị)
+ * Tăng lượt view thật cho truyện (Chống cộng view trùng bằng sessionStorage:
+ * tối đa 1 lượt xem / 1 bộ truyện / 30 phút, tránh F5 hoặc đọc 50 chương gây 50 lệnh ghi).
+ * Trả về true nếu thực sự đã ghi nhận view mới lên Firestore.
  */
-export async function incrementNovelRealViewsInFirestore(novelId: string): Promise<void> {
+export async function incrementNovelRealViewsInFirestore(novelId: string): Promise<boolean> {
   const canonicalId = normalizeStoryId(novelId) || String(novelId || '').trim();
-  if (!canonicalId) return;
+  if (!canonicalId) return false;
 
-  if (viewedNovelsInSession.has(canonicalId)) return;
+  const now = Date.now();
+  const sessionKey = `daotam_view_novel_30m_${canonicalId}`;
 
-  const storageKey = `daotam_viewed_24h_${canonicalId}`;
-  const sessionKey = `daotam_viewed_${canonicalId}`;
-  if (safeSessionGetItem(sessionKey)) {
-    return;
+  const memTs = viewedNovelTimestampsInSession.get(canonicalId) || 0;
+  if (memTs > 0 && now - memTs < VIEW_COOLDOWN_30M_MS) {
+    return false;
   }
 
-  const lastViewedRaw = safeGetItem(storageKey);
-  if (lastViewedRaw) {
-    const lastTs = Number(lastViewedRaw);
-    if (Number.isFinite(lastTs) && Date.now() - lastTs < VIEW_COOLDOWN_24H_MS) {
-      viewedNovelsInSession.add(canonicalId);
-      safeSessionSetItem(sessionKey, '1');
-      return;
+  const sessionTsRaw = safeSessionGetItem(sessionKey);
+  if (sessionTsRaw) {
+    const sessionTs = Number(sessionTsRaw);
+    if (Number.isFinite(sessionTs) && now - sessionTs < VIEW_COOLDOWN_30M_MS) {
+      viewedNovelTimestampsInSession.set(canonicalId, sessionTs);
+      return false;
     }
   }
 
-  viewedNovelsInSession.add(canonicalId);
-  safeSessionSetItem(sessionKey, '1');
-  safeSetItem(storageKey, String(Date.now()));
+  viewedNovelTimestampsInSession.set(canonicalId, now);
+  safeSessionSetItem(sessionKey, String(now));
 
   try {
     const novelRef = doc(db, 'novels', canonicalId);
@@ -7805,11 +8038,77 @@ export async function incrementNovelRealViewsInFirestore(novelId: string): Promi
       views: increment(1),
       dailyViews: increment(1),
     });
+    return true;
   } catch (err: any) {
     if (err?.message?.includes('quota') || err?.message?.includes('RESOURCE_EXHAUSTED')) {
       console.warn('Quota limit reached on view increment.');
     }
+    return false;
   }
+}
+
+/* ==========================================================================
+   ĐỒNG BỘ LỊCH SỬ ĐỌC & VỊ TRÍ AUDIO LÊN FIREBASE (DEBOUNCE >= 10S, CHỈ KHI ĐỔI CHƯƠNG)
+   ========================================================================== */
+const lastSyncedChapterKeyByUser = new Map<string, string>();
+const pendingHistorySyncTimerByUser = new Map<string, ReturnType<typeof setTimeout>>();
+
+/**
+ * Chỉ đồng bộ lịch sử đọc lên Firestore KHI NGƯỜI DÙNG CHUYỂN SANG CHƯƠNG MỚI
+ * với độ trễ debounce tối thiểu 10 giây (mặc định 12 giây).
+ * Tuyệt đối KHÔNG ghi Firestore khi cuộn trang hay mỗi giây nghe Audio.
+ */
+export function scheduleReadingHistorySyncToFirestore(
+  userId: string | undefined | null,
+  readingHistory: any[],
+  chapterChangeKey: string,
+  debounceMs: number = 12000
+): void {
+  const uid = String(userId || '').trim();
+  if (!uid || uid === 'guest' || !auth.currentUser || !chapterChangeKey) return;
+
+  // Nếu vẫn đang ở cùng 1 chương (cuộn trang / tiến trình giây Audio) -> 0 Firestore Writes!
+  if (lastSyncedChapterKeyByUser.get(uid) === chapterChangeKey) {
+    return;
+  }
+
+  const existingTimer = pendingHistorySyncTimerByUser.get(uid);
+  if (existingTimer) {
+    clearTimeout(existingTimer);
+  }
+
+  const safeDebounce = Math.max(10000, debounceMs);
+  const compactHistory = (Array.isArray(readingHistory) ? readingHistory : [])
+    .slice(0, 20)
+    .map((item) =>
+      cleanUndefinedFields({
+        novelId: item?.novelId || '',
+        novelTitle: item?.novelTitle || '',
+        novelCover: item?.novelCover || '',
+        chapterNumber: Number(item?.chapterNumber) || 1,
+        chapterTitle: item?.chapterTitle || '',
+        chapterId: item?.chapterId || '',
+        scrollPercentage: Number(item?.scrollPercentage) || 0,
+        lastSentenceIndex: Number(item?.lastSentenceIndex) || 0,
+        lastReadAt: Number(item?.lastReadAt) || Date.now(),
+      })
+    );
+
+  const timer = setTimeout(async () => {
+    pendingHistorySyncTimerByUser.delete(uid);
+    if (!auth.currentUser) return;
+    try {
+      const targetDocId = uid;
+      await updateDoc(doc(db, 'users', targetDocId), {
+        readingHistory: compactHistory,
+      });
+      lastSyncedChapterKeyByUser.set(uid, chapterChangeKey);
+    } catch {
+      // Im lặng bỏ qua nếu offline/quota, lịch sử đã được lưu an toàn 100% trong localStorage
+    }
+  }, safeDebounce);
+
+  pendingHistorySyncTimerByUser.set(uid, timer);
 }
 
 /* ==========================================================================

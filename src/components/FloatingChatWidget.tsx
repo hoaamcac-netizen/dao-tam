@@ -17,7 +17,7 @@ import {
 } from 'lucide-react';
 import { Conversation, ChatMessage, UserProfile, ChatTargetUser } from '../types';
 import { 
-  subscribeToUserConversations, 
+  fetchUserConversationsOnce, 
   subscribeToConversationMessages, 
   sendChatMessage, 
   markConversationAsRead, 
@@ -67,25 +67,29 @@ export const FloatingChatWidget: React.FC<FloatingChatWidgetProps> = ({
   const isLoggedIn = currentUser?.isLoggedIn && currentUser?.id !== 'guest';
   const isAdmin = checkIsAdmin(currentUser?.email);
 
-  // 1. Lắng nghe danh sách cuộc trò chuyện của user
+  // 1. Tải 1 lần (getDocs) danh sách cuộc trò chuyện khi người dùng bấm mở khung chat (KHÔNG dùng onSnapshot)
   useEffect(() => {
     if (!isLoggedIn || !isOpen) return;
+    let isActive = true;
 
-    const unsubscribe = subscribeToUserConversations(currentUser.id, (list) => {
-      const safeList = Array.isArray(list) ? list : [];
-      setConversations(safeList);
-
-      // Nếu đang mở một cuộc trò chuyện, đồng bộ dữ liệu mới nhất
-      if (activeConversation) {
-        const found = safeList.find((c) => c.id === activeConversation.id);
-        if (found) {
-          setActiveConversation(found);
+    fetchUserConversationsOnce(currentUser.id)
+      .then((list) => {
+        if (!isActive) return;
+        const safeList = Array.isArray(list) ? list : [];
+        setConversations(safeList);
+        if (activeConvRef.current) {
+          const found = safeList.find((c) => c.id === activeConvRef.current?.id);
+          if (found) {
+            setActiveConversation(found);
+          }
         }
-      }
-    });
+      })
+      .catch(() => {});
 
-    return () => unsubscribe();
-  }, [isLoggedIn, isOpen, currentUser?.id, activeConversation?.id]);
+    return () => {
+      isActive = false;
+    };
+  }, [isLoggedIn, isOpen, currentUser?.id]);
 
   // 2. Xử lý khi có initialTargetUser được truyền vào từ Profile / Author Showcase
   useEffect(() => {
@@ -118,10 +122,12 @@ export const FloatingChatWidget: React.FC<FloatingChatWidgetProps> = ({
     initDirectChat();
   }, [isOpen, initialTargetUser?.id, isLoggedIn, currentUser?.id]);
 
-  // 3. Lắng nghe tin nhắn trong activeConversation & Gom nhóm đánh dấu đã đọc bằng writeBatch + Debounce
+  // 3. CHỈ mở onSnapshot tin nhắn khi khung chat đang mở & không thu nhỏ; đóng/thu nhỏ lập tức gọi unsubscribe()
   useEffect(() => {
-    if (!isOpen || !activeConversation?.id) {
-      setMessages([]);
+    if (!isOpen || isMinimized || !activeConversation?.id) {
+      if (!isOpen || !activeConversation?.id) {
+        setMessages([]);
+      }
       return;
     }
 
@@ -180,7 +186,7 @@ export const FloatingChatWidget: React.FC<FloatingChatWidgetProps> = ({
       }
       unsubscribe();
     };
-  }, [isOpen, activeConversation?.id, isLoggedIn, isAdmin, currentUser?.id, currentUser?.email]);
+  }, [isOpen, isMinimized, activeConversation?.id, isLoggedIn, isAdmin, currentUser?.id, currentUser?.email]);
 
   // 4. Cuộn xuống tin nhắn mới nhất
   useEffect(() => {

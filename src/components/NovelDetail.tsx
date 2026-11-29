@@ -1,7 +1,11 @@
 import React, { useState, useMemo, useRef, useEffect } from 'react';
 import { Novel, Chapter, ReadingProgress, UserProfile, DonationRecord } from '../types';
 import { CommentsSection } from './CommentsSection';
-import { fetchChaptersForNovel, fetchDonationsForNovel } from '../firebase/services';
+import {
+  fetchChaptersPageForNovel,
+  fetchSingleChapterMetadata,
+  fetchDonationsForNovel,
+} from '../firebase/services';
 import {
   filterOutDummyChapters,
   checkIsChapterUnlocked,
@@ -119,42 +123,131 @@ export const NovelDetail: React.FC<NovelDetailProps> = ({
     }
   }, [novel?.id]);
 
-  // Danh sách chương hoạt động - Đồng bộ hóa ngay từ Firestore nếu danh sách rỗng (Đã lọc sạch chương mẫu)
+  const CHUNK_SIZE = 50;
+
+  // Danh sách chương hoạt động - Chỉ tải phân trang từng cụm 50 chương để tiết kiệm Firestore Reads
   const [activeChapters, setActiveChapters] = useState<Chapter[]>(() => {
     const raw = Array.isArray(novel?.chapters) && (novel.chapters?.length || 0) > 0 ? novel.chapters : [];
-    return filterOutDummyChapters(raw);
+    return filterOutDummyChapters(raw).sort((a, b) => (Number(a.number) || 0) - (Number(b.number) || 0));
   });
   const [isLoadingChapters, setIsLoadingChapters] = useState(false);
+  const [isLoadingMorePage, setIsLoadingMorePage] = useState(false);
+  const [hasMoreChapters, setHasMoreChapters] = useState(false);
+  const [isSearchingSingleChapter, setIsSearchingSingleChapter] = useState(false);
+  const loadedPagesRef = useRef<Set<number>>(new Set());
+  const loadedAllFromRootRef = useRef<boolean>(false);
 
   const chapterSectionRef = useRef<HTMLDivElement>(null);
   const rangeScrollRef = useRef<HTMLDivElement>(null);
 
-  // Tải danh sách chương khi mở truyện: nếu chưa có chapters trong novel prop thì mới fetch từ Firestore
+  const mergeChaptersIntoState = (incoming: Chapter[]) => {
+    const cleaned = filterOutDummyChapters(incoming);
+    if (cleaned.length === 0) return;
+    setActiveChapters((prev) => {
+      const byKey = new Map<string, Chapter>();
+      for (const ch of prev) {
+        const key = Number(ch.number) > 0 ? `num:${ch.number}` : `id:${ch.id}`;
+        byKey.set(key, ch);
+      }
+      for (const ch of cleaned) {
+        const key = Number(ch.number) > 0 ? `num:${ch.number}` : `id:${ch.id}`;
+        const existing = byKey.get(key);
+        byKey.set(key, existing ? { ...existing, ...ch, content: ch.content || existing.content || '' } : ch);
+      }
+      const merged = Array.from(byKey.values()).sort((a, b) => (Number(a.number) || 0) - (Number(b.number) || 0));
+      if (onUpdateNovelChapters && novel?.id) {
+        onUpdateNovelChapters(novel.id, merged);
+      }
+      return merged;
+    });
+  };
+
+  const loadChapterPage = async (pageIndex: number, isInitialLoad: boolean = false) => {
+    if (!novel?.id || loadedAllFromRootRef.current || loadedPagesRef.current.has(pageIndex)) {
+      return;
+    }
+
+    if (isInitialLoad) {
+      setIsLoadingChapters(true);
+    } else {
+      setIsLoadingMorePage(true);
+    }
+
+    try {
+      const startNumber = pageIndex * CHUNK_SIZE + 1;
+      const result = await fetchChaptersPageForNovel(novel.id, {
+        pageIndex,
+        pageSize: CHUNK_SIZE,
+        startNumber,
+      });
+
+      loadedPagesRef.current.add(pageIndex);
+      if (typeof result.totalLoadedFromRoot === 'number' && !result.hasMore) {
+        loadedAllFromRootRef.current = true;
+      }
+      setHasMoreChapters(result.hasMore);
+
+      if (result.chapters.length > 0) {
+        mergeChaptersIntoState(result.chapters);
+      }
+    } catch (err) {
+      console.warn(`Lỗi khi tải trang chương #${pageIndex + 1} từ Firestore:`, err);
+    } finally {
+      if (isInitialLoad) {
+        setIsLoadingChapters(false);
+      } else {
+        setIsLoadingMorePage(false);
+      }
+    }
+  };
+
+  // Tải đúng 50 chương đầu tiên khi mở trang chi tiết truyện (limit(50))
   useEffect(() => {
     let isCancelled = false;
+    loadedPagesRef.current = new Set();
+    loadedAllFromRootRef.current = false;
+    setSelectedRange(0);
+    setHasMoreChapters(false);
+
     const initialChaps = filterOutDummyChapters(
       Array.isArray(novel?.chapters) && (novel.chapters?.length || 0) > 0 ? novel.chapters : []
-    );
+    ).sort((a, b) => (Number(a.number) || 0) - (Number(b.number) || 0));
+
     setActiveChapters(initialChaps);
 
-    // CHỈ fetch từ Firestore khi tác phẩm chưa có mảng chương nào trong state
-    if ((initialChaps?.length || 0) === 0 && novel?.id) {
+    const expectedTotal = Number(novel?.totalChapters || 0);
+    const hasFirstPageInMemory =
+      initialChaps.length >= CHUNK_SIZE ||
+      (initialChaps.length > 0 && expectedTotal > 0 && initialChaps.length >= expectedTotal);
+
+    if (hasFirstPageInMemory) {
+      loadedPagesRef.current.add(0);
+      if (expectedTotal > 0 && initialChaps.length >= expectedTotal) {
+        loadedAllFromRootRef.current = true;
+        setHasMoreChapters(false);
+      } else {
+        setHasMoreChapters(expectedTotal > initialChaps.length);
+      }
+    } else if (novel?.id) {
       setIsLoadingChapters(true);
-
-      fetchChaptersForNovel(novel.id)
-        .then((fetched) => {
-          if (!isCancelled && Array.isArray(fetched) && (fetched?.length || 0) > 0) {
-            const cleaned = filterOutDummyChapters(fetched);
-            const allChaps = cleaned.sort((a, b) => (Number(a.number) || 0) - (Number(b.number) || 0));
-
-            setActiveChapters(allChaps);
-            if (onUpdateNovelChapters) {
-              onUpdateNovelChapters(novel.id, allChaps);
-            }
+      fetchChaptersPageForNovel(novel.id, {
+        pageIndex: 0,
+        pageSize: CHUNK_SIZE,
+        startNumber: 1,
+      })
+        .then((result) => {
+          if (isCancelled) return;
+          loadedPagesRef.current.add(0);
+          if (typeof result.totalLoadedFromRoot === 'number' && !result.hasMore) {
+            loadedAllFromRootRef.current = true;
+          }
+          setHasMoreChapters(result.hasMore);
+          if (result.chapters.length > 0) {
+            mergeChaptersIntoState(result.chapters);
           }
         })
         .catch((err) => {
-          console.warn('Lỗi khi tải chương từ Firestore:', err);
+          console.warn('Lỗi khi tải 50 chương đầu từ Firestore:', err);
         })
         .finally(() => {
           if (!isCancelled) {
@@ -168,7 +261,38 @@ export const NovelDetail: React.FC<NovelDetailProps> = ({
     };
   }, [novel?.id]);
 
-  const CHUNK_SIZE = 50;
+  const handleSelectRangeTab = (rangeIndex: number) => {
+    setSelectedRange(rangeIndex);
+    const rangeStart = rangeIndex * CHUNK_SIZE + 1;
+    const rangeEnd = (rangeIndex + 1) * CHUNK_SIZE;
+    const alreadyHasInRange = activeChapters.some(
+      (c) => Number(c.number) >= rangeStart && Number(c.number) <= rangeEnd
+    );
+    if (!alreadyHasInRange && !loadedAllFromRootRef.current && !loadedPagesRef.current.has(rangeIndex)) {
+      loadChapterPage(rangeIndex, false);
+    }
+  };
+
+  const handleLoadNextChunk = () => {
+    const nextRange = selectedRange + 1;
+    handleSelectRangeTab(nextRange);
+  };
+
+  const handleLookupSingleChapterByNumber = async (chapterNum: number) => {
+    if (!novel?.id || !Number.isFinite(chapterNum) || chapterNum <= 0 || isSearchingSingleChapter) return;
+    setIsSearchingSingleChapter(true);
+    try {
+      const found = await fetchSingleChapterMetadata(novel.id, chapterNum);
+      if (found) {
+        mergeChaptersIntoState([found]);
+      }
+    } catch (err) {
+      console.warn('Lỗi tìm 1 chương cụ thể:', err);
+    } finally {
+      setIsSearchingSingleChapter(false);
+    }
+  };
+
   const isOwnerOrAdmin = isUserOwnerOrAdmin(user, novel);
   const isAdmin = checkIsAdmin(user?.email);
 
@@ -180,7 +304,17 @@ export const NovelDetail: React.FC<NovelDetailProps> = ({
   }, [activeChapters, isOwnerOrAdmin]);
 
   const safeChapters = visibleChapters;
-  const totalChunks = Math.ceil((safeChapters?.length || 0) / CHUNK_SIZE) || 1;
+  const highestLoadedNumber = useMemo(() => {
+    return safeChapters.reduce((max, c) => Math.max(max, Number(c.number) || 0), 0);
+  }, [safeChapters]);
+
+  const totalExpectedChapters = useMemo(() => {
+    const metaTotal = Number(novel?.totalChapters || 0);
+    const latestNum = Number(novel?.latestChapterNumber || 0);
+    return Math.max(metaTotal, latestNum, highestLoadedNumber, safeChapters.length);
+  }, [novel?.totalChapters, novel?.latestChapterNumber, highestLoadedNumber, safeChapters.length]);
+
+  const totalChunks = Math.ceil((totalExpectedChapters || safeChapters.length || 0) / CHUNK_SIZE) || 1;
   const isFullBookUnlocked = Boolean((user?.unlockedFullBooks || []).includes(novel?.id));
   const unlockedChapterIds = Array.isArray(user?.unlockedChapters?.[novel?.id])
     ? user.unlockedChapters[novel.id]
@@ -224,9 +358,18 @@ export const NovelDetail: React.FC<NovelDetailProps> = ({
           c.number.toString().includes(q)
       );
     } else {
-      const start = selectedRange * CHUNK_SIZE;
-      const end = start + CHUNK_SIZE;
-      list = list.slice(start, end);
+      const rangeStart = selectedRange * CHUNK_SIZE + 1;
+      const rangeEnd = (selectedRange + 1) * CHUNK_SIZE;
+      const byNumber = list.filter(
+        (c) => Number(c.number) >= rangeStart && Number(c.number) <= rangeEnd
+      );
+      if (byNumber.length > 0 || !loadedAllFromRootRef.current) {
+        list = byNumber;
+      } else {
+        const start = selectedRange * CHUNK_SIZE;
+        const end = start + CHUNK_SIZE;
+        list = list.slice(start, end);
+      }
     }
 
     if (!isAscending) {
@@ -235,6 +378,15 @@ export const NovelDetail: React.FC<NovelDetailProps> = ({
 
     return list;
   }, [safeChapters, searchChapter, selectedRange, isAscending]);
+
+  const parsedSearchChapterNum = useMemo(() => {
+    const trimmed = searchChapter.trim();
+    if (!trimmed) return null;
+    const match = trimmed.match(/^(?:chương\s*|chuong\s*|c\s*)?(\d+)$/i);
+    if (!match) return null;
+    const n = parseInt(match[1], 10);
+    return Number.isFinite(n) && n > 0 ? n : null;
+  }, [searchChapter]);
 
   // Format helpers
   const formatNumber = (num?: number) => {
@@ -250,9 +402,12 @@ export const NovelDetail: React.FC<NovelDetailProps> = ({
   const latestChapter = (safeChapters?.length || 0) > 0 
     ? safeChapters[(safeChapters?.length || 0) - 1] 
     : null;
-  const latestChapterTitle = latestChapter
-    ? (latestChapter.title || '').replace(/^Chương\s*\d+[:.]*\s*/i, '')
-    : 'Chưa có chương';
+  const latestChapterTitle =
+    novel.latestChapterTitle && totalExpectedChapters > safeChapters.length
+      ? novel.latestChapterTitle.replace(/^Chương\s*\d+[:.]*\s*/i, '')
+      : latestChapter
+      ? (latestChapter.title || '').replace(/^Chương\s*\d+[:.]*\s*/i, '')
+      : novel.latestChapterTitle || 'Chưa có chương';
 
   // Status mapping: Full (xanh lá), Đang ra (vàng), hoặc Drop (đỏ)
   const getStatusDisplay = () => {
@@ -986,7 +1141,7 @@ export const NovelDetail: React.FC<NovelDetailProps> = ({
                     Danh sách chương
                   </h2>
                   <p className="text-xs text-slate-500 dark:text-slate-400 font-medium">
-                    Tổng cộng {safeChapters?.length || 0} chương đã phát hành
+                    Tổng cộng {totalExpectedChapters || safeChapters?.length || 0} chương đã phát hành
                   </p>
                 </div>
               </div>
@@ -1015,7 +1170,7 @@ export const NovelDetail: React.FC<NovelDetailProps> = ({
               </div>
             </div>
 
-            {/* Range pagination buttons with visible horizontal scrollbar & quick scroll */}
+            {/* Range pagination buttons (mỗi cụm 50 chương - chỉ tải khi người dùng bấm chọn) */}
             {!searchChapter && totalChunks > 1 && (
               <div className="flex items-center gap-1.5 py-3 text-xs border-b border-slate-100 dark:border-slate-800">
                 <span className="text-slate-500 dark:text-slate-400 text-[11px] font-semibold mr-1 flex-shrink-0">
@@ -1037,11 +1192,11 @@ export const NovelDetail: React.FC<NovelDetailProps> = ({
                 >
                   {Array.from({ length: totalChunks }, (_, i) => {
                     const start = i * CHUNK_SIZE + 1;
-                    const end = Math.min((i + 1) * CHUNK_SIZE, safeChapters?.length || 0);
+                    const end = Math.min((i + 1) * CHUNK_SIZE, totalExpectedChapters || (i + 1) * CHUNK_SIZE);
                     return (
                       <button
                         key={i}
-                        onClick={() => setSelectedRange(i)}
+                        onClick={() => handleSelectRangeTab(i)}
                         className={`px-3 py-1 rounded-lg text-xs font-semibold transition-all whitespace-nowrap flex-shrink-0 cursor-pointer ${
                           selectedRange === i
                             ? 'bg-pink-600 text-white shadow-sm'
@@ -1068,14 +1223,35 @@ export const NovelDetail: React.FC<NovelDetailProps> = ({
 
             {/* Chapter rows list */}
             <div className="divide-y divide-slate-100 dark:divide-slate-800 pt-2 max-h-[700px] overflow-y-auto pr-2 chapter-list-scrollbar">
-              {isLoadingChapters ? (
+              {isLoadingChapters || isLoadingMorePage ? (
                 <div className="py-14 text-center text-pink-600 text-xs flex flex-col items-center justify-center gap-2.5">
                   <div className="animate-spin w-6 h-6 border-2 border-pink-500 border-t-transparent rounded-full" />
-                  <span className="font-semibold text-slate-700 dark:text-slate-300">Đang đồng bộ danh sách chương từ máy chủ...</span>
+                  <span className="font-semibold text-slate-700 dark:text-slate-300">
+                    Đang tải cụm chương {selectedRange * CHUNK_SIZE + 1} - {Math.min((selectedRange + 1) * CHUNK_SIZE, totalExpectedChapters || (selectedRange + 1) * CHUNK_SIZE)}...
+                  </span>
                 </div>
               ) : (filteredChapters?.length || 0) === 0 ? (
-                <div className="py-12 text-center text-slate-400 text-xs">
-                  Truyện hiện chưa có chương nào được cập nhật.
+                <div className="py-12 text-center text-slate-400 text-xs space-y-3">
+                  <p>
+                    {searchChapter.trim()
+                      ? 'Không tìm thấy chương khớp trong danh sách đã tải.'
+                      : 'Chưa có chương nào trong khoảng này.'}
+                  </p>
+                  {parsedSearchChapterNum !== null && (
+                    <button
+                      type="button"
+                      disabled={isSearchingSingleChapter}
+                      onClick={() => handleLookupSingleChapterByNumber(parsedSearchChapterNum)}
+                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-pink-600 hover:bg-pink-500 disabled:opacity-60 text-white font-bold text-xs cursor-pointer transition-colors"
+                    >
+                      <Search className="w-3.5 h-3.5" />
+                      <span>
+                        {isSearchingSingleChapter
+                          ? `Đang tìm Chương ${parsedSearchChapterNum}...`
+                          : `Tải nhanh Chương ${parsedSearchChapterNum}`}
+                      </span>
+                    </button>
+                  )}
                 </div>
               ) : (
                 (filteredChapters || []).map((chapter) => {
@@ -1152,6 +1328,25 @@ export const NovelDetail: React.FC<NovelDetailProps> = ({
               })
             )}
             </div>
+
+            {/* Nút Xem thêm 50 chương (chuyển sang cụm 50 chương tiếp theo) */}
+            {!searchChapter && !isLoadingChapters && (selectedRange + 1 < totalChunks || hasMoreChapters) && (
+              <div className="pt-4 mt-2 border-t border-slate-100 dark:border-slate-800 flex items-center justify-center">
+                <button
+                  type="button"
+                  disabled={isLoadingMorePage}
+                  onClick={handleLoadNextChunk}
+                  className="px-5 py-2.5 rounded-xl bg-pink-50 dark:bg-pink-950/40 hover:bg-pink-600 text-pink-600 dark:text-pink-300 hover:text-white border border-pink-200 dark:border-pink-800/60 text-xs font-bold flex items-center gap-2 transition-colors cursor-pointer disabled:opacity-60"
+                >
+                  <span>
+                    {isLoadingMorePage
+                      ? 'Đang tải thêm chương...'
+                      : `Xem thêm chương (${(selectedRange + 1) * CHUNK_SIZE + 1} - ${Math.min((selectedRange + 2) * CHUNK_SIZE, totalExpectedChapters || (selectedRange + 2) * CHUNK_SIZE)})`}
+                  </span>
+                  <ChevronDown className="w-4 h-4" />
+                </button>
+              </div>
+            )}
           </section>
 
           {/* Comments Section */}

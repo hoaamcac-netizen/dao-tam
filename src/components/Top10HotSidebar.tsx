@@ -32,9 +32,10 @@ export const Top10HotSidebar: React.FC<Top10HotSidebarProps> = ({
   });
   const isFetchingTop10Ref = useRef<boolean>(false);
 
-  // Tải đúng 1 lần khi mount (chống tuyệt đối vòng lặp, dùng cache chung 2.5 phút, KHÔNG dùng onSnapshot)
+  // Tối ưu 0 Reads: Nếu danh sách novels trang chủ đã có sẵn thì tự trích xuất Top 10 từ RAM, chỉ gọi getDocs 1 lần khi chưa có dữ liệu
   useEffect(() => {
-    if (isFetchingTop10Ref.current) return;
+    if (Array.isArray(novels) && novels.length > 0) return;
+    if (dailyTopFromDb.length > 0 || isFetchingTop10Ref.current) return;
     isFetchingTop10Ref.current = true;
 
     let isMounted = true;
@@ -54,7 +55,7 @@ export const Top10HotSidebar: React.FC<Top10HotSidebarProps> = ({
     return () => {
       isMounted = false;
     };
-  }, []);
+  }, [novels.length, dailyTopFromDb.length]);
 
   // Dùng chung 1 nguồn chuẩn (Firestore orderBy dailyViews desc) & đồng nhất thứ tự trên mọi tài khoản/thiết bị
   const top10 = useMemo(() => {

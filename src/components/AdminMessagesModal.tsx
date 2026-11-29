@@ -13,12 +13,13 @@ import {
   Lock,
   Sparkles,
   PenTool,
-  BookOpen
+  BookOpen,
+  RefreshCw
 } from 'lucide-react';
 import { Conversation, ChatMessage, UserProfile } from '../types';
 import { 
-  subscribeToAllConversationsForAdmin, 
-  subscribeToConversationMessages,
+  fetchAllConversationsForAdmin, 
+  fetchConversationMessagesOnce,
   markConversationAsRead
 } from '../services/chatService';
 import { checkIsAdmin, ADMIN_EMAILS } from '../firebase/config';
@@ -49,26 +50,34 @@ export const AdminMessagesModal: React.FC<AdminMessagesModalProps> = ({
     selectedConvRef.current = selectedConv;
   }, [selectedConv]);
 
+  const [isRefreshing, setIsRefreshing] = useState(false);
+
   // Kiểm tra quyền nghiêm ngặt: Đúng 2 email quản trị viên duy nhất
   const isAuthorizedAdmin = checkIsAdmin(currentUser?.email);
 
-  // 1. Lắng nghe TẤT CẢ cuộc hội thoại thời gian thực
-  useEffect(() => {
-    if (!isOpen || !isAuthorizedAdmin) return;
-
-    const unsubscribe = subscribeToAllConversationsForAdmin(currentUser.email, (list) => {
+  const loadConversationsOnce = React.useCallback(async () => {
+    if (!isAuthorizedAdmin) return;
+    setIsRefreshing(true);
+    try {
+      const list = await fetchAllConversationsForAdmin(currentUser.email);
       const safeList = Array.isArray(list) ? list : [];
       setConversations(safeList);
-      if (selectedConv) {
-        const updated = safeList.find((c) => c.id === selectedConv.id);
+      if (selectedConvRef.current) {
+        const updated = safeList.find((c) => c.id === selectedConvRef.current?.id);
         if (updated) setSelectedConv(updated);
       }
-    });
+    } finally {
+      setIsRefreshing(false);
+    }
+  }, [isAuthorizedAdmin, currentUser?.email]);
 
-    return () => unsubscribe();
-  }, [isOpen, isAuthorizedAdmin, currentUser?.email, selectedConv?.id]);
+  // 1. Tải 1 lần (getDocs) danh sách cuộc hội thoại khi mở modal (KHÔNG dùng onSnapshot)
+  useEffect(() => {
+    if (!isOpen || !isAuthorizedAdmin) return;
+    loadConversationsOnce();
+  }, [isOpen, isAuthorizedAdmin, loadConversationsOnce]);
 
-  // 2. Lắng nghe tin nhắn của cuộc trò chuyện được chọn
+  // 2. Tải 1 lần (getDocs) tin nhắn của cuộc trò chuyện được chọn (KHÔNG dùng onSnapshot)
   // 🛑 PHÂN LOẠI 2 TRƯỜNG HỢP:
   // - Nếu Admin là người trong cuộc (currentUser.id nằm trong participants) -> markAsRead
   // - Nếu Admin giám sát ẩn danh -> markConversationAsRead tự động bỏ qua (giữ nguyên tàng hình)
@@ -78,6 +87,7 @@ export const AdminMessagesModal: React.FC<AdminMessagesModalProps> = ({
       return;
     }
 
+    let isActive = true;
     const convId = selectedConv.id;
 
     const scheduleBatchMarkAsRead = (loadedMsgs: ChatMessage[]) => {
@@ -115,18 +125,23 @@ export const AdminMessagesModal: React.FC<AdminMessagesModalProps> = ({
       }, 300);
     };
 
-    const unsubscribe = subscribeToConversationMessages(convId, (msgs) => {
-      const safeMsgs = Array.isArray(msgs) ? msgs : [];
-      setMessages(safeMsgs);
-      scheduleBatchMarkAsRead(safeMsgs);
-    });
+    fetchConversationMessagesOnce(convId)
+      .then((msgs) => {
+        if (!isActive) return;
+        const safeMsgs = Array.isArray(msgs) ? msgs : [];
+        setMessages(safeMsgs);
+        scheduleBatchMarkAsRead(safeMsgs);
+      })
+      .catch(() => {
+        if (isActive) setMessages([]);
+      });
 
     return () => {
+      isActive = false;
       if (markReadTimerRef.current) {
         clearTimeout(markReadTimerRef.current);
         markReadTimerRef.current = null;
       }
-      unsubscribe();
     };
   }, [isOpen, selectedConv?.id, isAuthorizedAdmin, currentUser?.id, currentUser?.email]);
 
@@ -208,14 +223,32 @@ export const AdminMessagesModal: React.FC<AdminMessagesModalProps> = ({
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={onClose}
-            className="p-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white transition cursor-pointer"
-            title="Đóng cửa sổ"
-          >
-            <X className="w-5 h-5" />
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={async () => {
+                await loadConversationsOnce();
+                if (selectedConvRef.current?.id) {
+                  const latestMsgs = await fetchConversationMessagesOnce(selectedConvRef.current.id);
+                  setMessages(latestMsgs);
+                }
+              }}
+              disabled={isRefreshing}
+              className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50"
+              title="Làm mới danh sách tin nhắn"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${isRefreshing ? 'animate-spin' : ''}`} />
+              <span className="hidden sm:inline">Làm mới</span>
+            </button>
+            <button
+              type="button"
+              onClick={onClose}
+              className="p-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white transition cursor-pointer"
+              title="Đóng cửa sổ"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
         </div>
 
         {/* Dải Banner Bắt Buộc: Cam kết Giám sát tàng hình */}

@@ -1,6 +1,6 @@
-import React, { createContext, useContext, useEffect, useState, useCallback } from 'react';
+import React, { createContext, useContext, useEffect, useState, useCallback, useRef } from 'react';
 import { onAuthStateChanged, User as FirebaseUser } from 'firebase/auth';
-import { doc, onSnapshot } from 'firebase/firestore';
+import { doc, getDoc } from 'firebase/firestore';
 import { auth, db, checkIsAdmin } from '../firebase/config';
 import {
   syncUserProfile,
@@ -9,14 +9,68 @@ import {
   extractPurchasedChaptersList,
   mergePurchasedChaptersMaps,
   recoverLegacyUserDataByEmail,
-  fetchUserNotificationsFromCollection,
   mergeNotificationsLists,
   parseNumericValue,
 } from '../firebase/services';
 import { UserProfile } from '../types';
 import { DaoTamLogo } from '../components/DaoTamLogo';
-import { safeRemoveItem, safeGetItem, safeJsonParse } from '../utils/safeStorage';
+import {
+  safeRemoveItem,
+  safeGetItem,
+  safeJsonParse,
+  safeSessionGetItem,
+  safeSessionSetItem,
+  safeSessionRemoveItem,
+} from '../utils/safeStorage';
 import { clearLocalBanFlags } from '../services/antiCrawlerRateLimiter';
+
+const USER_SESSION_CACHE_PREFIX = 'daotam_user_session_v1_';
+const USER_SESSION_TTL_MS = 10 * 60 * 1000; // 10 phút trong sessionStorage
+
+interface CachedSessionUser {
+  profile: UserProfile;
+  cachedAt: number;
+}
+
+function readSessionCachedProfile(uid: string): UserProfile | null {
+  if (!uid) return null;
+  const raw = safeSessionGetItem(`${USER_SESSION_CACHE_PREFIX}${uid}`);
+  if (!raw) return null;
+  const parsed = safeJsonParse<CachedSessionUser | null>(raw, null);
+  if (!parsed || !parsed.profile || !parsed.profile.id) return null;
+  if (!parsed.cachedAt || Date.now() - parsed.cachedAt > USER_SESSION_TTL_MS) {
+    safeSessionRemoveItem(`${USER_SESSION_CACHE_PREFIX}${uid}`);
+    return null;
+  }
+  return parsed.profile;
+}
+
+function writeSessionCachedProfile(uid: string, profile: UserProfile): void {
+  if (!uid || !profile?.id) return;
+  const payload: CachedSessionUser = {
+    profile,
+    cachedAt: Date.now(),
+  };
+  safeSessionSetItem(`${USER_SESSION_CACHE_PREFIX}${uid}`, JSON.stringify(payload));
+}
+
+function clearSessionCachedProfile(uid?: string): void {
+  if (uid) {
+    safeSessionRemoveItem(`${USER_SESSION_CACHE_PREFIX}${uid}`);
+    return;
+  }
+  if (typeof window === 'undefined') return;
+  try {
+    const keysToRemove: string[] = [];
+    for (let i = 0; i < window.sessionStorage.length; i++) {
+      const k = window.sessionStorage.key(i);
+      if (k && k.startsWith(USER_SESSION_CACHE_PREFIX)) {
+        keysToRemove.push(k);
+      }
+    }
+    keysToRemove.forEach((k) => safeSessionRemoveItem(k));
+  } catch {}
+}
 
 export const GUEST_USER: UserProfile = {
   id: 'guest',
@@ -68,61 +122,74 @@ const AuthContext = createContext<AuthContextType>({
   refreshProfile: async () => null,
 });
 
-function buildUserProfileFromFirestoreDoc(
+function mergeDocDataIntoProfile(
+  base: UserProfile,
   fbUser: FirebaseUser,
-  data: Record<string, any>
+  docId: string,
+  liveData: Record<string, any>
 ): UserProfile {
-  const email = String(data.email || fbUser.email || '');
-  const isAdmin = checkIsAdmin(email);
-  const determinedRole = isAdmin
-    ? 'admin'
-    : data.role === 'admin'
-    ? 'reader'
-    : data.role || 'reader';
-  const isBanned = Boolean(
-    data.isBanned === true ||
-      data.isLocked === true ||
-      data.status === 'banned' ||
-      data.status === 'Bị khóa'
+  const balances = extractXuBalances(liveData);
+  const liveBanned = Boolean(
+    liveData.isBanned === true ||
+      liveData.isLocked === true ||
+      liveData.status === 'banned' ||
+      liveData.status === 'Bị khóa'
   );
+  const liveEmail = String(liveData.email || fbUser?.email || base.email || '');
+  const liveIsAdmin = checkIsAdmin(liveEmail);
+  const liveRole = liveIsAdmin
+    ? 'admin'
+    : liveData.role === 'admin'
+    ? 'reader'
+    : liveData.role || base.role || 'reader';
 
-  // Bắt bao quát mọi tên trường số dư Xu, Nhuận bút, Hoa và purchasedChapters / unlockedChapters / boughtChapters
-  const balances = extractXuBalances(data);
-  const mergedUnlockedChapters = extractPurchasedChaptersMap(data);
+  const docNotifs = Array.isArray(liveData.notifications) ? liveData.notifications : [];
+  const mergedNotifs = mergeNotificationsLists(base.notifications || [], docNotifs);
+  const liveUnlocked = extractPurchasedChaptersMap(liveData);
+  const livePurchasedList = extractPurchasedChaptersList(liveData);
 
   return {
-    id: fbUser.uid,
-    email,
-    displayName: String(
-      data.displayName || fbUser.displayName || email.split('@')[0] || 'Độc Giả'
-    ),
+    ...base,
+    id: docId,
+    email: liveEmail || base.email,
+    displayName: String(liveData.displayName || base.displayName || 'Độc Giả'),
     avatarUrl: String(
-      (data.avatarUrl && String(data.avatarUrl).trim()) ||
-        data.photoURL ||
-        fbUser.photoURL ||
+      (liveData.avatarUrl && String(liveData.avatarUrl).trim()) ||
+        liveData.photoURL ||
+        base.avatarUrl ||
         ''
     ),
-    bio: data.bio || '',
-    followers: Array.isArray(data.followers) ? data.followers : [],
-    followingCreators: Array.isArray(data.followingCreators) ? data.followingCreators : [],
-    isLoggedIn: true,
-    role: determinedRole,
-    isBanned,
-    isLocked: isBanned,
+    bio: liveData.bio !== undefined ? liveData.bio : base.bio,
+    role: liveRole,
+    isBanned: liveBanned,
+    isLocked: liveBanned,
     xuBalance: balances.xuBalance,
     authorEarnedXu: balances.authorEarnedXu,
-    flowerBalance: balances.flowerBalance,
-    lastDailyRewardDate: data.lastDailyRewardDate || '',
-    lastDailyRewardTimestamp: parseNumericValue(data.lastDailyRewardTimestamp),
-    bankInfo: data.bankInfo || undefined,
-    notifications: Array.isArray(data.notifications) ? data.notifications : [],
-    readingHistory: Array.isArray(data.readingHistory) ? data.readingHistory : [],
-    bookmarks: Array.isArray(data.bookmarks) ? data.bookmarks : [],
-    purchasedChapters: extractPurchasedChaptersList(data),
-    purchasedStories: Array.isArray(data.purchasedStories) ? data.purchasedStories : [],
-    unlockedChapters: mergedUnlockedChapters,
-    unlockedFullBooks: Array.isArray(data.unlockedFullBooks) ? data.unlockedFullBooks : [],
-    purchases: Array.isArray(data.purchases) ? data.purchases : [],
+    flowerBalance: Math.max(base.flowerBalance || 0, balances.flowerBalance),
+    lastDailyRewardDate: liveData.lastDailyRewardDate ?? base.lastDailyRewardDate,
+    lastDailyRewardTimestamp: liveData.lastDailyRewardTimestamp
+      ? parseNumericValue(liveData.lastDailyRewardTimestamp)
+      : base.lastDailyRewardTimestamp,
+    bankInfo: liveData.bankInfo || base.bankInfo,
+    notifications: mergedNotifs,
+    readingHistory: Array.isArray(liveData.readingHistory)
+      ? liveData.readingHistory
+      : base.readingHistory,
+    bookmarks: Array.isArray(liveData.bookmarks) ? liveData.bookmarks : base.bookmarks,
+    purchasedChapters:
+      livePurchasedList.length > 0 ? livePurchasedList : base.purchasedChapters,
+    purchasedStories: Array.isArray(liveData.purchasedStories)
+      ? liveData.purchasedStories
+      : base.purchasedStories || [],
+    unlockedChapters: mergePurchasedChaptersMaps(base.unlockedChapters, liveUnlocked),
+    unlockedFullBooks: Array.isArray(liveData.unlockedFullBooks)
+      ? liveData.unlockedFullBooks
+      : base.unlockedFullBooks,
+    purchases: Array.isArray(liveData.purchases) ? liveData.purchases : base.purchases,
+    followers: Array.isArray(liveData.followers) ? liveData.followers : base.followers,
+    followingCreators: Array.isArray(liveData.followingCreators)
+      ? liveData.followingCreators
+      : base.followingCreators,
   };
 }
 
@@ -142,8 +209,10 @@ async function applyLegacyRecoveryIfZeroBalance(
     extractPurchasedChaptersMap(legacyRecovered)
   );
   const mergedFullBooks = Array.isArray(legacyRecovered.unlockedFullBooks)
-    ? Array.from(new Set([...(profile?.unlockedFullBooks || []), ...legacyRecovered.unlockedFullBooks]))
-    : (profile?.unlockedFullBooks || []);
+    ? Array.from(
+        new Set([...(profile?.unlockedFullBooks || []), ...legacyRecovered.unlockedFullBooks])
+      )
+    : profile?.unlockedFullBooks || [];
 
   const mergedPurchasedList = Array.from(
     new Set([
@@ -159,15 +228,17 @@ async function applyLegacyRecoveryIfZeroBalance(
     flowerBalance: Math.max(profile.flowerBalance || 0, lb.flowerBalance),
     purchasedChapters: mergedPurchasedList,
     purchasedStories: Array.isArray(legacyRecovered.purchasedStories)
-      ? Array.from(new Set([...(profile?.purchasedStories || []), ...legacyRecovered.purchasedStories]))
-      : (profile?.purchasedStories || []),
+      ? Array.from(
+          new Set([...(profile?.purchasedStories || []), ...legacyRecovered.purchasedStories])
+        )
+      : profile?.purchasedStories || [],
     unlockedChapters: mergedChapters || {},
     unlockedFullBooks: mergedFullBooks || [],
     readingHistory: Array.isArray(profile?.readingHistory) ? profile.readingHistory : [],
     bookmarks: Array.isArray(profile?.bookmarks) ? profile.bookmarks : [],
     notifications: Array.isArray(profile?.notifications) ? profile.notifications : [],
     purchases:
-      (profile?.purchases && profile.purchases?.length > 0)
+      profile?.purchases && profile.purchases?.length > 0
         ? profile.purchases
         : Array.isArray(legacyRecovered.purchases)
         ? legacyRecovered.purchases
@@ -176,16 +247,53 @@ async function applyLegacyRecoveryIfZeroBalance(
 }
 
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  // Single Source of Truth trong Global Context State (TUYỆT ĐỐI không lưu Xu & truyện đã mua vào localStorage)
-  const [user, setUser] = useState<UserProfile | null>(null);
+  // Single Source of Truth trong Global Context State + sessionStorage (KHÔNG dùng onSnapshot liên tục)
+  const [user, setUserState] = useState<UserProfile | null>(null);
   const [loading, setLoading] = useState(true);
   const [isMounted, setIsMounted] = useState(false);
+  const userRef = useRef<UserProfile | null>(null);
 
-  // Hàm refreshUserData: Đồng bộ lại dữ liệu thật từ Firestore (luôn kiểm tra theo email trước qua syncUserProfile)
+  const setUser: React.Dispatch<React.SetStateAction<UserProfile | null>> = useCallback(
+    (action) => {
+      setUserState((prev) => {
+        const next = typeof action === 'function' ? action(prev) : action;
+        userRef.current = next;
+        const fbUid = auth.currentUser?.uid;
+        if (next && next.isLoggedIn && fbUid) {
+          writeSessionCachedProfile(fbUid, next);
+        } else if (!next) {
+          clearSessionCachedProfile();
+        }
+        return next;
+      });
+    },
+    []
+  );
+
+  // Đồng bộ dữ liệu mới nhất bằng ĐÚNG 1 lượt getDoc (chỉ gọi khi người dùng nạp xu / mua chương / tặng xu / cập nhật hồ sơ)
   const refreshUserData = useCallback(async (): Promise<UserProfile | null> => {
     const currentUser = auth.currentUser;
     if (!currentUser) return null;
     try {
+      const knownProfile = userRef.current;
+      const targetDocId = knownProfile?.id && knownProfile.id !== 'guest'
+        ? knownProfile.id
+        : currentUser.uid;
+
+      if (knownProfile && knownProfile.isLoggedIn && targetDocId) {
+        const snap = await getDoc(doc(db, 'users', targetDocId));
+        if (snap.exists()) {
+          const updated = mergeDocDataIntoProfile(
+            knownProfile,
+            currentUser,
+            snap.id,
+            (snap.data() || {}) as Record<string, any>
+          );
+          setUser(updated);
+          return updated;
+        }
+      }
+
       let profile = await syncUserProfile(currentUser);
       profile = await applyLegacyRecoveryIfZeroBalance(currentUser, profile);
       const isAdmin = checkIsAdmin(profile.email);
@@ -196,7 +304,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       console.error('Lỗi refreshUserData từ Firestore:', err);
       return null;
     }
-  }, []);
+  }, [setUser]);
 
   useEffect(() => {
     setIsMounted(true);
@@ -206,26 +314,37 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     safeRemoveItem('daotam_direct_user');
     safeRemoveItem('daotam_user_profile');
 
-    let unsubscribeUserDoc: (() => void) | null = null;
-
-    const cleanupUserListener = () => {
-      if (unsubscribeUserDoc) {
-        unsubscribeUserDoc();
-        unsubscribeUserDoc = null;
-      }
-    };
-
-    // Đăng nhập thành công -> Bắt buộc kiểm tra email trên Firestore qua syncUserProfile() trước khi quyết định tạo doc mới
+    // Tải profile đúng 1 lần khi đăng nhập và lưu vào state + sessionStorage (KHÔNG dùng onSnapshot)
     const unsubscribeAuth = onAuthStateChanged(auth, async (fbUser) => {
       if (!isActive) return;
-
-      // Ngắt listener doc user cũ trước khi chuyển tài khoản hoặc đăng xuất
-      cleanupUserListener();
 
       const effectiveFbUser = fbUser || auth.currentUser;
 
       if (!effectiveFbUser) {
-        setUser(null);
+        clearSessionCachedProfile();
+        userRef.current = null;
+        setUserState(null);
+        setLoading(false);
+        return;
+      }
+
+      // Ưu tiên dùng cache trong sessionStorage nếu còn hạn 10 phút (tốn 0 lượt đọc Firestore khi F5)
+      const sessionCached = readSessionCachedProfile(effectiveFbUser.uid);
+      if (sessionCached) {
+        const isAdmin = checkIsAdmin(sessionCached.email || effectiveFbUser.email);
+        const normalizedCached: UserProfile = {
+          ...sessionCached,
+          role: isAdmin
+            ? 'admin'
+            : sessionCached.role === 'admin'
+            ? 'reader'
+            : sessionCached.role,
+        };
+        if (!normalizedCached.isBanned) {
+          clearLocalBanFlags();
+        }
+        userRef.current = normalizedCached;
+        setUserState(normalizedCached);
         setLoading(false);
         return;
       }
@@ -252,87 +371,15 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           }
         }
 
-        // BẮT BUỘC đẩy dữ liệu vào Global State để Header và toàn bộ UI re-render ngay lập tức
-        setUser(profile);
-
-        // Giữ DUY NHẤT 1 onSnapshot trên đúng 1 document user hiện tại để cập nhật số dư Xu / thông báo thời gian thực
-        const targetUserDocId = profile.id || effectiveFbUser.uid;
-        unsubscribeUserDoc = onSnapshot(
-          doc(db, 'users', targetUserDocId),
-          (snap) => {
-            if (!isActive || !snap.exists()) return;
-            const liveData = (snap.data() || {}) as Record<string, any>;
-            const balances = extractXuBalances(liveData);
-            const liveBanned = Boolean(
-              liveData.isBanned === true ||
-              liveData.isLocked === true ||
-              liveData.status === 'banned' ||
-              liveData.status === 'Bị khóa'
-            );
-            const liveEmail = String(liveData.email || effectiveFbUser?.email || profile.email || '');
-            const liveIsAdmin = checkIsAdmin(liveEmail);
-            const liveRole = liveIsAdmin
-              ? 'admin'
-              : liveData.role === 'admin'
-              ? 'reader'
-              : liveData.role || profile.role || 'reader';
-
-            setUser((prev) => {
-              const base = prev || profile;
-              const docNotifs = Array.isArray(liveData.notifications) ? liveData.notifications : [];
-              const mergedNotifs = mergeNotificationsLists(base.notifications || [], docNotifs);
-              const liveUnlocked = extractPurchasedChaptersMap(liveData);
-              const livePurchasedList = extractPurchasedChaptersList(liveData);
-
-              return {
-                ...base,
-                id: snap.id,
-                email: liveEmail || base.email,
-                displayName: String(liveData.displayName || base.displayName || 'Độc Giả'),
-                avatarUrl: String(
-                  (liveData.avatarUrl && String(liveData.avatarUrl).trim()) ||
-                  liveData.photoURL ||
-                  base.avatarUrl ||
-                  ''
-                ),
-                bio: liveData.bio !== undefined ? liveData.bio : base.bio,
-                role: liveRole,
-                isBanned: liveBanned,
-                isLocked: liveBanned,
-                xuBalance: balances.xuBalance,
-                authorEarnedXu: balances.authorEarnedXu,
-                flowerBalance: Math.max(base.flowerBalance || 0, balances.flowerBalance),
-                lastDailyRewardDate: liveData.lastDailyRewardDate ?? base.lastDailyRewardDate,
-                lastDailyRewardTimestamp: liveData.lastDailyRewardTimestamp
-                  ? parseNumericValue(liveData.lastDailyRewardTimestamp)
-                  : base.lastDailyRewardTimestamp,
-                bankInfo: liveData.bankInfo || base.bankInfo,
-                notifications: mergedNotifs,
-                readingHistory: Array.isArray(liveData.readingHistory) ? liveData.readingHistory : base.readingHistory,
-                bookmarks: Array.isArray(liveData.bookmarks) ? liveData.bookmarks : base.bookmarks,
-                purchasedChapters: livePurchasedList.length > 0 ? livePurchasedList : base.purchasedChapters,
-                purchasedStories: Array.isArray(liveData.purchasedStories)
-                  ? liveData.purchasedStories
-                  : (base.purchasedStories || []),
-                unlockedChapters: mergePurchasedChaptersMaps(base.unlockedChapters, liveUnlocked),
-                unlockedFullBooks: Array.isArray(liveData.unlockedFullBooks)
-                  ? liveData.unlockedFullBooks
-                  : base.unlockedFullBooks,
-                purchases: Array.isArray(liveData.purchases) ? liveData.purchases : base.purchases,
-                followers: Array.isArray(liveData.followers) ? liveData.followers : base.followers,
-                followingCreators: Array.isArray(liveData.followingCreators)
-                  ? liveData.followingCreators
-                  : base.followingCreators,
-              };
-            });
-          },
-          (err) => {
-            console.warn('[AuthContext] Lỗi listener số dư Xu user:', err);
-          }
-        );
+        writeSessionCachedProfile(effectiveFbUser.uid, profile);
+        userRef.current = profile;
+        setUserState(profile);
       } catch (err) {
         console.error('Lỗi lấy profile từ Firestore trong onAuthStateChanged:', err);
-        if (isActive) setUser(null);
+        if (isActive) {
+          userRef.current = null;
+          setUserState(null);
+        }
       } finally {
         if (isActive) setLoading(false);
       }
@@ -340,7 +387,6 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
     return () => {
       isActive = false;
-      cleanupUserListener();
       unsubscribeAuth();
     };
   }, []);

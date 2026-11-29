@@ -339,51 +339,76 @@ export async function fetchUnreadMessageCount(userId: string): Promise<number> {
 }
 
 /**
- * Lắng nghe realtime danh sách cuộc hội thoại của một người dùng (giới hạn limit 20)
+ * Tải 1 lần (getDocs) danh sách cuộc hội thoại của một người dùng (giới hạn limit 20, KHÔNG dùng onSnapshot)
  */
-export function subscribeToUserConversations(
-  userId: string,
-  callback: (conversations: Conversation[]) => void
-): Unsubscribe {
+export async function fetchUserConversationsOnce(userId: string): Promise<Conversation[]> {
   if (!userId || userId === 'guest') {
-    callback([]);
-    return () => {};
+    return [];
   }
 
-  const convCol = collection(db, 'conversations');
-  const q = query(convCol, where('participants', 'array-contains', userId), limit(20));
-
-  return onSnapshot(
-    q,
-    (snapshot) => {
-      const items: Conversation[] = [];
-      (snapshot?.docs || []).forEach((docSnap) => {
-        const d = docSnap.data() || {};
-        items.push({
-          id: docSnap.id,
-          participants: Array.isArray(d.participants) ? d.participants : [],
-          participantDetails: d.participantDetails || {},
-          lastMessage: d.lastMessage || '',
-          lastSenderId: d.lastSenderId || '',
-          lastSenderName: d.lastSenderName || '',
-          isRead: d.isRead ?? true,
-          updatedAt: d.updatedAt || 0,
-          createdAt: d.createdAt || 0,
-        });
+  try {
+    const convCol = collection(db, 'conversations');
+    const q = query(convCol, where('participants', 'array-contains', userId), limit(20));
+    const snapshot = await getDocs(q);
+    const items: Conversation[] = [];
+    (snapshot?.docs || []).forEach((docSnap) => {
+      const d = docSnap.data() || {};
+      items.push({
+        id: docSnap.id,
+        participants: Array.isArray(d.participants) ? d.participants : [],
+        participantDetails: d.participantDetails || {},
+        lastMessage: d.lastMessage || '',
+        lastSenderId: d.lastSenderId || '',
+        lastSenderName: d.lastSenderName || '',
+        isRead: d.isRead ?? true,
+        updatedAt: d.updatedAt || 0,
+        createdAt: d.createdAt || 0,
       });
-      // Sắp xếp cuộc trò chuyện có tin nhắn mới nhất lên đầu
-      items.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
-      callback(items);
-    },
-    (error) => {
-      console.warn('[Chat] Lỗi khi nạp danh sách cuộc hội thoại:', error);
-      callback([]);
-    }
-  );
+    });
+    items.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+    return items;
+  } catch (error) {
+    console.warn('[Chat] Lỗi khi tải danh sách cuộc hội thoại:', error);
+    return [];
+  }
 }
 
 /**
- * Lắng nghe realtime tin nhắn mới nhất của một cuộc hội thoại cụ thể (giới hạn limit 30)
+ * Tải 1 lần (getDocs) tối đa 30 tin nhắn mới nhất của một cuộc hội thoại (dùng cho Admin xem tin nhắn không cần onSnapshot)
+ */
+export async function fetchConversationMessagesOnce(
+  conversationId: string
+): Promise<ChatMessage[]> {
+  if (!conversationId) return [];
+
+  try {
+    const messagesCol = collection(db, 'conversations', conversationId, 'messages');
+    const q = query(messagesCol, orderBy('createdAt', 'desc'), limit(30));
+    const snapshot = await getDocs(q);
+    const msgs: ChatMessage[] = [];
+    (snapshot?.docs || []).forEach((docSnap) => {
+      const d = docSnap.data() || {};
+      msgs.push({
+        id: docSnap.id,
+        conversationId,
+        senderId: d.senderId || '',
+        senderName: d.senderName || 'Người gửi',
+        senderAvatar: d.senderAvatar || '',
+        senderRole: d.senderRole || 'reader',
+        text: d.text || '',
+        createdAt: d.createdAt || Date.now(),
+        isRead: d.isRead,
+      });
+    });
+    return msgs.reverse();
+  } catch (error) {
+    console.warn('[Chat] Lỗi khi tải tin nhắn hội thoại:', error);
+    return [];
+  }
+}
+
+/**
+ * Lắng nghe realtime tin nhắn mới nhất CHỈ khi người dùng thực sự mở khung Live Chat (giới hạn limit 30)
  */
 export function subscribeToConversationMessages(
   conversationId: string,
@@ -426,48 +451,42 @@ export function subscribeToConversationMessages(
 
 /**
  * Dành riêng cho 2 Quản trị viên tàng hình: hoaamcac@gmail.com & meoyeutien22@gmail.com
- * Lắng nghe các cuộc trò chuyện mới nhất trên hệ thống để giám sát nội dung (giới hạn limit 30)
+ * Tải 1 lần bằng getDocs (giới hạn limit 30, KHÔNG dùng onSnapshot để tiết kiệm Quota Firestore)
  */
-export function subscribeToAllConversationsForAdmin(
-  adminEmail: string | null | undefined,
-  callback: (conversations: Conversation[]) => void
-): Unsubscribe {
+export async function fetchAllConversationsForAdmin(
+  adminEmail: string | null | undefined
+): Promise<Conversation[]> {
   if (!checkIsAdmin(adminEmail)) {
     console.warn('[Stealth Admin] Từ chối: Email không nằm trong danh sách Quản trị viên chính thức.');
-    callback([]);
-    return () => {};
+    return [];
   }
 
-  const convCol = query(
-    collection(db, 'conversations'),
-    orderBy('updatedAt', 'desc'),
-    limit(30)
-  );
-
-  return onSnapshot(
-    convCol,
-    (snapshot) => {
-      const items: Conversation[] = [];
-      (snapshot?.docs || []).forEach((docSnap) => {
-        const d = docSnap.data() || {};
-        items.push({
-          id: docSnap.id,
-          participants: Array.isArray(d.participants) ? d.participants : [],
-          participantDetails: d.participantDetails || {},
-          lastMessage: d.lastMessage || '',
-          lastSenderId: d.lastSenderId || '',
-          lastSenderName: d.lastSenderName || '',
-          isRead: d.isRead ?? true,
-          updatedAt: d.updatedAt || 0,
-          createdAt: d.createdAt || 0,
-        });
+  try {
+    const convCol = query(
+      collection(db, 'conversations'),
+      orderBy('updatedAt', 'desc'),
+      limit(30)
+    );
+    const snapshot = await getDocs(convCol);
+    const items: Conversation[] = [];
+    (snapshot?.docs || []).forEach((docSnap) => {
+      const d = docSnap.data() || {};
+      items.push({
+        id: docSnap.id,
+        participants: Array.isArray(d.participants) ? d.participants : [],
+        participantDetails: d.participantDetails || {},
+        lastMessage: d.lastMessage || '',
+        lastSenderId: d.lastSenderId || '',
+        lastSenderName: d.lastSenderName || '',
+        isRead: d.isRead ?? true,
+        updatedAt: d.updatedAt || 0,
+        createdAt: d.createdAt || 0,
       });
-      items.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
-      callback(items);
-    },
-    (error) => {
-      console.warn('[Stealth Admin] Lỗi khi nạp hội thoại giám sát:', error);
-      callback([]);
-    }
-  );
+    });
+    items.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+    return items;
+  } catch (error) {
+    console.warn('[Stealth Admin] Lỗi khi tải hội thoại giám sát:', error);
+    return [];
+  }
 }

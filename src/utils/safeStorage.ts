@@ -19,9 +19,9 @@ export const NOVELS_CACHE_SCHEMA_VERSION = 'v2';
 export const TOP10_DAILY_HOT_CACHE_KEY = 'dao_tam_top10_daily_hot';
 export const TOP10_DAILY_HOT_CACHE_TS_KEY = 'dao_tam_top10_daily_hot_cached_at';
 export const GENRES_CACHE_TS_KEY = 'dao_tam_genres_cached_at';
-export const NOVELS_CACHE_TTL_MS = 2.5 * 60 * 1000; // 2.5 phút (trong khung 2–3 phút)
-export const TOP10_DAILY_HOT_TTL_MS = 2.5 * 60 * 1000; // 2.5 phút (trong khung 2–3 phút)
-export const MAX_CACHED_CHAPTER_KEYS = 25;
+export const NOVELS_CACHE_TTL_MS = 15 * 60 * 1000; // 15 phút để giảm triệt để Firestore Reads
+export const TOP10_DAILY_HOT_TTL_MS = 15 * 60 * 1000; // 15 phút
+export const MAX_CACHED_CHAPTER_KEYS = 60;
 export const CHAPTER_CACHE_PREFIX = 'chapter_full_v4_';
 export const CHAPTER_CACHE_TS_PREFIX = 'chapter_full_ts_v4_';
 
@@ -547,25 +547,12 @@ export function clearNovelsStorageCache(): void {
 let reloadCacheResetConsumed = false;
 
 /**
- * Tự động xóa cache cũ đúng 1 lần khi người dùng bấm F5 / kéo làm mới trang (navigation type === 'reload')
+ * Giữ nguyên cache còn hạn TTL khi tải lại trang (F5) để tránh đọc lại toàn bộ collection novels trên Firestore.
+ * Cache chỉ được làm mới khi hết hạn 15 phút hoặc khi có thao tác đăng/sửa/xóa truyện.
  */
 export function consumeReloadCacheReset(): void {
   if (reloadCacheResetConsumed || typeof window === 'undefined') return;
   reloadCacheResetConsumed = true;
-  try {
-    let isReload = false;
-    if (typeof performance !== 'undefined') {
-      const entries = performance.getEntriesByType?.('navigation') as PerformanceNavigationTiming[] | undefined;
-      if (entries && entries.length > 0 && entries[0]?.type === 'reload') {
-        isReload = true;
-      } else if ((performance as any).navigation?.type === 1) {
-        isReload = true;
-      }
-    }
-    if (isReload) {
-      clearNovelsStorageCache();
-    }
-  } catch {}
 }
 
 /**

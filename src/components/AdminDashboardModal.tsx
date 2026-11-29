@@ -157,6 +157,13 @@ interface AdminDashboardModalProps {
       isYoutubeVipLocked: boolean;
     }
   ) => void;
+  onTabChange?: (tab: string) => void;
+  serverPendingCounts?: {
+    topups: number;
+    submissions: number;
+    withdrawals: number;
+    reports: number;
+  };
 }
 
 export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
@@ -190,8 +197,20 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
   onBatchChaptersAudioUpdated,
   onNovelMp3CountsSynced,
   onUpdateNovelYoutubeSettings,
+  onTabChange,
+  serverPendingCounts,
 }) => {
   const [activeTab, setActiveTab] = useState<'requests' | 'submissions' | 'payouts' | 'reports' | 'novels' | 'batch' | 'comments' | 'tools' | 'users' | 'support_chat' | 'global_banner'>('requests');
+  const visitedTabsRef = useRef<Set<string>>(new Set());
+
+  // Lazy Load theo đúng Tab Admin đang bấm xem (không tải sẵn dữ liệu của các tab khác)
+  useEffect(() => {
+    if (!isOpen) return;
+    visitedTabsRef.current.add(activeTab);
+    if (onTabChange) {
+      onTabChange(activeTab);
+    }
+  }, [isOpen, activeTab, onTabChange]);
   const [mp3ManagingNovel, setMp3ManagingNovel] = useState<Novel | null>(null);
   const [youtubeManagingNovel, setYoutubeManagingNovel] = useState<Novel | null>(null);
   const [youtubeEpisodesDraft, setYoutubeEpisodesDraft] = useState<YouTubeEpisodeDraft[]>([]);
@@ -414,29 +433,19 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
     }
   }, [isOpen, activeTab]);
 
-  // Theo dõi ô tìm kiếm: Server-Side Prefix Query (limit 20) & tự động reset về phân trang gốc (startAfter, limit 25) khi xóa trắng
+  // Chỉ tự reset về trang 0 khi xóa trắng ô tìm kiếm (KHÔNG gọi truy vấn Firestore theo từng phím gõ; bấm Enter hoặc nút Tìm để truy vấn)
   useEffect(() => {
     if (!isOpen || activeTab !== 'users') return;
     const trimmed = userSearchTerm.trim();
 
-    if (!trimmed) {
-      if (wasSearchingUsersRef.current) {
-        wasSearchingUsersRef.current = false;
-        setIsSearchingUsersServer(false);
-        setUserCursors([null]);
-        setNextCursor(null);
-        setCurrentPageIndex(0);
-        loadUsersPage(0, null);
-      }
-      return;
+    if (!trimmed && wasSearchingUsersRef.current) {
+      wasSearchingUsersRef.current = false;
+      setIsSearchingUsersServer(false);
+      setUserCursors([null]);
+      setNextCursor(null);
+      setCurrentPageIndex(0);
+      loadUsersPage(0, null);
     }
-
-    wasSearchingUsersRef.current = true;
-    const timer = setTimeout(() => {
-      runServerUserSearch(trimmed);
-    }, 350);
-
-    return () => clearTimeout(timer);
   }, [userSearchTerm, isOpen, activeTab]);
 
   const handleNextUserPage = () => {
@@ -1044,8 +1053,15 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
   const displayedSubmissions = submissionFilterStatus === 'pending' ? pendingSubmissions : processedSubmissions;
   const pendingTopUpCount =
     (monthlyTopUpCache[currentVnMonthKey] || safeTopUpRequests).filter((r) => r.status === 'pending')?.length || 0;
-  const pendingWithdrawalCount = safeWithdrawalRequests.filter((w) => w.status === 'pending')?.length || 0;
-  const pendingReportsCount = safeNovelReports.filter((r) => r.status === 'pending')?.length || 0;
+  const pendingSubmissionsBadgeCount = visitedTabsRef.current.has('submissions')
+    ? pendingSubmissions.length
+    : Math.max(pendingSubmissions.length, serverPendingCounts?.submissions || 0);
+  const pendingWithdrawalCount = visitedTabsRef.current.has('payouts')
+    ? safeWithdrawalRequests.filter((w) => w.status === 'pending')?.length || 0
+    : Math.max(safeWithdrawalRequests.filter((w) => w.status === 'pending')?.length || 0, serverPendingCounts?.withdrawals || 0);
+  const pendingReportsCount = visitedTabsRef.current.has('reports')
+    ? safeNovelReports.filter((r) => r.status === 'pending')?.length || 0
+    : Math.max(safeNovelReports.filter((r) => r.status === 'pending')?.length || 0, serverPendingCounts?.reports || 0);
 
   // Tính doanh thu & Xu đã duyệt HÔM NAY từ cache tháng hiện tại (0 Reads phát sinh)
   const vnStartOfDayMs = getVietnamStartOfDayMs();
@@ -1498,9 +1514,9 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
                   <div className="text-[10px] text-slate-400 dark:text-slate-400 group-hover:dark:text-slate-900 font-normal truncate">Bản thảo 5 chương &amp; STK</div>
                 </div>
               </div>
-              {(pendingSubmissions?.length || 0) > 0 && (
+              {pendingSubmissionsBadgeCount > 0 && (
                 <span className="px-2 py-0.5 rounded-full bg-pink-600 text-white text-[10px] font-black shrink-0">
-                  {pendingSubmissions?.length || 0}
+                  {pendingSubmissionsBadgeCount}
                 </span>
               )}
             </button>
@@ -3848,24 +3864,46 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
                       <span>Tài khoản bị khóa: {totalLockedUsersCount}</span>
                     </button>
 
-                    {/* Ô tìm kiếm trực tiếp trên máy chủ Firestore theo tiền tố Email (limit 20) */}
-                    <div className="relative">
-                      <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
-                      <input
-                        type="text"
-                        placeholder="Tìm theo tiền tố Email (toàn DB, max 20)..."
-                        value={userSearchTerm}
-                        onChange={(e) => setUserSearchTerm(e.target.value)}
-                        className="pl-9 pr-8 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs text-slate-800 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-pink-500 min-w-[230px]"
-                      />
-                      {userSearchTerm && (
+                    {/* Ô tìm kiếm người dùng (nhấn Enter hoặc nút Tìm để truy vấn, không gọi Firebase theo từng phím gõ) */}
+                    <div className="relative flex items-center gap-1.5">
+                      <div className="relative">
+                        <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+                        <input
+                          type="text"
+                          placeholder="Nhập tiền tố Email rồi nhấn Enter..."
+                          value={userSearchTerm}
+                          onChange={(e) => setUserSearchTerm(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' && userSearchTerm.trim()) {
+                              e.preventDefault();
+                              wasSearchingUsersRef.current = true;
+                              runServerUserSearch(userSearchTerm);
+                            }
+                          }}
+                          className="pl-9 pr-8 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs text-slate-800 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-pink-500 min-w-[230px]"
+                        />
+                        {userSearchTerm && (
+                          <button
+                            type="button"
+                            onClick={() => setUserSearchTerm('')}
+                            className="absolute right-2 top-1/2 -translate-y-1/2 p-0.5 rounded text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+                            title="Xóa tìm kiếm & về phân trang gốc"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
+                      {userSearchTerm.trim() && (
                         <button
                           type="button"
-                          onClick={() => setUserSearchTerm('')}
-                          className="absolute right-2 top-1/2 -translate-y-1/2 p-0.5 rounded text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
-                          title="Xóa tìm kiếm & về phân trang gốc"
+                          disabled={isLoadingUsers}
+                          onClick={() => {
+                            wasSearchingUsersRef.current = true;
+                            runServerUserSearch(userSearchTerm);
+                          }}
+                          className="px-3 py-1.5 rounded-xl bg-pink-600 hover:bg-pink-500 text-white text-xs font-bold transition cursor-pointer disabled:opacity-50"
                         >
-                          <X className="w-3.5 h-3.5" />
+                          Tìm
                         </button>
                       )}
                     </div>
@@ -3894,6 +3932,7 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
                       type="button"
                       onClick={() => {
                         if (userSearchTerm.trim()) {
+                          wasSearchingUsersRef.current = true;
                           runServerUserSearch(userSearchTerm);
                         } else {
                           loadUsersPage(0, null);

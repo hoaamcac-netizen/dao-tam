@@ -25,7 +25,10 @@ import {
   getChapterPublishAt,
 } from '../utils/rulesAndVoices';
 import { safeGetItem, safeSetItem, safeJsonParse } from '../utils/safeStorage';
-import { fetchFullChapterContent } from '../firebase/services';
+import {
+  fetchFullChapterContent,
+  scheduleReadingHistorySyncToFirestore,
+} from '../firebase/services';
 import { useAuth } from './AuthContext';
 
 const CHUNK_MIN_LEN = DEFAULT_CHUNK_MIN_LENGTH;
@@ -494,9 +497,19 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         const prevFiltered = (prev.readingHistory || []).filter(
           (item) => item.novelId !== novel.id
         );
+        const nextHistory = [progressEntry, ...prevFiltered].slice(0, 50);
+        // Lưu vị trí nghe tức thì trong localStorage; chỉ đồng bộ Firebase với debounce 12s khi chuyển sang CHƯƠNG MỚI
+        if (prev.isLoggedIn && prev.id && prev.id !== 'guest') {
+          scheduleReadingHistorySyncToFirestore(
+            prev.id,
+            nextHistory,
+            `${novel.id}::${chapter.number}`,
+            12000
+          );
+        }
         return {
           ...prev,
-          readingHistory: [progressEntry, ...prevFiltered].slice(0, 50),
+          readingHistory: nextHistory,
         };
       });
     },

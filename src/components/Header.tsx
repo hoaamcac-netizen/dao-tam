@@ -26,8 +26,7 @@ import { UserProfile, MainCategory, UserRole, GenreItem, AppNotification, Novel 
 import { DaoTamLogo } from './DaoTamLogo';
 import { UserDropdown } from './UserDropdown';
 import { INITIAL_HOT_GENRES } from '../data/genres';
-import { collection, query, where, getDocs, limit } from 'firebase/firestore';
-import { db, auth, checkIsAdmin } from '../firebase/config';
+import { checkIsAdmin } from '../firebase/config';
 import { PWAHeaderInstallButton } from './PWAInstallPrompt';
 import { FilterMenu } from './FilterMenu';
 import type { CategoryFilterId } from '../data/genreConfig';
@@ -158,64 +157,8 @@ export const Header: React.FC<HeaderProps> = ({
   const isAdmin = isStrictAdmin;
   const isAuthor = user?.role === 'author';
 
-  const [alertCounts, setAlertCounts] = useState({
-    topUp: 0,
-    submissions: 0,
-    withdrawals: 0,
-    reports: 0,
-    chats: 0,
-  });
-
-  // Chỉ khi người dùng LÀ ADMIN (checkIsAdmin === true) mới đọc 1 lần bằng getDocs (không dùng onSnapshot toàn cục)
-  useEffect(() => {
-    if (!isStrictAdmin || !auth.currentUser) {
-      setAlertCounts({
-        topUp: 0,
-        submissions: 0,
-        withdrawals: 0,
-        reports: 0,
-        chats: 0,
-      });
-      return;
-    }
-
-    let isActive = true;
-    const loadAdminAlertCounts = async () => {
-      try {
-        const [topUpSnap, subSnap, withdrawSnap, reportSnap, chatSnap] = await Promise.all([
-          getDocs(query(collection(db, 'topup_requests'), where('status', '==', 'pending'), limit(20))),
-          getDocs(query(collection(db, 'novel_submissions'), where('status', '==', 'pending'), limit(20))),
-          getDocs(query(collection(db, 'withdrawal_requests'), where('status', '==', 'pending'), limit(20))),
-          getDocs(query(collection(db, 'novel_reports'), where('status', '==', 'pending'), limit(20))),
-          getDocs(query(collection(db, 'support_chats'), where('unreadCount', '>', 0), limit(20))),
-        ]);
-        if (!isActive) return;
-        setAlertCounts({
-          topUp: topUpSnap.size,
-          submissions: subSnap.size,
-          withdrawals: withdrawSnap.size,
-          reports: reportSnap.size,
-          chats: chatSnap.size,
-        });
-      } catch (err) {
-        console.warn('[Header] Lỗi tải số lượng thông báo Admin:', err);
-      }
-    };
-
-    loadAdminAlertCounts();
-
-    return () => {
-      isActive = false;
-    };
-  }, [isStrictAdmin, user?.id, user?.email, pendingCount]);
-
-  const totalAlerts = isStrictAdmin
-    ? alertCounts.topUp +
-      alertCounts.submissions +
-      alertCounts.withdrawals +
-      alertCounts.reports +
-      alertCounts.chats
-    : pendingCount;
+  // Tối ưu 0 Reads tại Header: sử dụng trực tiếp pendingCount truyền từ App (không gọi lặp 5 truy vấn getDocs ở Header)
+  const totalAlerts = pendingCount;
   const alertBadgeLabel = totalAlerts > 99 ? '99+' : String(totalAlerts);
 
   // Instant live search matches (strictly title and author, accent-insensitive)
