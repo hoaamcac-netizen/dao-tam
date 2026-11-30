@@ -3528,7 +3528,8 @@ function DaoTamApp() {
       updatedNovel.author ||
       'Người đăng truyện';
 
-    const isAdminActor = checkIsAdmin(activeUser?.email) || checkIsAdmin(fbEmail);
+    const isAdminActor =
+      activeUser?.role === 'admin' || checkIsAdmin(activeUser?.email) || checkIsAdmin(fbEmail);
     const isCurrentOwner = doesNovelBelongToUser(
       updatedNovel,
       activeUser,
@@ -3575,8 +3576,21 @@ function DaoTamApp() {
       ? currentAccountName
       : existingOwnerName || currentAccountName;
 
+    const existingNovelInState = (novels || []).find((n) => n.id === updatedNovel.id);
+    const canPersistYoutubeFields = Boolean(isAdminActor && updatedNovel.isShortStory);
+    const preservedYoutubeFields = !canPersistYoutubeFields && existingNovelInState
+      ? {
+          youtubeEpisodes: existingNovelInState.youtubeEpisodes,
+          youtubeVideoId: existingNovelInState.youtubeVideoId,
+          youtubeUrl: existingNovelInState.youtubeUrl,
+          youtubeLink: existingNovelInState.youtubeLink,
+          isYoutubeVipLocked: existingNovelInState.isYoutubeVipLocked,
+        }
+      : {};
+
     const sanitizedNovel: Novel = {
       ...updatedNovel,
+      ...preservedYoutubeFields,
       uploaderId: finalUploaderId,
       uploaderEmail: finalUploaderEmail,
       uploaderName: finalUploaderName,
@@ -3593,7 +3607,10 @@ function DaoTamApp() {
       setSelectedNovel(sanitizedNovel);
     }
     try {
-      await saveNovelToFirestore(sanitizedNovel, { syncChapters: false });
+      await saveNovelToFirestore(sanitizedNovel, {
+        syncChapters: false,
+        preserveYoutubeFields: !canPersistYoutubeFields,
+      });
       invalidateUserOwnedNovelsCache();
       clearNovelsStorageCache();
       showGlobalBanner(`Đã lưu thay đổi cho bộ truyện "${sanitizedNovel.title}" thành công!`, 'success');
@@ -4822,7 +4839,7 @@ function DaoTamApp() {
           <EditNovelModal
             isOpen={true}
             isPageView={true}
-            isAdmin={checkIsAdmin(activeUser.email)}
+            isAdmin={activeUser?.role === 'admin' || checkIsAdmin(activeUser?.email)}
             onClose={() => {
               if (editingNovel) {
                 navigate(`/truyen/${editingNovel.slug || editingNovel.id}`);
@@ -5353,7 +5370,7 @@ function DaoTamApp() {
         <EditNovelModal
           isOpen={isEditNovelOpen}
           isPageView={false}
-          isAdmin={checkIsAdmin(activeUser.email)}
+          isAdmin={activeUser?.role === 'admin' || checkIsAdmin(activeUser?.email)}
           onClose={() => {
             setIsEditNovelOpen(false);
             setEditingNovel(null);

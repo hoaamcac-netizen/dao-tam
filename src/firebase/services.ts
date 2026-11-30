@@ -4447,7 +4447,11 @@ async function pruneRemovedSubcollectionChapters(
  */
 export async function saveNovelToFirestore(
   novel: Novel,
-  options?: { syncChapters?: boolean; onProgress?: (saved: number, total: number) => void }
+  options?: {
+    syncChapters?: boolean;
+    preserveYoutubeFields?: boolean;
+    onProgress?: (saved: number, total: number) => void;
+  }
 ): Promise<void> {
   const chapters = filterOutDummyChapters(Array.isArray(novel.chapters) ? novel.chapters : []) || [];
   const maxNumberInChaps = chapters.reduce((max, c) => Math.max(max, Number(c.number) || 0), 0);
@@ -4487,23 +4491,36 @@ export async function saveNovelToFirestore(
     hasFemaleAudio: audioFlags.hasFemaleAudio,
     mp3NamMinhCount: audioFlags.mp3NamMinhCount,
     mp3HangNgaCount: audioFlags.mp3HangNgaCount,
-    youtubeEpisodes: Array.isArray(novel.youtubeEpisodes)
-      ? novel.youtubeEpisodes
-          .filter((ep) => ep && typeof ep.url === 'string' && ep.url.trim())
-          .map((ep, idx) => ({
-            title: typeof ep.title === 'string' && ep.title.trim() ? ep.title.trim() : `Tập ${idx + 1}`,
-            url: ep.url.trim(),
-          }))
-      : [],
-    youtubeVideoId:
-      typeof novel.youtubeVideoId === 'string' ? novel.youtubeVideoId.trim() : '',
-    youtubeUrl:
-      typeof novel.youtubeUrl === 'string' ? novel.youtubeUrl.trim() : '',
-    youtubeLink:
-      typeof novel.youtubeLink === 'string' ? novel.youtubeLink.trim() : '',
-    isYoutubeVipLocked: Boolean(novel.isYoutubeVipLocked),
+    ...(options?.preserveYoutubeFields
+      ? {}
+      : {
+          youtubeEpisodes: Array.isArray(novel.youtubeEpisodes)
+            ? novel.youtubeEpisodes
+                .filter((ep) => ep && typeof ep.url === 'string' && ep.url.trim())
+                .map((ep, idx) => ({
+                  title:
+                    typeof ep.title === 'string' && ep.title.trim() ? ep.title.trim() : `Tập ${idx + 1}`,
+                  url: ep.url.trim(),
+                }))
+            : [],
+          youtubeVideoId:
+            typeof novel.youtubeVideoId === 'string' ? novel.youtubeVideoId.trim() : '',
+          youtubeUrl:
+            typeof novel.youtubeUrl === 'string' ? novel.youtubeUrl.trim() : '',
+          youtubeLink:
+            typeof novel.youtubeLink === 'string' ? novel.youtubeLink.trim() : '',
+          isYoutubeVipLocked: Boolean(novel.isYoutubeVipLocked),
+        }),
     latestPublishAt,
   };
+
+  if (options?.preserveYoutubeFields) {
+    delete payloadData.youtubeEpisodes;
+    delete payloadData.youtubeVideoId;
+    delete payloadData.youtubeUrl;
+    delete payloadData.youtubeLink;
+    delete payloadData.isYoutubeVipLocked;
+  }
 
   const payload = cleanUndefinedFields(payloadData);
   const validChapterNumbers = new Set<number>((chapters || []).map((c) => Number(c.number)));

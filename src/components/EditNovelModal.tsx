@@ -632,15 +632,25 @@ export const EditNovelModal: React.FC<EditNovelModalProps> = ({
       return;
     }
 
-    const ytValidation = validateAndSerializeYouTubeEpisodes(youtubeEpisodesDraft);
-    if (ytValidation.error) {
-      setSaveErrorMsg(ytValidation.error);
-      return;
+    const canEditYoutube = Boolean(isAdmin && isShortStory);
+    let finalYoutubeEpisodes = novel.youtubeEpisodes;
+    let finalYoutubeVideoId = novel.youtubeVideoId;
+    let finalYoutubeUrl = novel.youtubeUrl;
+    let finalYoutubeLink = novel.youtubeLink;
+    let finalIsYoutubeVipLocked = novel.isYoutubeVipLocked;
+
+    if (canEditYoutube) {
+      const ytValidation = validateAndSerializeYouTubeEpisodes(youtubeEpisodesDraft);
+      if (ytValidation.error) {
+        setSaveErrorMsg(ytValidation.error);
+        return;
+      }
+      finalYoutubeEpisodes = ytValidation.episodes;
+      finalYoutubeVideoId = ytValidation.firstVideoId;
+      finalYoutubeUrl = finalYoutubeEpisodes[0]?.url || '';
+      finalYoutubeLink = finalYoutubeUrl;
+      finalIsYoutubeVipLocked = finalYoutubeEpisodes.length > 0 ? isYoutubeVipLocked : false;
     }
-    const finalYoutubeEpisodes = ytValidation.episodes;
-    const finalYoutubeVideoId = ytValidation.firstVideoId;
-    const finalYoutubeUrl = finalYoutubeEpisodes[0]?.url || '';
-    const hasAnyYoutube = finalYoutubeEpisodes.length > 0;
 
     const publisherRoles: StoryRole[] = [];
     if (isAuthorRole) publisherRoles.push('author');
@@ -680,11 +690,15 @@ export const EditNovelModal: React.FC<EditNovelModalProps> = ({
       publisherRoles,
       isExclusive,
       isShortStory,
-      youtubeEpisodes: finalYoutubeEpisodes,
-      youtubeVideoId: finalYoutubeVideoId,
-      youtubeUrl: finalYoutubeUrl,
-      youtubeLink: finalYoutubeUrl,
-      isYoutubeVipLocked: hasAnyYoutube ? isYoutubeVipLocked : false,
+      ...(canEditYoutube
+        ? {
+            youtubeEpisodes: finalYoutubeEpisodes,
+            youtubeVideoId: finalYoutubeVideoId,
+            youtubeUrl: finalYoutubeUrl,
+            youtubeLink: finalYoutubeLink,
+            isYoutubeVipLocked: finalIsYoutubeVipLocked,
+          }
+        : {}),
       mainCategory,
       isOriginal: mainCategory === 'truyen-sang-tac',
       status,
@@ -1026,12 +1040,15 @@ export const EditNovelModal: React.FC<EditNovelModalProps> = ({
                   </div>
                 </div>
 
-                <YouTubeEpisodesEditor
-                  episodes={youtubeEpisodesDraft}
-                  onChange={setYoutubeEpisodesDraft}
-                  isYoutubeVipLocked={isYoutubeVipLocked}
-                  onChangeVipLocked={setIsYoutubeVipLocked}
-                />
+                {/* CHỈ hiển thị khung Audio / Video YouTube khi ĐỒNG THỜI là Admin VÀ công tắc Truyện Ngắn đang BẬT */}
+                {isAdmin && isShortStory && (
+                  <YouTubeEpisodesEditor
+                    episodes={youtubeEpisodesDraft}
+                    onChange={setYoutubeEpisodesDraft}
+                    isYoutubeVipLocked={isYoutubeVipLocked}
+                    onChangeVipLocked={setIsYoutubeVipLocked}
+                  />
+                )}
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                   <div>

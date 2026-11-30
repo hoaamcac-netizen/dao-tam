@@ -338,15 +338,23 @@ export const SubmitNovelModal: React.FC<SubmitNovelModalProps> = ({
 
     const finalCover = coverImage || coverUrlInput.trim() || 'https://images.unsplash.com/photo-1544716278-ca5e3f4abd8c?auto=format&fit=crop&w=600&q=80';
 
-    const ytValidation = validateAndSerializeYouTubeEpisodes(youtubeEpisodesDraft);
-    if (ytValidation.error) {
-      setSubmitError(ytValidation.error);
-      return;
+    const canEditYoutube = Boolean(isAdmin && isShortStory);
+    let finalYoutubeEpisodes: YouTubeEpisode[] = [];
+    let finalYoutubeVideoId = '';
+    let finalYoutubeUrl = '';
+    let hasAnyYoutube = false;
+
+    if (canEditYoutube) {
+      const ytValidation = validateAndSerializeYouTubeEpisodes(youtubeEpisodesDraft);
+      if (ytValidation.error) {
+        setSubmitError(ytValidation.error);
+        return;
+      }
+      finalYoutubeEpisodes = ytValidation.episodes;
+      finalYoutubeVideoId = ytValidation.firstVideoId;
+      finalYoutubeUrl = finalYoutubeEpisodes[0]?.url || '';
+      hasAnyYoutube = finalYoutubeEpisodes.length > 0;
     }
-    const finalYoutubeEpisodes = ytValidation.episodes;
-    const finalYoutubeVideoId = ytValidation.firstVideoId;
-    const finalYoutubeUrl = finalYoutubeEpisodes[0]?.url || '';
-    const hasAnyYoutube = finalYoutubeEpisodes.length > 0;
 
     let scheduledTimestamp: number | undefined = undefined;
     if (scheduledPublishAt) {
@@ -394,10 +402,14 @@ export const SubmitNovelModal: React.FC<SubmitNovelModalProps> = ({
         mainCategory,
         isOriginal,
         isShortStory,
-        youtubeEpisodes: finalYoutubeEpisodes,
-        youtubeVideoId: finalYoutubeVideoId,
-        youtubeUrl: finalYoutubeUrl,
-        isYoutubeVipLocked: hasAnyYoutube ? isYoutubeVipLocked : false,
+        ...(canEditYoutube
+          ? {
+              youtubeEpisodes: finalYoutubeEpisodes,
+              youtubeVideoId: finalYoutubeVideoId,
+              youtubeUrl: finalYoutubeUrl,
+              isYoutubeVipLocked: hasAnyYoutube ? isYoutubeVipLocked : false,
+            }
+          : {}),
         isSensitive,
         status: isCompleted ? 'Hoàn thành' : 'Đang ra',
         publishStatus: 'published',
@@ -453,10 +465,14 @@ export const SubmitNovelModal: React.FC<SubmitNovelModalProps> = ({
           totalExpectedChapters: 100,
           isOriginal,
           isShortStory,
-          youtubeEpisodes: finalYoutubeEpisodes,
-          youtubeVideoId: finalYoutubeVideoId,
-          youtubeUrl: finalYoutubeUrl,
-          isYoutubeVipLocked: hasAnyYoutube ? isYoutubeVipLocked : false,
+          ...(canEditYoutube
+            ? {
+                youtubeEpisodes: finalYoutubeEpisodes,
+                youtubeVideoId: finalYoutubeVideoId,
+                youtubeUrl: finalYoutubeUrl,
+                isYoutubeVipLocked: hasAnyYoutube ? isYoutubeVipLocked : false,
+              }
+            : {}),
           uploaderId: resolvedUid,
           uploaderName: accountDisplayName,
           uploaderEmail: resolvedEmail,
@@ -777,13 +793,15 @@ export const SubmitNovelModal: React.FC<SubmitNovelModalProps> = ({
                 </label>
               </div>
 
-              {/* Audio / Video YouTube nhiều tập (luôn khả dụng cho Admin & Tác giả) */}
-              <YouTubeEpisodesEditor
-                episodes={youtubeEpisodesDraft}
-                onChange={setYoutubeEpisodesDraft}
-                isYoutubeVipLocked={isYoutubeVipLocked}
-                onChangeVipLocked={setIsYoutubeVipLocked}
-              />
+              {/* Audio / Video YouTube nhiều tập — CHỈ hiển thị khi ĐỒNG THỜI là Admin VÀ công tắc Truyện Ngắn đang BẬT */}
+              {isAdmin && isShortStory && (
+                <YouTubeEpisodesEditor
+                  episodes={youtubeEpisodesDraft}
+                  onChange={setYoutubeEpisodesDraft}
+                  isYoutubeVipLocked={isYoutubeVipLocked}
+                  onChangeVipLocked={setIsYoutubeVipLocked}
+                />
+              )}
 
               {/* Mô tả truyện */}
               <div>
