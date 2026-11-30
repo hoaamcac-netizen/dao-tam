@@ -489,7 +489,7 @@ export const AuthorShowcaseModal: React.FC<AuthorShowcaseModalProps> = ({
                                   onClose();
                                   onOpenEditNovel(novel);
                                 }}
-                                className="px-2.5 py-1 rounded-lg text-xs font-semibold bg-amber-50 text-amber-700 hover:bg-amber-600 hover:text-white dark:bg-amber-900/40 dark:text-amber-300 dark:hover:bg-amber-600 dark:hover:text-white border border-amber-200 dark:border-amber-700/50 transition-colors cursor-pointer flex items-center gap-1"
+                                className="light-yellow-notice px-2.5 py-1 rounded-lg text-xs font-semibold bg-amber-100 text-amber-900 hover:bg-amber-200 dark:bg-amber-100 dark:text-amber-900 border border-amber-300 transition-colors cursor-pointer flex items-center gap-1"
                                 title="Sửa thông tin, sửa từng chương, xóa từng chương hoặc chọn nhiều chương để xóa"
                               >
                                 <Edit3 className="w-3 h-3" />

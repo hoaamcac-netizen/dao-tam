@@ -4143,7 +4143,7 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
                               roleText === 'Admin'
                                 ? 'bg-purple-100 text-purple-800 dark:bg-purple-900/50 dark:text-purple-300 border border-purple-200 dark:border-purple-700'
                                 : targetUser.role === 'author'
-                                ? 'bg-amber-100 text-amber-800 dark:bg-amber-900/50 dark:text-amber-300 border border-amber-200 dark:border-amber-700'
+                                ? 'light-yellow-notice bg-amber-100 text-amber-900 dark:bg-amber-100 dark:text-amber-900 border border-amber-300'
                                 : (targetUser.role as string) === 'editor'
                                 ? 'bg-blue-100 text-blue-800 dark:bg-blue-900/50 dark:text-blue-300 border border-blue-200 dark:border-blue-700'
                                 : 'bg-amber-500/10 text-amber-500 dark:text-amber-400 border border-amber-400/40 badge-reader-yellow font-extrabold';
@@ -4211,8 +4211,8 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
 
                                 {/* Cột 5: Số Xu hiện tại (đọc 100% từ xuBalance Firestore, fallback 0) */}
                                 <td className="py-3 px-4 text-right">
-                                  <span className="inline-flex items-center justify-end gap-1.5 px-2.5 py-1 rounded-lg bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300 border border-amber-200/80 dark:border-amber-800/70 font-black tabular-nums">
-                                    <Coins className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+                                  <span className="light-yellow-notice inline-flex items-center justify-end gap-1.5 px-2.5 py-1 rounded-lg bg-amber-100 dark:bg-amber-100 text-amber-900 dark:text-amber-900 border border-amber-300 font-black tabular-nums">
+                                    <Coins className="w-3.5 h-3.5 text-amber-900 shrink-0" />
                                     <span>{(targetUser.xuBalance ?? 0).toLocaleString('vi-VN')} Xu</span>
                                   </span>
                                 </td>
@@ -5259,7 +5259,7 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
               </div>
 
               {donateModalError && (
-                <div className="p-2.5 rounded-xl bg-amber-50 dark:bg-amber-950/50 border border-amber-300 dark:border-amber-800 text-amber-900 dark:text-amber-200 text-xs font-semibold">
+                <div className="light-yellow-notice p-2.5 rounded-xl bg-amber-100 dark:bg-amber-100 border border-amber-300 text-amber-900 dark:text-amber-900 text-xs font-semibold">
                   {donateModalError}
                 </div>
               )}
@@ -5380,7 +5380,7 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
               </div>
 
               {grantModalError && (
-                <div className="p-2.5 rounded-xl bg-amber-50 dark:bg-amber-950/50 border border-amber-300 dark:border-amber-800 text-amber-900 dark:text-amber-200 text-xs font-semibold">
+                <div className="light-yellow-notice p-2.5 rounded-xl bg-amber-100 dark:bg-amber-100 border border-amber-300 text-amber-900 dark:text-amber-900 text-xs font-semibold">
                   {grantModalError}
                 </div>
               )}

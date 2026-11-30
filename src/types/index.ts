@@ -23,6 +23,7 @@ export interface Chapter {
   isVip?: boolean; // Rule: >= 51 if total >= 200, >= 31 if total < 200
   priceXu?: number;
   publishAt?: number;
+  publishedAt?: number;
   scheduledPublishAt?: number;
   authorNote?: string;
   isHidden?: boolean; // Ẩn chương khỏi độc giả, chỉ Tác giả và Quản trị viên mới thấy

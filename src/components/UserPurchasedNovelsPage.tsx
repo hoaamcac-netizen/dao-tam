@@ -340,12 +340,12 @@ export const UserPurchasedNovelsPage: React.FC<UserPurchasedNovelsPageProps> = (
       <div className="max-w-7xl mx-auto px-3 sm:px-6 lg:px-8 pt-5 sm:pt-6 space-y-5 sm:space-y-6">
         {/* Banner nhắc đăng nhập khi chưa đăng nhập nhưng đã có truyện lưu cục bộ */}
         {!isLoggedIn && (libraryItems?.length || 0) > 0 && (
-          <div className="bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/70 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-xs">
+          <div className="light-yellow-notice bg-amber-100 dark:bg-amber-100 border border-amber-300 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-xs">
             <div className="flex items-start gap-3">
-              <div className="w-10 h-10 rounded-xl bg-amber-100 dark:bg-amber-900/50 text-amber-600 dark:text-amber-300 flex items-center justify-center shrink-0">
+              <div className="w-10 h-10 rounded-xl bg-amber-200 dark:bg-amber-200 text-amber-900 dark:text-amber-900 flex items-center justify-center shrink-0">
                 <LogIn className="w-5 h-5" />
               </div>
-              <p className="text-xs sm:text-sm font-semibold text-amber-900 dark:text-amber-200 leading-relaxed">
+              <p className="text-xs sm:text-sm font-semibold text-amber-900 dark:text-amber-900 leading-relaxed">
                 Vui lòng đăng nhập tài khoản để đồng bộ lại toàn bộ truyện và chương VIP bạn đã mua.
               </p>
             </div>

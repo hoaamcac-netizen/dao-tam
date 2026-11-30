@@ -1,6 +1,9 @@
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useRef } from 'react';
 import { Novel, Chapter } from '../types';
-import { getLatestChapterNumberFromFirestore } from '../firebase/services';
+import {
+  getLatestChapterNumberFromFirestore,
+  fetchLatestScheduledPublishAtFromFirestore,
+} from '../firebase/services';
 import { safeSetItem, makeChapterCacheKey, makeChapterCacheTsKey } from '../utils/safeStorage';
 import {
   filterOutDummyChapters,
@@ -89,22 +92,29 @@ export const BatchUploadChaptersPage: React.FC<BatchUploadChaptersPageProps> = (
   const [numberingMode, setNumberingMode] = useState<'continue' | 'keep_parsed'>('continue');
   const [customStartNum, setCustomStartNum] = useState<number>(nextStartNumber);
 
+  // Chỉ truy vấn Firestore 1 lần duy nhất khi mở trang hoặc đổi truyện (không phụ thuộc state lịch đăng hay mảng chương)
+  const [remoteMaxPublishAt, setRemoteMaxPublishAt] = useState<number>(0);
+
   useEffect(() => {
     let cancelled = false;
-    getLatestChapterNumberFromFirestore(novel.id).then((topNum) => {
-      if (!cancelled) {
-        if (topNum > 0) {
-          setCustomStartNum(topNum + 1);
-        } else if ((cleanExistingChapters?.length || 0) === 0) {
-          // Truyện mới chưa đăng chương nào luôn bắt đầu bằng số 1
-          setCustomStartNum(1);
-        }
+    Promise.all([
+      getLatestChapterNumberFromFirestore(novel.id).catch(() => 0),
+      fetchLatestScheduledPublishAtFromFirestore(novel.id).catch(() => 0),
+    ]).then(([topNum, latestSchedTs]) => {
+      if (cancelled) return;
+      if (topNum > 0) {
+        setCustomStartNum(topNum + 1);
+      } else if (existingCount === 0) {
+        setCustomStartNum(1);
       }
-    }).catch(() => {});
+      if (latestSchedTs > 0) {
+        setRemoteMaxPublishAt(latestSchedTs);
+      }
+    });
     return () => {
       cancelled = true;
     };
-  }, [novel.id, cleanExistingChapters?.length]);
+  }, [novel.id]);
 
   // VIP Configuration States
   // Option 1: All 0 Xu (Free)
@@ -119,16 +129,24 @@ export const BatchUploadChaptersPage: React.FC<BatchUploadChaptersPageProps> = (
   const [previewChapter, setPreviewChapter] = useState<ParsedChapterItem | null>(null);
   const [parsedPage, setParsedPage] = useState<number>(1);
 
+  // Khóa chống bấm đúp / gửi trùng tuyệt đối bằng useRef
+  const isSubmittingRef = useRef<boolean>(false);
+  useEffect(() => {
+    return () => {
+      isSubmittingRef.current = false;
+    };
+  }, []);
+
   // Status & Feedback
   const [isSaving, setIsSaving] = useState(false);
   const [uploadProgress, setUploadProgress] = useState<{ saved: number; total: number } | null>(null);
   const [copiedTemplate, setCopiedTemplate] = useState(false);
   const [feedbackMsg, setFeedbackMsg] = useState<{ text: string; type: 'success' | 'error' } | null>(null);
 
-  // Cấu hình Lịch đăng chương (Đăng ngay lập tức vs Lên lịch đăng tự động)
+  // Cấu hình Lịch đăng chương (Đăng ngay lập tức vs Lên lịch đăng tự động — hỗ trợ đăng cùng lúc 0p & nhiều chương mỗi đợt)
   const existingMaxPublishAt = useMemo(
-    () => getNovelLatestPublishAt(novel, cleanExistingChapters),
-    [novel, cleanExistingChapters]
+    () => Math.max(getNovelLatestPublishAt(novel, cleanExistingChapters), remoteMaxPublishAt),
+    [novel, cleanExistingChapters, remoteMaxPublishAt]
   );
   const [scheduleMode, setScheduleMode] = useState<'immediate' | 'scheduled'>('immediate');
   const [scheduleStartStr, setScheduleStartStr] = useState<string>(() => {
@@ -136,19 +154,22 @@ export const BatchUploadChaptersPage: React.FC<BatchUploadChaptersPageProps> = (
     return toDatetimeLocalInput(base);
   });
   const [scheduleIntervalMinutes, setScheduleIntervalMinutes] = useState<number>(60);
+  const [chaptersPerBatch, setChaptersPerBatch] = useState<number>(1);
   const [customChapterPublishAt, setCustomChapterPublishAt] = useState<Record<string, number>>({});
 
   useEffect(() => {
+    if (existingMaxPublishAt <= 0) return;
     const minStart = Math.max(Date.now() + 30 * 60_000, existingMaxPublishAt + 60_000);
     setScheduleStartStr((prev) => {
       const parsed = fromDatetimeLocalInput(prev);
-      if (!parsed || (existingMaxPublishAt > 0 && parsed < existingMaxPublishAt + 60_000)) {
+      if (!parsed || parsed < existingMaxPublishAt + 60_000) {
         return toDatetimeLocalInput(minStart);
       }
       return prev;
     });
   }, [existingMaxPublishAt]);
 
+  // Tính toán thuần mốc giờ cho từng chương trực tiếp khi render (tuyệt đối không tạo useEffect gọi lại state hay Firebase)
   const scheduleValidation = useMemo(() => {
     const effectivePublishAtById: Record<string, number | undefined> = {};
     const errorsById: Record<string, string> = {};
@@ -159,18 +180,23 @@ export const BatchUploadChaptersPage: React.FC<BatchUploadChaptersPageProps> = (
     }
 
     const baseStartMs = fromDatetimeLocalInput(scheduleStartStr);
-    const intervalMs = Math.max(1, Number(scheduleIntervalMinutes) || 1) * 60_000;
+    const parsedInterval = Number(scheduleIntervalMinutes);
+    const safeIntervalMinutes = Number.isFinite(parsedInterval) ? Math.max(0, parsedInterval) : 0;
+    const intervalMs = safeIntervalMinutes * 60_000;
+    const safeChaptersPerBatch = Math.max(1, Math.floor(Number(chaptersPerBatch) || 1));
+
     let prevTs: number | undefined = undefined;
     let prevChapNum: number | undefined = undefined;
 
     for (let i = 0; i < (parsedChapters || []).length; i++) {
       const ch = parsedChapters[i];
       const overrideTs = customChapterPublishAt[ch.id];
+      const batchIndex = Math.floor(i / safeChaptersPerBatch);
       const ts =
         typeof overrideTs === 'number' && Number.isFinite(overrideTs) && overrideTs > 0
           ? overrideTs
           : baseStartMs
-          ? baseStartMs + i * intervalMs
+          ? baseStartMs + batchIndex * intervalMs
           : undefined;
       effectivePublishAtById[ch.id] = ts;
 
@@ -179,8 +205,8 @@ export const BatchUploadChaptersPage: React.FC<BatchUploadChaptersPageProps> = (
         errMsg = 'Vui lòng chọn ngày giờ hợp lệ.';
       } else if (existingMaxPublishAt > 0 && ts < existingMaxPublishAt + 60_000) {
         errMsg = `Phải trễ hơn mốc đã hẹn cao nhất hiện có ít nhất 1 phút (${formatScheduleFull(existingMaxPublishAt + 60_000)}).`;
-      } else if (prevTs !== undefined && ts < prevTs + 60_000) {
-        errMsg = `Phải trễ hơn giờ đăng Chương ${prevChapNum} ít nhất 1 phút (${formatScheduleFull(prevTs + 60_000)}).`;
+      } else if (prevTs !== undefined && ts < prevTs) {
+        errMsg = `Không được sớm hơn giờ đăng Chương ${prevChapNum} (${formatScheduleFull(prevTs)}).`;
       }
 
       if (errMsg) {
@@ -201,10 +227,20 @@ export const BatchUploadChaptersPage: React.FC<BatchUploadChaptersPageProps> = (
       errorsById,
       firstError,
     };
-  }, [scheduleMode, scheduleStartStr, scheduleIntervalMinutes, parsedChapters, customChapterPublishAt, existingMaxPublishAt]);
+  }, [
+    scheduleMode,
+    scheduleStartStr,
+    scheduleIntervalMinutes,
+    chaptersPerBatch,
+    parsedChapters,
+    customChapterPublishAt,
+    existingMaxPublishAt,
+  ]);
 
   const handleAutoSortSchedule = () => {
-    const safeInterval = Math.max(1, Number(scheduleIntervalMinutes) || 60);
+    const parsedInterval = Number(scheduleIntervalMinutes);
+    const safeInterval = Number.isFinite(parsedInterval) ? Math.max(0, parsedInterval) : 0;
+    const safePerBatch = Math.max(1, Math.floor(Number(chaptersPerBatch) || 1));
     const parsedStart = fromDatetimeLocalInput(scheduleStartStr);
     const minValidStart = Math.max(Date.now() + 60_000, existingMaxPublishAt + 60_000);
     const safeStart =
@@ -213,9 +249,16 @@ export const BatchUploadChaptersPage: React.FC<BatchUploadChaptersPageProps> = (
         : minValidStart;
     setScheduleStartStr(toDatetimeLocalInput(safeStart));
     setScheduleIntervalMinutes(safeInterval);
+    setChaptersPerBatch(safePerBatch);
     setCustomChapterPublishAt({});
+    const desc =
+      safeInterval === 0
+        ? `đăng cùng lúc vào ${formatScheduleFull(safeStart)}`
+        : safePerBatch > 1
+        ? `bắt đầu từ ${formatScheduleFull(safeStart)} (${safePerBatch} chương/đợt, cách nhau ${safeInterval} phút)`
+        : `bắt đầu từ ${formatScheduleFull(safeStart)} (cách nhau ${safeInterval} phút/chương)`;
     setFeedbackMsg({
-      text: `Đã tự động sắp xếp lại giờ đăng tăng dần bắt đầu từ ${formatScheduleFull(safeStart)} (cách nhau ${safeInterval} phút/chương).`,
+      text: `Đã tự động sắp xếp lại giờ đăng: ${desc}.`,
       type: 'success',
     });
     setTimeout(() => setFeedbackMsg(null), 3500);
@@ -486,8 +529,10 @@ Nội dung chương 3 viết ở đây...`;
     return (parsedChapters || []).filter((c) => !c.content || !c.content.trim());
   }, [parsedChapters]);
 
-  // Save all chapters to novel
+  // Save all chapters to novel (Khóa chống bấm đúp tuyệt đối bằng isSubmittingRef)
   const handleSaveAndPublish = async () => {
+    if (isSubmittingRef.current || isSaving) return;
+
     if ((parsedChapters?.length || 0) === 0) {
       setFeedbackMsg({ text: 'Chưa có chương nào được phân tích. Vui lòng dán văn bản vào ô trước khi lưu.', type: 'error' });
       return;
@@ -508,16 +553,18 @@ Nội dung chương 3 viết ở đây...`;
       if (!confirmSave) return;
     }
 
+    isSubmittingRef.current = true;
     setIsSaving(true);
     setUploadProgress({ saved: 1, total: parsedChapters?.length || 0 });
     setFeedbackMsg(null);
 
     try {
+      const saveStamp = Date.now();
       const formattedChapters: Chapter[] = (parsedChapters || []).map((pc) => {
         const scheduledMs =
           scheduleMode === 'scheduled' ? scheduleValidation.effectivePublishAtById[pc.id] : undefined;
         return {
-          id: `c-${novel.id}-${pc.number}-${Date.now()}`,
+          id: `c-${novel.id}-${pc.number}-${saveStamp}`,
           number: pc.number,
           title: (pc.title || '').trim(),
           slug: `chuong-${pc.number}`,
@@ -526,13 +573,15 @@ Nội dung chương 3 viết ở đây...`;
           publishedDate: new Date().toISOString().split('T')[0],
           isVip: pc.isVip,
           priceXu: pc.isVip ? Number((pc.priceXu || 0).toFixed(2)) : 0,
-          ...(scheduledMs ? { publishAt: scheduledMs, scheduledPublishAt: scheduledMs } : {}),
+          ...(scheduledMs
+            ? { publishAt: scheduledMs, publishedAt: scheduledMs, scheduledPublishAt: scheduledMs }
+            : {}),
         };
       });
 
       await onSaveBatchChapters(
-        novel.id, 
-        formattedChapters, 
+        novel.id,
+        formattedChapters,
         isCompletedNovel,
         (saved, total) => {
           setUploadProgress({ saved: Math.max(1, saved), total });
@@ -557,22 +606,24 @@ Nội dung chương 3 viết ở đây...`;
 
       setUploadProgress({ saved: formattedChapters?.length || 0, total: formattedChapters?.length || 0 });
       setFeedbackMsg({
-        text: `🎉 Đã đăng thành công ${formattedChapters?.length || 0} chương mới vào tác phẩm "${novel.title}"! Dữ liệu đã được đồng bộ thời gian thực lên hệ thống.`,
+        text: `🎉 Đã đăng thành công ${formattedChapters?.length || 0} chương mới vào tác phẩm "${novel.title}"! Dữ liệu đã được đồng bộ lên hệ thống.`,
         type: 'success',
       });
 
       setTimeout(() => {
+        isSubmittingRef.current = false;
         setIsSaving(false);
         setUploadProgress(null);
         onClose();
       }, 1200);
     } catch (err: any) {
       console.error('Error saving batch chapters:', err);
+      isSubmittingRef.current = false;
       setIsSaving(false);
       setUploadProgress(null);
-      setFeedbackMsg({ 
-        text: `Lỗi khi lưu chương truyện: ${err?.message || 'Không thể kết nối máy chủ'}. Vui lòng thử lại!`, 
-        type: 'error' 
+      setFeedbackMsg({
+        text: `Lỗi khi lưu chương truyện: ${err?.message || 'Không thể kết nối máy chủ'}. Vui lòng thử lại!`,
+        type: 'error',
       });
     }
   };
@@ -712,34 +763,34 @@ Nội dung chương 3 viết ở đây...`;
         </div>
       </div>
 
-      {/* Visual Live Upload Progress Card - Thanh Loading Màu Vàng (Amber/Yellow) theo yêu cầu */}
+      {/* Visual Live Upload Progress Card - Thanh Loading Màu Vàng (Khóa chữ nâu vàng đậm #78350f ở cả Ban ngày & Ban đêm) */}
       {isSaving && (
         <div className="max-w-7xl mx-auto px-4 sm:px-8 mt-4">
-          <div className="bg-gradient-to-r from-amber-50 via-yellow-50 to-amber-50 border-2 border-amber-300 rounded-2xl p-5 shadow-lg shadow-amber-500/10 space-y-3 animate-in fade-in">
-            <div className="flex items-center justify-between text-xs sm:text-sm font-bold text-amber-950">
+          <div className="light-yellow-notice bg-amber-100 dark:bg-amber-100 border-2 border-amber-300 rounded-2xl p-5 shadow-lg shadow-amber-500/10 space-y-3 animate-in fade-in text-amber-900 dark:text-amber-900">
+            <div className="flex items-center justify-between text-xs sm:text-sm font-bold text-amber-900 dark:text-amber-900">
               <span className="flex items-center gap-2">
-                <div className="w-4 h-4 border-2 border-amber-600 border-t-transparent rounded-full animate-spin flex-shrink-0" />
-                <span>⚡ Đang tự động chia lô lưu an toàn... Đang xử lý {parsedChapters?.length || 0} chương</span>
+                <div className="w-4 h-4 border-2 border-amber-800 border-t-transparent rounded-full animate-spin flex-shrink-0" />
+                <span>⚡ Đang gộp lưu an toàn... Đang xử lý {parsedChapters?.length || 0} chương</span>
               </span>
-              <span className="px-3 py-1 bg-amber-400 text-amber-950 font-black rounded-full text-xs shadow-xs">
+              <span className="px-3 py-1 bg-amber-200 dark:bg-amber-200 text-amber-900 dark:text-amber-900 border border-amber-400 font-black rounded-full text-xs shadow-xs">
                 {uploadProgress && uploadProgress.total > 0
                   ? `${Math.min(100, Math.max(5, Math.round((uploadProgress.saved / uploadProgress.total) * 100)))}%`
                   : '10%'}
               </span>
             </div>
-            <div className="w-full h-3.5 bg-amber-200/70 rounded-full overflow-hidden p-0.5 border border-amber-300">
-              <div 
-                className="h-full bg-gradient-to-r from-amber-400 via-yellow-400 to-amber-500 rounded-full transition-all duration-300 ease-out shadow-sm"
+            <div className="w-full h-3.5 bg-amber-200 dark:bg-amber-200 rounded-full overflow-hidden p-0.5 border border-amber-300">
+              <div
+                className="h-full bg-gradient-to-r from-amber-500 via-yellow-500 to-amber-600 rounded-full transition-all duration-300 ease-out shadow-sm"
                 style={{
                   width: `${uploadProgress && uploadProgress.total > 0
                     ? Math.min(100, Math.max(5, Math.round((uploadProgress.saved / uploadProgress.total) * 100)))
-                    : 10}%`
+                    : 10}%`,
                 }}
               />
             </div>
-            <div className="flex items-center justify-between text-xs text-amber-900 font-semibold">
+            <div className="flex items-center justify-between text-xs text-amber-900 dark:text-amber-900 font-semibold">
               <span>Đã lưu thành công: {uploadProgress?.saved || 1}/{uploadProgress?.total || parsedChapters?.length || 0} chương</span>
-              <span className="text-[11px] text-amber-700">Tự động chia nhỏ từng lô • Không làm nghẽn mạng hay treo trình duyệt</span>
+              <span className="text-[11px] text-amber-900 dark:text-amber-900">Tự động gom lô writeBatch (tối đa 400 chương/lô) • Cập nhật truyện 1 lần duy nhất</span>
             </div>
           </div>
         </div>
@@ -1050,8 +1101,8 @@ Nội dung chương 3 viết ở đây...`;
               </p>
             </div>
             {existingMaxPublishAt > 0 && (
-              <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-800 text-xs font-bold">
-                <Calendar className="w-3.5 h-3.5 text-amber-600 flex-shrink-0" />
+              <span className="light-yellow-notice inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-amber-100 dark:bg-amber-100 border border-amber-300 text-amber-900 dark:text-amber-900 text-xs font-bold">
+                <Calendar className="w-3.5 h-3.5 text-amber-900 flex-shrink-0" />
                 <span>Mốc cao nhất đã hẹn: {formatScheduleFull(existingMaxPublishAt)}</span>
               </span>
             )}
@@ -1076,21 +1127,21 @@ Nội dung chương 3 viết ở đây...`;
               onClick={() => setScheduleMode('scheduled')}
               className={`min-h-[44px] px-4 py-2.5 rounded-xl text-xs sm:text-sm font-bold border-2 transition cursor-pointer flex items-center gap-2 ${
                 scheduleMode === 'scheduled'
-                  ? 'bg-amber-50 border-amber-500 text-amber-900 shadow-2xs'
+                  ? 'light-yellow-notice bg-amber-100 dark:bg-amber-100 border-amber-500 text-amber-900 dark:text-amber-900 shadow-2xs'
                   : 'bg-slate-50 border-slate-200 text-slate-700 hover:border-slate-300'
               }`}
             >
-              <Clock className={`w-4 h-4 ${scheduleMode === 'scheduled' ? 'text-amber-600' : 'text-slate-400'}`} />
+              <Clock className={`w-4 h-4 ${scheduleMode === 'scheduled' ? 'text-amber-900' : 'text-slate-400'}`} />
               <span>Lên lịch đăng tự động</span>
             </button>
           </div>
 
           {scheduleMode === 'scheduled' && (
             <div className="space-y-4 pt-2 border-t border-slate-100">
-              <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-                <div>
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+                <div className="lg:col-span-4">
                   <label className="block text-xs font-bold text-slate-700 mb-1.5">
-                    Thời gian bắt đầu (Chương đầu tiên trong lô):
+                    Thời gian bắt đầu (Đợt đầu tiên):
                   </label>
                   <input
                     type="datetime-local"
@@ -1106,12 +1157,41 @@ Nội dung chương 3 viết ở đây...`;
                   </p>
                 </div>
 
-                <div>
+                <div className="lg:col-span-3">
                   <label className="block text-xs font-bold text-slate-700 mb-1.5">
-                    Khoảng cách giữa các chương (phút):
+                    Số chương mỗi đợt:
+                  </label>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="number"
+                      min="1"
+                      step="1"
+                      value={chaptersPerBatch}
+                      onChange={(e) => {
+                        const raw = parseInt(e.target.value, 10);
+                        setChaptersPerBatch(Number.isFinite(raw) ? Math.max(1, raw) : 1);
+                        setCustomChapterPublishAt({});
+                      }}
+                      className="w-full min-h-[44px] px-3 py-2 rounded-xl border border-slate-300 bg-white text-sm font-bold text-center text-slate-900 focus:border-pink-500 focus:outline-none"
+                    />
+                    <span className="text-xs font-bold text-slate-600 whitespace-nowrap">chương/đợt</span>
+                  </div>
+                  <p className="text-[11px] text-slate-500 mt-1">
+                    {scheduleIntervalMinutes === 0
+                      ? 'Đang chọn 0 phút: Toàn bộ lô đăng cùng 1 giờ bắt đầu.'
+                      : chaptersPerBatch > 1
+                      ? `Đăng ${chaptersPerBatch} chương cùng lúc mỗi đợt, cách nhau ${scheduleIntervalMinutes} phút.`
+                      : 'Mặc định 1 chương mỗi đợt (tăng số để đăng nhiều chương cùng lúc).'}
+                  </p>
+                </div>
+
+                <div className="lg:col-span-5">
+                  <label className="block text-xs font-bold text-slate-700 mb-1.5">
+                    Khoảng cách giữa các đợt / chương (phút):
                   </label>
                   <div className="flex flex-wrap items-center gap-1.5">
                     {[
+                      { label: 'Cùng lúc (0p)', val: 0 },
                       { label: '15p', val: 15 },
                       { label: '30p', val: 30 },
                       { label: '1 giờ', val: 60 },
@@ -1139,10 +1219,13 @@ Nội dung chương 3 viết ở đây...`;
                     <div className="flex items-center gap-1.5">
                       <input
                         type="number"
-                        min="1"
+                        min="0"
+                        step="1"
                         value={scheduleIntervalMinutes}
                         onChange={(e) => {
-                          setScheduleIntervalMinutes(Math.max(1, parseInt(e.target.value, 10) || 1));
+                          const rawStr = e.target.value;
+                          const parsed = rawStr === '' ? 0 : parseInt(rawStr, 10);
+                          setScheduleIntervalMinutes(Number.isFinite(parsed) ? Math.max(0, parsed) : 0);
                           setCustomChapterPublishAt({});
                         }}
                         className="w-20 min-h-[44px] px-2.5 py-1.5 rounded-xl border border-slate-300 bg-white text-xs font-bold text-center text-slate-900 focus:border-pink-500 focus:outline-none"
@@ -1162,7 +1245,7 @@ Nội dung chương 3 viết ở đây...`;
                         Cảnh báo sai thứ tự thời gian hẹn giờ!
                       </div>
                       <p className="mt-0.5 font-semibold text-rose-700">
-                        {scheduleValidation.firstError} Thời gian đăng chương sau phải lớn hơn chương trước và lớn hơn mốc cao nhất đã hẹn của truyện.
+                        {scheduleValidation.firstError} Thời gian đăng chương sau không được sớm hơn chương trước và phải lớn hơn mốc cao nhất đã hẹn của truyện.
                       </p>
                     </div>
                   </div>
@@ -1203,7 +1286,7 @@ Nội dung chương 3 viết ở đây...`;
               <span className="px-3 py-1 rounded-full bg-emerald-100 font-bold text-emerald-800 border border-emerald-300">
                 0 Xu (Miễn phí): {freeCount} chương
               </span>
-              <span className="px-3 py-1 rounded-full bg-amber-100 font-bold text-amber-800 border border-amber-300">
+              <span className="light-yellow-notice px-3 py-1 rounded-full bg-amber-100 dark:bg-amber-100 font-bold text-amber-900 dark:text-amber-900 border border-amber-300">
                 VIP: {vipCount} chương
               </span>
               <span className="px-3 py-1 rounded-full bg-cyan-100 font-bold text-cyan-800">
@@ -1297,11 +1380,11 @@ Nội dung chương 3 viết ở đây...`;
                             className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md font-bold border ${
                               schedErr
                                 ? 'bg-rose-100 text-rose-800 border-rose-300'
-                                : 'bg-amber-100 text-amber-800 border-amber-300'
+                                : 'light-yellow-notice bg-amber-100 dark:bg-amber-100 text-amber-900 dark:text-amber-900 border-amber-300'
                             }`}
                           >
                             <Clock className="w-3 h-3" />
-                            <span>Hẹn giờ: {formatScheduleShort(schedTs)}</span>
+                            <span>Hẹn: {formatScheduleShort(schedTs)}</span>
                           </span>
                         )}
                         {(!ch.content || !ch.content.trim()) && (

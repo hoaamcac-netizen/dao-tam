@@ -254,7 +254,7 @@ export const FloatingChatWidget: React.FC<FloatingChatWidgetProps> = ({
     const r = role.toLowerCase();
     if (r === 'author') {
       return (
-        <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 dark:bg-amber-950/80 text-amber-700 dark:text-amber-300 border border-amber-300 dark:border-amber-800">
+        <span className="light-yellow-notice inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 dark:bg-amber-100 text-amber-900 dark:text-amber-900 border border-amber-300">
           <PenTool className="w-2.5 h-2.5" />
           <span>Tác Giả</span>
         </span>

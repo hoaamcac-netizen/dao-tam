@@ -638,7 +638,7 @@ export const TopUpModal: React.FC<TopUpModalProps> = ({
                           </td>
                           <td className="py-3 px-3">
                             {isPending && (
-                              <span className="px-2.5 py-1 rounded-full text-[11px] font-bold bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 border border-amber-300 dark:border-amber-800 inline-flex items-center gap-1 shadow-2xs">
+                              <span className="light-yellow-notice px-2.5 py-1 rounded-full text-[11px] font-bold bg-amber-100 dark:bg-amber-100 text-amber-900 dark:text-amber-900 border border-amber-300 inline-flex items-center gap-1 shadow-2xs">
                                 ⏳ Chờ chuyển tiền
                               </span>
                             )}
@@ -1045,7 +1045,7 @@ export const TopUpModal: React.FC<TopUpModalProps> = ({
               </div>
 
               {/* Warning note per Hình 5 */}
-              <div className="p-3 bg-amber-50/90 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800/80 rounded-2xl text-[11px] text-amber-950 dark:text-amber-200 font-medium leading-relaxed">
+              <div className="light-yellow-notice p-3 bg-amber-100 dark:bg-amber-100 border border-amber-300 rounded-2xl text-[11px] text-amber-900 dark:text-amber-900 font-medium leading-relaxed">
                 ⚠️ Chuyển <strong>đúng số tiền</strong>, ghi <strong>đúng nội dung {transferCode}</strong> và chỉ chuyển một lần. Sau khi chuyển tiền, đính kèm ảnh bill và bấm <strong>"Tôi đã chuyển khoản"</strong> để Admin đối soát duyệt Xu ngay.
               </div>
 
@@ -1133,7 +1133,7 @@ export const TopUpModal: React.FC<TopUpModalProps> = ({
                       </td>
                       <td className="py-2 px-2">
                         {item.status === 'pending' && (
-                          <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300">
+                          <span className="light-yellow-notice px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 dark:bg-amber-100 text-amber-900 dark:text-amber-900 border border-amber-300">
                             Chờ chuyển tiền
                           </span>
                         )}

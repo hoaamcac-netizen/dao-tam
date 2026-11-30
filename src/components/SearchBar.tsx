@@ -341,8 +341,8 @@ export const SearchBar: React.FC<SearchBarProps> = ({ novels: initialNovels = []
 
         {/* BẮT BUỘC: NẾU CÓ LỖI MẠNG HOẶC LỖI TRUY VẤN, HIỂN THỊ CẢNH BÁO BẰNG BANNER NỀN MÀU VÀNG, TUYỆT ĐỐI KHÔNG DÙNG MÀU ĐỎ */}
         {error && (
-          <div className="mt-4 p-3.5 sm:p-4 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-700 text-amber-900 dark:text-amber-200 text-xs sm:text-sm flex items-start gap-3 shadow-xs animate-in fade-in duration-200">
-            <AlertTriangle className="w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+          <div className="light-yellow-notice mt-4 p-3.5 sm:p-4 rounded-xl bg-amber-100 dark:bg-amber-100 border border-amber-300 text-amber-900 dark:text-amber-900 text-xs sm:text-sm flex items-start gap-3 shadow-xs animate-in fade-in duration-200">
+            <AlertTriangle className="w-5 h-5 text-amber-900 shrink-0 mt-0.5" />
             <div className="flex-1 min-w-0">
               <span className="font-bold block">Cảnh báo kết nối &amp; truy vấn:</span>
               <span className="mt-0.5 text-xs text-amber-800 dark:text-amber-300 block leading-relaxed">

@@ -1083,7 +1083,7 @@ export const NovelDetail: React.FC<NovelDetailProps> = ({
           {!novel.isShortStory && !isFullBookUnlocked && isFull && (
             <div className="bundle-discount-block bg-gradient-to-r from-pink-50 to-rose-50 dark:from-slate-900 dark:to-slate-800 border border-pink-200 dark:border-pink-900/60 rounded-3xl p-5 flex flex-col sm:flex-row items-center justify-between gap-4 shadow-sm text-slate-900 dark:text-white">
               <div className="flex items-center gap-3.5">
-                <div className="w-11 h-11 rounded-2xl bg-amber-100 dark:bg-amber-950/70 text-amber-800 dark:text-amber-300 flex items-center justify-center flex-shrink-0 text-xl shadow-xs">
+                <div className="light-yellow-notice w-11 h-11 rounded-2xl bg-amber-100 dark:bg-amber-100 text-amber-900 dark:text-amber-900 flex items-center justify-center flex-shrink-0 text-xl shadow-xs">
                   🎁
                 </div>
                 <div>
@@ -1297,14 +1297,14 @@ export const NovelDetail: React.FC<NovelDetailProps> = ({
 
                     <div className="flex items-center gap-2 sm:gap-3 flex-shrink-0 flex-wrap justify-end text-xs">
                       {isOwnerOrAdmin && isChapterScheduledPending(chapter) && (
-                        <span className="text-[11px] px-2 py-0.5 rounded-md flex items-center gap-1 font-bold bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 border border-amber-300 dark:border-amber-700 whitespace-nowrap">
-                          <Clock className="w-3 h-3 text-amber-600" /> Hẹn giờ: {formatScheduleShort(getChapterPublishAt(chapter))}
+                        <span className="light-yellow-notice text-[11px] px-2 py-0.5 rounded-md flex items-center gap-1 font-bold bg-amber-100 dark:bg-amber-100 text-amber-900 dark:text-amber-900 border border-amber-300 whitespace-nowrap">
+                          <Clock className="w-3 h-3 text-amber-900" /> Hẹn giờ: {formatScheduleShort(getChapterPublishAt(chapter))}
                         </span>
                       )}
 
                       {chapter.isHidden && (
-                        <span className="text-[11px] px-2 py-0.5 rounded-md flex items-center gap-1 font-bold bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 border border-amber-300 dark:border-amber-700">
-                          <EyeOff className="w-3 h-3 text-amber-600" /> Đã ẩn
+                        <span className="light-yellow-notice text-[11px] px-2 py-0.5 rounded-md flex items-center gap-1 font-bold bg-amber-100 dark:bg-amber-100 text-amber-900 dark:text-amber-900 border border-amber-300">
+                          <EyeOff className="w-3 h-3 text-amber-900" /> Đã ẩn
                         </span>
                       )}
 
@@ -1312,7 +1312,7 @@ export const NovelDetail: React.FC<NovelDetailProps> = ({
                         <span className={`text-[11px] px-2 py-0.5 rounded-md flex items-center gap-1 font-bold ${
                           isUnlocked
                             ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300 border border-emerald-200'
-                            : 'bg-amber-50 text-amber-700 dark:bg-amber-950/50 dark:text-amber-300 border border-amber-200'
+                            : 'light-yellow-notice bg-amber-100 text-amber-900 dark:bg-amber-100 dark:text-amber-900 border border-amber-300'
                         }`}>
                           {isUnlocked ? <Unlock className="w-3 h-3" /> : <Lock className="w-3 h-3" />}
                           {isUnlocked ? 'Đã mở' : `${formatXu(chapter.priceXu)} Xu`}

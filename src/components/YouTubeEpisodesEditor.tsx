@@ -165,7 +165,7 @@ export const YouTubeEpisodesEditor: React.FC<YouTubeEpisodesEditorProps> = ({
           className={`p-2.5 rounded-xl text-xs font-semibold flex items-start gap-2 border ${
             batchFeedback.type === 'success'
               ? 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200'
-              : 'bg-amber-50 dark:bg-amber-950/50 border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-200'
+              : 'light-yellow-notice bg-amber-100 dark:bg-amber-100 border-amber-300 text-amber-900 dark:text-amber-900'
           }`}
         >
           {batchFeedback.type === 'success' ? (

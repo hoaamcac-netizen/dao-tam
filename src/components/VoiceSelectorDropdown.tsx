@@ -70,14 +70,14 @@ export const VoiceSelectorDropdown: React.FC<VoiceSelectorDropdownProps> = ({
     variant === 'readerHeader'
       ? `min-h-[40px] px-2.5 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1 transition-all cursor-pointer whitespace-nowrap border ${
           isFallbackActive
-            ? 'bg-amber-50 dark:bg-amber-950/60 border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-200'
+            ? 'light-yellow-notice bg-amber-100 dark:bg-amber-100 border-amber-300 text-amber-900 dark:text-amber-900'
             : isFemaleActive
             ? 'bg-pink-50 dark:bg-pink-950/50 border-pink-200 dark:border-pink-800 text-pink-700 dark:text-pink-200'
             : 'bg-sky-50 dark:bg-sky-950/50 border-sky-200 dark:border-sky-800 text-sky-700 dark:text-sky-200'
         }`
       : `w-full min-h-[44px] py-2 px-3 rounded-xl text-xs font-bold flex items-center justify-between gap-1.5 transition-all cursor-pointer border ${
           isFallbackActive
-            ? 'bg-amber-50/90 dark:bg-amber-950/50 border-amber-200 dark:border-amber-800 text-amber-900 dark:text-amber-200'
+            ? 'light-yellow-notice bg-amber-100 dark:bg-amber-100 border-amber-300 text-amber-900 dark:text-amber-900'
             : isFemaleActive
             ? 'bg-pink-50/80 dark:bg-pink-950/40 border-pink-200 dark:border-pink-800 text-pink-900 dark:text-pink-100 hover:bg-pink-100/80 dark:hover:bg-pink-950/60'
             : 'bg-sky-50/80 dark:bg-sky-950/40 border-sky-200 dark:border-sky-800 text-sky-900 dark:text-sky-100 hover:bg-sky-100/80 dark:hover:bg-sky-950/60'
@@ -144,7 +144,7 @@ export const VoiceSelectorDropdown: React.FC<VoiceSelectorDropdownProps> = ({
                 className={`w-full min-h-[44px] px-3 py-2 rounded-xl text-left flex items-center justify-between gap-2.5 transition-colors cursor-pointer ${
                   isSelected
                     ? isDevice
-                      ? 'bg-amber-50 dark:bg-amber-950/60 text-amber-950 dark:text-amber-100 border border-amber-200 dark:border-amber-800'
+                      ? 'light-yellow-notice bg-amber-100 dark:bg-amber-100 text-amber-900 dark:text-amber-900 border border-amber-300'
                       : isFemale
                       ? 'bg-pink-50 dark:bg-pink-950/50 text-pink-950 dark:text-pink-100 border border-pink-200 dark:border-pink-800'
                       : 'bg-sky-50 dark:bg-sky-950/50 text-sky-950 dark:text-sky-100 border border-sky-200 dark:border-sky-800'
@@ -155,7 +155,7 @@ export const VoiceSelectorDropdown: React.FC<VoiceSelectorDropdownProps> = ({
                   <span
                     className={`w-7 h-7 rounded-lg flex items-center justify-center shrink-0 ${
                       isDevice
-                        ? 'bg-amber-100 dark:bg-amber-900/60'
+                        ? 'light-yellow-notice bg-amber-100 dark:bg-amber-100 text-amber-900 dark:text-amber-900'
                         : isFemale
                         ? 'bg-pink-100 dark:bg-pink-900/60'
                         : 'bg-sky-100 dark:bg-sky-900/60'

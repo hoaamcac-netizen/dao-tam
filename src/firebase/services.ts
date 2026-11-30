@@ -2587,6 +2587,41 @@ export async function getLatestChapterNumberFromFirestore(novelId: string): Prom
 }
 
 /**
+ * Lấy mốc thời gian hẹn giờ đăng cao nhất hiện có của truyện bằng ĐÚNG 1 truy vấn Firestore
+ * (orderBy('publishAt' / 'publishedAt', 'desc'), limit(1)) qua getDocs — KHÔNG tải toàn bộ chương, KHÔNG onSnapshot.
+ */
+export async function fetchLatestScheduledPublishAtFromFirestore(novelId: string): Promise<number> {
+  if (!novelId) return 0;
+  try {
+    const qPublishAt = query(
+      collection(db, 'novels', novelId, 'chapters'),
+      orderBy('publishAt', 'desc'),
+      limit(1)
+    );
+    const snapPublishAt = await getDocs(qPublishAt);
+    if (!snapPublishAt.empty) {
+      const topTs = getChapterPublishAt(snapPublishAt.docs[0].data() as any);
+      if (topTs && topTs > 0) return topTs;
+    }
+  } catch (e) {}
+
+  try {
+    const qPublishedAt = query(
+      collection(db, 'novels', novelId, 'chapters'),
+      orderBy('publishedAt', 'desc'),
+      limit(1)
+    );
+    const snapPublishedAt = await getDocs(qPublishedAt);
+    if (!snapPublishedAt.empty) {
+      const topTs = getChapterPublishAt(snapPublishedAt.docs[0].data() as any);
+      if (topTs && topTs > 0) return topTs;
+    }
+  } catch (e) {}
+
+  return 0;
+}
+
+/**
  * Tải trực tiếp danh sách chương của một bộ truyện từ Firestore siêu nhẹ và siêu tốc.
  * Ưu tiên lấy mảng mục lục lightweight trên root document (0ms phản hồi).
  * Không tải nội dung chữ khổng lồ của 500+ chương vào RAM để trình duyệt không bao giờ bị đơ!
@@ -4317,6 +4352,7 @@ async function commitChaptersInSafeBatches(
         id: `c-${novelId}-${ch.number}`,
         number: Number(ch.number),
         publishAt: pubAt,
+        publishedAt: pubAt,
         scheduledPublishAt: pubAt,
         updatedAt: nowTs,
       });

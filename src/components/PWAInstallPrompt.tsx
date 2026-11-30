@@ -64,15 +64,15 @@ export const PWAInstallPrompt: React.FC<PWAInstallPromptProps> = () => {
           ============================================================== */}
       {installError && (
         <div className="fixed top-20 inset-x-3 sm:inset-x-auto sm:right-6 sm:max-w-md z-50 animate-in fade-in slide-in-from-top-4 duration-300">
-          <div className="bg-amber-100/95 dark:bg-amber-950/95 border-2 border-amber-500/90 dark:border-amber-400 rounded-2xl p-4 shadow-xl backdrop-blur-md text-amber-950 dark:text-amber-100 flex items-start gap-3">
-            <div className="w-8 h-8 rounded-xl bg-amber-500/20 text-amber-800 dark:text-amber-300 flex items-center justify-center shrink-0 mt-0.5">
-              <AlertTriangle className="w-5 h-5 text-amber-700 dark:text-amber-400" />
+          <div className="light-yellow-notice bg-amber-100 dark:bg-amber-100 border-2 border-amber-400 rounded-2xl p-4 shadow-xl backdrop-blur-md text-amber-900 dark:text-amber-900 flex items-start gap-3">
+            <div className="w-8 h-8 rounded-xl bg-amber-200 text-amber-900 flex items-center justify-center shrink-0 mt-0.5">
+              <AlertTriangle className="w-5 h-5 text-amber-900" />
             </div>
             <div className="flex-1 text-xs">
-              <h4 className="font-black text-sm text-amber-950 dark:text-amber-200 mb-1 flex items-center gap-1.5">
+              <h4 className="font-black text-sm text-amber-900 mb-1 flex items-center gap-1.5">
                 <span>Thông báo cài đặt ứng dụng</span>
               </h4>
-              <p className="text-amber-900 dark:text-amber-100 font-medium leading-relaxed">
+              <p className="text-amber-900 font-medium leading-relaxed">
                 {installError}
               </p>
               <div className="mt-3 flex items-center gap-2">

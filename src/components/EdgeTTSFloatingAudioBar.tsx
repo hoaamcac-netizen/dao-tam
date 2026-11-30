@@ -276,7 +276,7 @@ export const EdgeTTSFloatingAudioBar: React.FC<EdgeTTSFloatingAudioBarProps> = (
             {networkStatusMessage && !audioError && (
               <div
                 role="status"
-                className="flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-amber-50 dark:bg-amber-950/50 border border-amber-200/80 dark:border-amber-800/70 text-[11px] font-semibold text-amber-700 dark:text-amber-300"
+                className="light-yellow-notice flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-amber-100 dark:bg-amber-100 border border-amber-300 text-[11px] font-semibold text-amber-900 dark:text-amber-900"
               >
                 <WifiOff className="w-3.5 h-3.5 shrink-0 animate-pulse" />
                 <span className="truncate">{networkStatusMessage}</span>
@@ -286,17 +286,17 @@ export const EdgeTTSFloatingAudioBar: React.FC<EdgeTTSFloatingAudioBarProps> = (
             {fallbackNotice && !audioError && !networkStatusMessage && (
               <div
                 role="status"
-                className="flex items-center justify-between gap-2 px-2.5 py-1 rounded-xl bg-amber-50 dark:bg-amber-950/50 border border-amber-200/80 dark:border-amber-800/70 text-[11px] font-medium text-amber-800 dark:text-amber-200"
+                className="light-yellow-notice flex items-center justify-between gap-2 px-2.5 py-1 rounded-xl bg-amber-100 dark:bg-amber-100 border border-amber-300 text-[11px] font-medium text-amber-900 dark:text-amber-900"
               >
                 <span className="flex items-center gap-1.5 min-w-0">
-                  <Smartphone className="w-3.5 h-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+                  <Smartphone className="w-3.5 h-3.5 shrink-0 text-amber-900" />
                   <span className="truncate">{fallbackNotice}</span>
                 </span>
                 <button
                   type="button"
                   onClick={clearFallbackNotice}
                   aria-label="Đóng thông báo giọng đọc"
-                  className="text-amber-600 hover:text-amber-800 dark:text-amber-300 cursor-pointer shrink-0 p-0.5"
+                  className="text-amber-900 hover:text-amber-950 cursor-pointer shrink-0 p-0.5"
                 >
                   <X className="w-3 h-3" />
                 </button>
@@ -518,7 +518,7 @@ export const EdgeTTSFloatingAudioBar: React.FC<EdgeTTSFloatingAudioBarProps> = (
                     aria-expanded={showSleepMenu}
                     className={`min-w-[44px] min-h-[44px] rounded-xl flex items-center justify-center gap-1 transition-colors cursor-pointer shrink-0 ${
                       isSleepActive
-                        ? 'px-2 bg-amber-100 dark:bg-amber-950/70 text-amber-700 dark:text-amber-300 border border-amber-300/80 dark:border-amber-700/70'
+                        ? 'light-yellow-notice px-2 bg-amber-100 dark:bg-amber-100 text-amber-900 dark:text-amber-900 border border-amber-300'
                         : 'px-0 text-slate-500 dark:text-slate-400 hover:text-pink-600 dark:hover:text-pink-400 hover:bg-slate-100 dark:hover:bg-slate-800'
                     }`}
                     title={isSleepActive ? `Hẹn giờ tắt: ${sleepBadgeText}` : 'Hẹn giờ tắt Audio'}

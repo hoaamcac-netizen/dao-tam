@@ -1138,7 +1138,7 @@ export const ChapterReader: React.FC<ChapterReaderProps> = ({
         className={`reader-container min-h-screen overflow-x-hidden pt-20 pb-24 px-4 flex items-center justify-center ${getThemeClasses()}`}
       >
         <div className="w-full max-w-lg rounded-3xl bg-white dark:bg-slate-900 border border-amber-200 dark:border-amber-800/70 shadow-xl p-6 sm:p-8 text-center space-y-4">
-          <div className="w-16 h-16 mx-auto rounded-2xl bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-700/60 flex items-center justify-center text-amber-600 dark:text-amber-400">
+          <div className="light-yellow-notice w-16 h-16 mx-auto rounded-2xl bg-amber-100 dark:bg-amber-100 border border-amber-300 flex items-center justify-center text-amber-900 dark:text-amber-900">
             <Clock className="w-8 h-8" />
           </div>
           <div className="space-y-1.5">
@@ -1153,8 +1153,8 @@ export const ChapterReader: React.FC<ChapterReaderProps> = ({
           </div>
 
           {isScheduledPending && chapterPublishAt && (
-            <div className="inline-flex items-center justify-center gap-2 px-4 py-2 rounded-2xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-700/60 text-amber-900 dark:text-amber-200 text-xs sm:text-sm font-bold">
-              <Clock className="w-4 h-4 text-amber-600 shrink-0" />
+            <div className="light-yellow-notice inline-flex items-center justify-center gap-2 px-4 py-2 rounded-2xl bg-amber-100 dark:bg-amber-100 border border-amber-300 text-amber-900 dark:text-amber-900 text-xs sm:text-sm font-bold">
+              <Clock className="w-4 h-4 text-amber-900 shrink-0" />
               <span>Thời gian phát hành dự kiến: {formatScheduleFull(chapterPublishAt)}</span>
             </div>
           )}
@@ -1240,8 +1240,8 @@ export const ChapterReader: React.FC<ChapterReaderProps> = ({
 
       {/* TOAST NHẮC NHỞ TẠM THỜI KHI THAO TÁC QUÁ NHANH (1 PHÚT COOLDOWN - KHÔNG KHÓA VĨNH VIỄN) */}
       {rateLimitToast && !rateLimitBanNotice && (
-        <div className="fixed top-14 left-1/2 -translate-x-1/2 z-50 w-[92%] max-w-md bg-amber-100 dark:bg-amber-900/95 border border-amber-400 dark:border-amber-600 text-amber-950 dark:text-amber-100 px-4 py-3 rounded-2xl shadow-xl flex items-center gap-2.5 animate-in slide-in-from-top-4 duration-200">
-          <AlertCircle className="w-5 h-5 text-amber-600 dark:text-amber-300 flex-shrink-0" />
+        <div className="light-yellow-notice fixed top-14 left-1/2 -translate-x-1/2 z-50 w-[92%] max-w-md bg-amber-100 dark:bg-amber-100 border border-amber-400 text-amber-900 dark:text-amber-900 px-4 py-3 rounded-2xl shadow-xl flex items-center gap-2.5 animate-in slide-in-from-top-4 duration-200">
+          <AlertCircle className="w-5 h-5 text-amber-900 flex-shrink-0" />
           <span className="text-xs sm:text-sm font-bold flex-1">{rateLimitToast}</span>
           <button
             type="button"
@@ -1630,8 +1630,8 @@ export const ChapterReader: React.FC<ChapterReaderProps> = ({
       {/* Main Chapter Content Body (Sans-serif flat layout) */}
       <article className="max-w-3xl mx-auto px-4 sm:px-8 py-4 sm:py-8 relative select-none">
         {isOwnerOrAdmin && isScheduledPending && chapterPublishAt && (
-          <div className="mb-4 px-4 py-3 rounded-2xl bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-700 text-amber-900 dark:text-amber-200 text-xs font-bold flex items-center justify-center gap-2 text-center">
-            <Clock className="w-4 h-4 text-amber-600 shrink-0" />
+          <div className="light-yellow-notice mb-4 px-4 py-3 rounded-2xl bg-amber-100 dark:bg-amber-100 border border-amber-300 text-amber-900 dark:text-amber-900 text-xs font-bold flex items-center justify-center gap-2 text-center">
+            <Clock className="w-4 h-4 text-amber-900 shrink-0" />
             <span>
               Chế độ Quản trị/Tác giả: Chương đang hẹn giờ đăng lúc {formatScheduleFull(chapterPublishAt)} (độc giả chưa thể xem chữ hoặc nghe MP3).
             </span>
@@ -1667,8 +1667,8 @@ export const ChapterReader: React.FC<ChapterReaderProps> = ({
         </div>
 
         {isCurrentChapterAudio && audioContext.fallbackNotice && (
-          <div className="mb-5 px-3 py-2 rounded-xl bg-amber-50 dark:bg-amber-950/50 border border-amber-200/80 dark:border-amber-800/70 text-amber-800 dark:text-amber-200 text-xs font-medium flex items-center justify-center gap-2 text-center">
-            <Smartphone className="w-3.5 h-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+          <div className="light-yellow-notice mb-5 px-3 py-2 rounded-xl bg-amber-100 dark:bg-amber-100 border border-amber-300 text-amber-900 dark:text-amber-900 text-xs font-medium flex items-center justify-center gap-2 text-center">
+            <Smartphone className="w-3.5 h-3.5 shrink-0 text-amber-900" />
             <span>{audioContext.fallbackNotice}</span>
           </div>
         )}

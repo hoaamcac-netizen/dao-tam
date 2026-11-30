@@ -238,8 +238,8 @@ export const SavedNovelsModal: React.FC<SavedNovelsModalProps> = ({
       {/* Content */}
       <div className="flex-1 overflow-auto p-4 sm:p-6 space-y-4">
         {!isLoggedIn && savedEntries.length > 0 && (
-          <div className="bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/70 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <p className="text-xs sm:text-sm font-semibold text-amber-900 dark:text-amber-200 leading-relaxed">
+          <div className="light-yellow-notice bg-amber-100 dark:bg-amber-100 border border-amber-300 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <p className="text-xs sm:text-sm font-semibold text-amber-900 dark:text-amber-900 leading-relaxed">
               Vui lòng đăng nhập tài khoản để đồng bộ lại toàn bộ truyện và chương VIP bạn đã mua.
             </p>
             {onOpenLogin && (

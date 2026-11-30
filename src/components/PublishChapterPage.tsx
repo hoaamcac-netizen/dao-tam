@@ -443,8 +443,8 @@ export const PublishChapterPage: React.FC<PublishChapterPageProps> = ({
             
             {/* Cảnh báo nền vàng khi đang xử lý lưu lên Firebase */}
             {isSubmitting && (
-              <div className="p-4 rounded-xl bg-amber-50 dark:bg-amber-950/60 border-2 border-amber-400 text-amber-950 dark:text-amber-200 text-xs sm:text-sm font-bold flex items-center gap-3 shadow-xs animate-pulse">
-                <div className="w-5 h-5 border-2 border-amber-600 border-t-transparent rounded-full animate-spin flex-shrink-0" />
+              <div className="light-yellow-notice p-4 rounded-xl bg-amber-100 dark:bg-amber-100 border-2 border-amber-400 text-amber-900 dark:text-amber-900 text-xs sm:text-sm font-bold flex items-center gap-3 shadow-xs animate-pulse">
+                <div className="w-5 h-5 border-2 border-amber-800 border-t-transparent rounded-full animate-spin flex-shrink-0" />
                 <div className="flex-1">
                   <span>⚡ Đang lưu chương lên hệ thống... Vui lòng không nhấn liên tục hoặc làm mới trang!</span>
                 </div>
@@ -453,11 +453,11 @@ export const PublishChapterPage: React.FC<PublishChapterPageProps> = ({
 
             {/* Cảnh báo nền vàng khi phát hiện lỗi */}
             {errorMsg && (
-              <div className="p-4 rounded-xl bg-amber-100 dark:bg-amber-950/70 border-2 border-amber-500 text-amber-950 dark:text-amber-200 text-xs sm:text-sm font-bold flex items-start gap-2.5 shadow-xs">
-                <Info className="w-5 h-5 flex-shrink-0 text-amber-700 dark:text-amber-400 mt-0.5" />
+              <div className="light-yellow-notice p-4 rounded-xl bg-amber-100 dark:bg-amber-100 border-2 border-amber-500 text-amber-900 dark:text-amber-900 text-xs sm:text-sm font-bold flex items-start gap-2.5 shadow-xs">
+                <Info className="w-5 h-5 flex-shrink-0 text-amber-900 mt-0.5" />
                 <div className="flex-1">
-                  <div className="font-black uppercase tracking-wide text-amber-800 dark:text-amber-300 mb-0.5">⚠️ Thông báo lưu dữ liệu:</div>
-                  <div className="font-semibold text-amber-900 dark:text-amber-100">{errorMsg}</div>
+                  <div className="font-black uppercase tracking-wide text-amber-900 mb-0.5">⚠️ Thông báo lưu dữ liệu:</div>
+                  <div className="font-semibold text-amber-900">{errorMsg}</div>
                 </div>
               </div>
             )}
@@ -720,7 +720,7 @@ export const PublishChapterPage: React.FC<PublishChapterPageProps> = ({
                   <span>Cấu hình Lịch đăng chương</span>
                 </div>
                 {existingMaxPublishAt > 0 && (
-                  <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-100 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300 text-[11px] font-bold">
+                  <span className="light-yellow-notice inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-100 dark:bg-amber-100 text-amber-900 dark:text-amber-900 border border-amber-300 text-[11px] font-bold">
                     <Calendar className="w-3 h-3" />
                     <span>Mốc cao nhất đã hẹn: {formatScheduleFull(existingMaxPublishAt)}</span>
                   </span>

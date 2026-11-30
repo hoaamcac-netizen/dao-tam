@@ -230,8 +230,8 @@ export const WithdrawModal: React.FC<WithdrawModalProps> = ({
             <span>Lịch Sử Rút Xu</span>
             {(userWithdrawals?.length || 0) > 0 && (
               <span className={`px-2 py-0.2 rounded-full text-[10px] font-extrabold ${
-                hasPendingWithdrawal 
-                  ? 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300 animate-pulse'
+                hasPendingWithdrawal
+                  ? 'light-yellow-notice bg-amber-100 text-amber-900 dark:bg-amber-100 dark:text-amber-900 animate-pulse'
                   : 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300'
               }`}>
                 {userWithdrawals?.length || 0}
@@ -271,9 +271,9 @@ export const WithdrawModal: React.FC<WithdrawModalProps> = ({
 
               {/* Nếu đang có đơn chờ duyệt: Chặn tạo thêm đơn mới */}
               {hasPendingWithdrawal ? (
-                <div className="bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-600/40 rounded-2xl p-5 text-center space-y-3">
-                  <Clock className="w-10 h-10 text-amber-500 mx-auto animate-pulse" />
-                  <h4 className="text-base font-bold text-amber-800 dark:text-amber-300">
+                <div className="light-yellow-notice bg-amber-100 dark:bg-amber-100 border border-amber-300 rounded-2xl p-5 text-center space-y-3 text-amber-900 dark:text-amber-900">
+                  <Clock className="w-10 h-10 text-amber-900 mx-auto animate-pulse" />
+                  <h4 className="text-base font-bold text-amber-900 dark:text-amber-900">
                     Đang Có Đơn Rút Xu Chờ Admin Duyệt
                   </h4>
                   <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed max-w-md mx-auto">
@@ -292,9 +292,9 @@ export const WithdrawModal: React.FC<WithdrawModalProps> = ({
                 </div>
               ) : !isEligible ? (
                 /* Ineligible warning */
-                <div className="bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-600/40 rounded-2xl p-5 text-center space-y-3">
-                  <AlertCircle className="w-10 h-10 text-amber-500 mx-auto" />
-                  <h4 className="text-base font-bold text-amber-800 dark:text-amber-300">
+                <div className="light-yellow-notice bg-amber-100 dark:bg-amber-100 border border-amber-300 rounded-2xl p-5 text-center space-y-3 text-amber-900 dark:text-amber-900">
+                  <AlertCircle className="w-10 h-10 text-amber-900 mx-auto" />
+                  <h4 className="text-base font-bold text-amber-900 dark:text-amber-900">
                     Chưa Đạt Hạn Mức Tối Thiểu 1000 Xu
                   </h4>
                   <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed max-w-md mx-auto">
@@ -407,8 +407,8 @@ export const WithdrawModal: React.FC<WithdrawModalProps> = ({
                           <Check className="w-3 h-3" /> Đã đủ thông tin
                         </span>
                       ) : (
-                        <span className="text-[10px] font-bold text-amber-700 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 px-2 py-0.5 rounded-full flex items-center gap-1">
-                          <AlertCircle className="w-3 h-3 text-amber-600" /> Bắt buộc điền đủ
+                        <span className="light-yellow-notice text-[10px] font-bold text-amber-900 dark:text-amber-900 bg-amber-100 dark:bg-amber-100 border border-amber-300 px-2 py-0.5 rounded-full flex items-center gap-1">
+                          <AlertCircle className="w-3 h-3 text-amber-900" /> Bắt buộc điền đủ
                         </span>
                       )}
                     </div>
@@ -556,7 +556,7 @@ export const WithdrawModal: React.FC<WithdrawModalProps> = ({
                                   </span>
                                 ) : isPending ? (
                                   /* Pill CHƯA ĐƯỢC DUYỆT */
-                                  <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold bg-amber-50 text-amber-600 dark:bg-amber-950/80 dark:text-amber-400 border border-amber-200 dark:border-amber-700/60">
+                                  <span className="light-yellow-notice inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold bg-amber-100 text-amber-900 dark:bg-amber-100 dark:text-amber-900 border border-amber-300">
                                     <span className="text-[9px]">●</span> CHƯA ĐƯỢC DUYỆT
                                   </span>
                                 ) : (

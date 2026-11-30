@@ -214,7 +214,7 @@ export const UserDropdown: React.FC<UserDropdownProps> = ({
               </p>
               <div className="flex items-center gap-1.5 mt-0.5">
                 {isAdmin ? (
-                  <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300">
+                  <span className="light-yellow-notice text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 dark:bg-amber-100 dark:text-amber-900 border border-amber-300">
                     ADMIN
                   </span>
                 ) : (user.role as string) === 'editor' ? (

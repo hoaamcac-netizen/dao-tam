@@ -188,8 +188,8 @@ export const UserInfoModal: React.FC<UserInfoModalProps> = ({
                   {user.displayName}
                 </h4>
                 <span className={`text-[10px] font-bold px-2 py-0.5 rounded ${
-                  isAdmin 
-                    ? 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300' 
+                  isAdmin
+                    ? 'light-yellow-notice bg-amber-100 text-amber-900 dark:bg-amber-100 dark:text-amber-900 border border-amber-300'
                     : isAuthor 
                     ? 'bg-blue-100 text-blue-800 dark:bg-blue-950 dark:text-blue-300' 
                     : 'bg-amber-500/10 text-amber-500 dark:text-amber-400 border border-amber-400/40 badge-reader-yellow font-extrabold'

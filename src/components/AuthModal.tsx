@@ -142,10 +142,10 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           {isInAppBrowser && (
             <div
               role="alert"
-              className="w-full p-3.5 rounded-2xl border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/50 text-amber-950 dark:text-amber-100 text-xs text-left leading-relaxed space-y-2.5"
+              className="light-yellow-notice w-full p-3.5 rounded-2xl border border-amber-300 bg-amber-100 dark:bg-amber-100 text-amber-900 dark:text-amber-900 text-xs text-left leading-relaxed space-y-2.5"
             >
               <div className="flex items-start gap-2.5">
-                <ExternalLink className="w-4 h-4 text-amber-600 dark:text-amber-400 flex-shrink-0 mt-0.5" />
+                <ExternalLink className="w-4 h-4 text-amber-900 flex-shrink-0 mt-0.5" />
                 <p className="font-semibold">
                   Trình duyệt Messenger/Zalo chặn đăng nhập Google. Vui lòng bấm dấu 3 chấm (...) góc trên bên phải &rarr; chọn Mở bằng Safari hoặc Chrome.
                 </p>
@@ -153,11 +153,11 @@ export const AuthModal: React.FC<AuthModalProps> = ({
               <button
                 type="button"
                 onClick={handleCopyCurrentUrl}
-                className="w-full py-2 px-3 rounded-xl bg-amber-100 hover:bg-amber-200 dark:bg-amber-900/60 dark:hover:bg-amber-900 text-amber-900 dark:text-amber-100 font-bold text-[11px] flex items-center justify-center gap-1.5 transition cursor-pointer"
+                className="w-full py-2 px-3 rounded-xl bg-amber-200 hover:bg-amber-300 dark:bg-amber-200 text-amber-900 dark:text-amber-900 border border-amber-400 font-bold text-[11px] flex items-center justify-center gap-1.5 transition cursor-pointer"
               >
                 {copiedUrl ? (
                   <>
-                    <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                    <Check className="w-3.5 h-3.5 text-amber-900" />
                     <span>Đã sao chép link trang web</span>
                   </>
                 ) : (
@@ -174,14 +174,14 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           {errorMsg && (
             <div className={`w-full p-3.5 rounded-2xl border text-xs flex flex-col gap-2.5 text-left leading-relaxed ${
               isOriginMismatch
-                ? 'bg-amber-50 dark:bg-amber-950/40 border-amber-300 dark:border-amber-700 text-amber-900 dark:text-amber-100'
+                ? 'light-yellow-notice bg-amber-100 dark:bg-amber-100 border-amber-300 text-amber-900 dark:text-amber-900'
                 : isPopupBlocked 
-                  ? 'bg-amber-50 dark:bg-amber-950/40 border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-200'
+                  ? 'light-yellow-notice bg-amber-100 dark:bg-amber-100 border-amber-300 text-amber-900 dark:text-amber-900'
                   : 'bg-rose-50 dark:bg-rose-950/40 border-rose-200 dark:border-rose-900/50 text-rose-700 dark:text-rose-300'
             }`}>
               <div className="flex items-start gap-2.5">
                 {isOriginMismatch || isPopupBlocked ? (
-                  <ShieldAlert className="w-4 h-4 text-amber-600 dark:text-amber-400 flex-shrink-0 mt-0.5" />
+                  <ShieldAlert className="w-4 h-4 text-amber-900 flex-shrink-0 mt-0.5" />
                 ) : (
                   <AlertCircle className="w-4 h-4 text-rose-600 dark:text-rose-400 flex-shrink-0 mt-0.5" />
                 )}
@@ -191,20 +191,20 @@ export const AuthModal: React.FC<AuthModalProps> = ({
               </div>
 
               {isOriginMismatch && (
-                <div className="mt-1 pt-2 border-t border-amber-200 dark:border-amber-800/60 text-[11px] space-y-2">
-                  <p className="font-semibold text-amber-800 dark:text-amber-300">
+                <div className="mt-1 pt-2 border-t border-amber-300 text-[11px] space-y-2">
+                  <p className="font-semibold text-amber-900">
                     Thông tin tên miền cần cấp phép trong cài đặt xác thực hệ thống:
                   </p>
-                  <ol className="list-decimal pl-4 space-y-1 text-slate-700 dark:text-slate-300">
+                  <ol className="list-decimal pl-4 space-y-1 text-amber-900">
                     <li>
                       Tên miền (Domain):
-                      <code className="block mt-0.5 p-1 bg-amber-100/80 dark:bg-amber-900/50 rounded font-mono text-[10px] break-all select-all">
+                      <code className="block mt-0.5 p-1 bg-amber-200/80 dark:bg-amber-200 text-amber-900 rounded font-mono text-[10px] break-all select-all">
                         {currentHostname}
                       </code>
                     </li>
                     <li>
                       Nguồn gốc truy cập (Origin):
-                      <code className="block mt-0.5 p-1 bg-amber-100/80 dark:bg-amber-900/50 rounded font-mono text-[10px] break-all select-all">
+                      <code className="block mt-0.5 p-1 bg-amber-200/80 dark:bg-amber-200 text-amber-900 rounded font-mono text-[10px] break-all select-all">
                         {currentOrigin}
                       </code>
                     </li>

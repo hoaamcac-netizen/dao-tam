@@ -389,7 +389,7 @@ export const RegisterCreatorModal: React.FC<RegisterCreatorModalProps> = ({
         </div>
 
         {/* Thanh quy chuẩn bắt buộc - Nổi bật rực rỡ với chữ màu vàng theo yêu cầu */}
-        <div className="mx-6 mt-4 p-3.5 bg-amber-50 dark:bg-amber-950/40 border-2 border-amber-400 rounded-2xl flex items-center justify-between shadow-xs">
+        <div className="light-yellow-notice mx-6 mt-4 p-3.5 bg-amber-100 dark:bg-amber-100 border-2 border-amber-400 rounded-2xl flex items-center justify-between shadow-xs text-amber-900 dark:text-amber-900">
           <div className="flex items-center gap-2.5 flex-wrap">
             <span className="px-2.5 py-1 bg-yellow-400 text-slate-950 font-black text-xs uppercase tracking-wider rounded-lg shadow-2xs flex items-center gap-1">
               <span>⚠️</span>

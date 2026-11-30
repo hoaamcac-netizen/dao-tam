@@ -956,7 +956,7 @@ export function removeVietnameseTones(str: string): string {
  */
 export function getChapterPublishAt(chapter?: Partial<Chapter> | null): number | undefined {
   if (!chapter) return undefined;
-  const raw = chapter.publishAt ?? chapter.scheduledPublishAt;
+  const raw = chapter.publishAt ?? chapter.scheduledPublishAt ?? (chapter as any).publishedAt;
   if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
     return raw;
   }
