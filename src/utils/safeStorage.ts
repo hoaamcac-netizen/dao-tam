@@ -75,6 +75,9 @@ export interface LightweightNovelStorage {
   mp3NamMinhCount?: number;
   mp3HangNgaCount?: number;
   latestPublishAt?: number;
+  scheduledPublishAt?: number | null;
+  latestPublicUpdate?: number;
+  publicChapterCount?: number;
   editor?: string;
   translator?: string;
   uploaderId?: string;
@@ -271,15 +274,47 @@ export function safeRemoveItem(key: string): void {
  */
 export function stripNovelForStorage(novel: any): LightweightNovelStorage {
   const chaps = Array.isArray(novel?.chapters) ? novel.chapters : [];
-  const latestCh = (chaps?.length || 0) > 0 ? chaps[(chaps?.length || 0) - 1] : null;
+  const nowMs = Date.now();
+  let publicChapterCount: number | undefined =
+    typeof novel?.publicChapterCount === 'number' && Number.isFinite(novel.publicChapterCount)
+      ? novel.publicChapterCount
+      : undefined;
+  let scheduledPublishAt: number | null | undefined =
+    typeof novel?.scheduledPublishAt === 'number' && Number.isFinite(novel.scheduledPublishAt) && novel.scheduledPublishAt > 0
+      ? novel.scheduledPublishAt
+      : novel?.scheduledPublishAt === null
+      ? null
+      : undefined;
+
+  let latestPublicChap: any = null;
+  if (chaps.length > 0) {
+    let pubCount = 0;
+    let earliestFuture: number | undefined = undefined;
+    for (const c of chaps) {
+      if (!c || c.isHidden) continue;
+      const pub = Number(c?.publishAt ?? c?.scheduledPublishAt ?? c?.publishedAt ?? 0);
+      if (Number.isFinite(pub) && pub > nowMs) {
+        if (earliestFuture === undefined || pub < earliestFuture) earliestFuture = pub;
+      } else {
+        pubCount += 1;
+        latestPublicChap = c;
+      }
+    }
+    publicChapterCount = pubCount;
+    scheduledPublishAt = earliestFuture ?? (scheduledPublishAt && scheduledPublishAt > nowMs ? scheduledPublishAt : null);
+  }
+
+  const latestCh = latestPublicChap || ((chaps?.length || 0) > 0 ? chaps[(chaps?.length || 0) - 1] : null);
   const total =
-    typeof novel?.totalChapters === 'number' && novel.totalChapters > 0
-      ? novel.totalChapters
-      : (chaps?.length || 0) > 0
-      ? chaps?.length || 0
-      : novel?.latestChapterNumber || 1;
+    typeof novel?.totalChapters === 'number' && Number.isFinite(novel.totalChapters)
+      ? Math.max(novel.totalChapters, chaps.length)
+      : chaps.length > 0
+      ? chaps.length
+      : Number(novel?.latestChapterNumber || 0);
   const latestTitle =
-    latestCh?.title || novel?.latestChapterTitle || (total ? `Chương ${total}` : undefined);
+    latestCh?.title ||
+    novel?.latestChapterTitle ||
+    (total > 0 ? `Chương ${total}` : 'Chưa có chương');
   const latestNum = latestCh?.number || novel?.latestChapterNumber || total;
 
   const hasMaleFromChapters = chaps.some(
@@ -442,6 +477,11 @@ export function stripNovelForStorage(novel: any): LightweightNovelStorage {
     ...(typeof mp3NamMinhCount === 'number' ? { mp3NamMinhCount } : {}),
     ...(typeof mp3HangNgaCount === 'number' ? { mp3HangNgaCount } : {}),
     ...(typeof latestPublishAt === 'number' ? { latestPublishAt } : {}),
+    ...(scheduledPublishAt !== undefined ? { scheduledPublishAt } : {}),
+    ...(typeof novel?.latestPublicUpdate === 'number' && Number.isFinite(novel.latestPublicUpdate)
+      ? { latestPublicUpdate: novel.latestPublicUpdate }
+      : {}),
+    ...(typeof publicChapterCount === 'number' ? { publicChapterCount } : {}),
   };
 }
 

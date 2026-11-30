@@ -55,8 +55,11 @@ import {
   getChapterAudioUrl,
   getChapterPublishAt,
   computeChapterAudioCounts,
+  computeNovelChapterScheduleSummary,
+  getNovelEffectiveSortTime,
   getNovelLatestPublishAt,
   isChapterScheduledPending,
+  isNovelPubliclyVisible,
   normalizeStoryId,
 } from '../utils/rulesAndVoices';
 import {
@@ -3420,12 +3423,47 @@ function normalizeNovelDocMetadata(docSnap: { id: string; data: () => any }): No
   });
 
   const maxNum = lightweightChapters.reduce((max, c) => Math.max(max, Number(c.number) || 0), 0);
-  const resolvedTotal = (novelData.totalChapters !== undefined && Number(novelData.totalChapters) > 0)
-    ? Number(novelData.totalChapters)
-    : Math.max(lightweightChapters?.length || 0, maxNum, (novelData as any).latestChapterNumber || 0, 1);
+  const rawTotal =
+    typeof novelData.totalChapters === 'number' && Number.isFinite(novelData.totalChapters)
+      ? Number(novelData.totalChapters)
+      : undefined;
+  const resolvedTotal =
+    rawTotal !== undefined
+      ? Math.max(rawTotal, lightweightChapters.length, maxNum)
+      : Math.max(lightweightChapters?.length || 0, maxNum, Number((novelData as any).latestChapterNumber) || 0);
 
-  const latestChap = (lightweightChapters?.length || 0) > 0 ? lightweightChapters[(lightweightChapters?.length || 0) - 1] : null;
-  const latestChapterTitle = novelData.latestChapterTitle || (latestChap?.title ? (latestChap.title.startsWith('Chương') ? latestChap.title : `Chương ${latestChap.number}: ${latestChap.title}`) : `Chương ${resolvedTotal}`);
+  const nowMs = Date.now();
+  const scheduleSummary = computeNovelChapterScheduleSummary(lightweightChapters, nowMs);
+  const resolvedPublicChapterCount =
+    lightweightChapters.length > 0
+      ? scheduleSummary.publicChapterCount
+      : typeof (novelData as any).publicChapterCount === 'number' && Number.isFinite((novelData as any).publicChapterCount)
+      ? Number((novelData as any).publicChapterCount)
+      : undefined;
+  const rawDocScheduledAt = resolveTimestampMs((novelData as any).scheduledPublishAt) || undefined;
+  const resolvedScheduledPublishAt =
+    lightweightChapters.length > 0
+      ? scheduleSummary.earliestFuturePublishAt ?? (rawDocScheduledAt && rawDocScheduledAt > nowMs ? rawDocScheduledAt : null)
+      : rawDocScheduledAt ?? ((novelData as any).scheduledPublishAt === null ? null : undefined);
+  const resolvedLatestPublicUpdate =
+    resolveTimestampMs((novelData as any).latestPublicUpdate) || undefined;
+
+  const publicChapters = lightweightChapters.filter((c) => !c.isHidden && !isChapterScheduledPending(c, nowMs));
+  const latestChap =
+    publicChapters.length > 0
+      ? publicChapters[publicChapters.length - 1]
+      : (lightweightChapters?.length || 0) > 0
+      ? lightweightChapters[(lightweightChapters?.length || 0) - 1]
+      : null;
+  const latestChapterTitle =
+    novelData.latestChapterTitle ||
+    (latestChap?.title
+      ? latestChap.title.startsWith('Chương')
+        ? latestChap.title
+        : `Chương ${latestChap.number}: ${latestChap.title}`
+      : resolvedTotal > 0
+      ? `Chương ${resolvedTotal}`
+      : 'Chưa có chương');
   const latestChapterNumber = Number((novelData as any).latestChapterNumber) || latestChap?.number || resolvedTotal;
   const resolvedCreatedAt = resolveTimestampMs((novelData as any).createdAt) || 0;
   const resolvedUpdatedAt = resolveTimestampMs(novelData.updatedAt) || resolvedCreatedAt || 0;
@@ -3450,6 +3488,7 @@ function normalizeNovelDocMetadata(docSnap: { id: string; data: () => any }): No
   return {
     ...novelData,
     id: docSnap.id,
+    isHidden: Boolean(novelData.isHidden),
     categories: resolvedCategories,
     genres: Array.isArray((novelData as any).genres) ? (novelData as any).genres : resolvedCategories,
     isShortStory: Boolean(novelData.isShortStory),
@@ -3483,6 +3522,9 @@ function normalizeNovelDocMetadata(docSnap: { id: string; data: () => any }): No
     mp3NamMinhCount: audioFlags.mp3NamMinhCount,
     mp3HangNgaCount: audioFlags.mp3HangNgaCount,
     latestPublishAt,
+    ...(resolvedPublicChapterCount !== undefined ? { publicChapterCount: resolvedPublicChapterCount } : {}),
+    ...(resolvedScheduledPublishAt !== undefined ? { scheduledPublishAt: resolvedScheduledPublishAt } : {}),
+    ...(resolvedLatestPublicUpdate !== undefined ? { latestPublicUpdate: resolvedLatestPublicUpdate } : {}),
   } as Novel;
 }
 
@@ -3490,9 +3532,10 @@ let inflightNovelsPromise: Promise<Novel[]> | null = null;
 let inflightTop10DailyHotPromise: Promise<Novel[]> | null = null;
 
 export function sortNovelsByLatestUpdated(novels: Novel[]): Novel[] {
+  const nowMs = Date.now();
   return [...(novels || [])].sort((a, b) => {
-    const timeB = Number(b.updatedAt || b.lastChapterUpdatedAt || b.createdAt || 0);
-    const timeA = Number(a.updatedAt || a.lastChapterUpdatedAt || a.createdAt || 0);
+    const timeB = getNovelEffectiveSortTime(b, nowMs);
+    const timeA = getNovelEffectiveSortTime(a, nowMs);
     if (timeB !== timeA) return timeB - timeA;
     const chapB = Number(b.lastChapterUpdatedAt || b.createdAt || 0);
     const chapA = Number(a.lastChapterUpdatedAt || a.createdAt || 0);
@@ -3573,7 +3616,7 @@ export async function fetchTop10DailyHotNovelsFromFirestore(forceRefresh: boolea
     const cached = getCachedTop10DailyHotIfFresh();
     if (Array.isArray(cached) && cached.length > 0) {
       return sortNovelsByDailyViewsDesc(
-        cached.filter((n) => n && !n.isHidden && n.publishStatus !== 'hidden')
+        cached.filter((n) => n && isNovelPubliclyVisible(n))
       ).slice(0, 10);
     }
   }
@@ -3588,7 +3631,7 @@ export async function fetchTop10DailyHotNovelsFromFirestore(forceRefresh: boolea
       const snap = await getDocs(query(novelsCol, orderBy('dailyViews', 'desc'), limit(20)));
       const normalized = (snap?.docs || [])
         .map((docSnap) => normalizeNovelDocMetadata(docSnap))
-        .filter((n) => n && n.id && n.title && !n.isHidden && n.publishStatus !== 'hidden');
+        .filter((n) => n && n.id && n.title && isNovelPubliclyVisible(n));
       const top10 = sortNovelsByDailyViewsDesc(normalized).slice(0, 10);
       if (top10.length > 0) {
         saveTop10DailyHotToStorage(top10);
@@ -4461,7 +4504,7 @@ export async function saveNovelToFirestore(
     ? Math.max(chapters?.length || 0, maxNumberInChaps)
     : ((novel.totalChapters !== undefined && novel.totalChapters >= 0)
         ? novel.totalChapters
-        : Math.max(chapters?.length || 0, maxNumberInChaps, (novel as any).latestChapterNumber || 0, 1));
+        : Math.max(chapters?.length || 0, maxNumberInChaps, (novel as any).latestChapterNumber || 0));
 
   const latestInfo = resolvePublicLatestChapterInfo(
     chapters,
@@ -4475,16 +4518,39 @@ export async function saveNovelToFirestore(
   const strippedChapters = (chapters || []).map(stripChapterContent);
   const audioFlags = computeNovelAudioFlags(chapters, novel);
   const latestPublishAt = getNovelLatestPublishAt(novel, chapters) || undefined;
+  const scheduleSummary = computeNovelChapterScheduleSummary(chapters, nowTs);
+  const nextScheduledPublishAt =
+    chapters.length > 0
+      ? scheduleSummary.earliestFuturePublishAt ??
+        (typeof novel.scheduledPublishAt === 'number' && novel.scheduledPublishAt > nowTs
+          ? novel.scheduledPublishAt
+          : null)
+      : novel.scheduledPublishAt ?? null;
+  const resolvedPublicCount =
+    chapters.length > 0
+      ? scheduleSummary.publicChapterCount
+      : typeof novel.publicChapterCount === 'number'
+      ? novel.publicChapterCount
+      : effectiveTotalChapters;
+  const hasPublicRightNow = resolvedPublicCount > 0;
+  const nextUpdatedAt = hasPublicRightNow
+    ? (novel.updatedAt || nowTs)
+    : (novel.updatedAt || novel.createdAt || nowTs);
+  const nextLatestPublicUpdate = hasPublicRightNow
+    ? (shouldSyncChapters ? nowTs : (novel.latestPublicUpdate ?? novel.updatedAt ?? nowTs))
+    : novel.latestPublicUpdate;
 
   const payloadData: any = {
     ...novel,
+    isHidden: Boolean(novel.isHidden),
+    publishStatus: novel.isHidden ? 'hidden' : (novel.publishStatus === 'pending_approval' || novel.publishStatus === 'rejected' ? novel.publishStatus : 'published'),
     status: novel.status || 'Đang ra',
     totalChapters: effectiveTotalChapters,
     latestChapterTitle: latestInfo.latestChapterTitle,
     latestChapterNumber: latestInfo.latestChapterNumber || (shouldSyncChapters ? effectiveTotalChapters : ((novel as any).latestChapterNumber || effectiveTotalChapters)),
     lastUpdated: novel.lastUpdated || 'Vừa xong',
-    updatedAt: nowTs,
-    lastChapterUpdatedAt: shouldSyncChapters ? nowTs : (novel.lastChapterUpdatedAt ?? novel.updatedAt ?? nowTs),
+    updatedAt: nextUpdatedAt,
+    lastChapterUpdatedAt: shouldSyncChapters && hasPublicRightNow ? nowTs : (novel.lastChapterUpdatedAt ?? novel.updatedAt ?? nowTs),
     chapters: strippedChapters,
     hasAudio: audioFlags.hasAudio,
     hasMaleAudio: audioFlags.hasMaleAudio,
@@ -4512,6 +4578,9 @@ export async function saveNovelToFirestore(
           isYoutubeVipLocked: Boolean(novel.isYoutubeVipLocked),
         }),
     latestPublishAt,
+    scheduledPublishAt: nextScheduledPublishAt,
+    publicChapterCount: resolvedPublicCount,
+    latestPublicUpdate: nextLatestPublicUpdate,
   };
 
   if (options?.preserveYoutubeFields) {
@@ -4589,16 +4658,20 @@ export async function saveNovelWithInitialChaptersBatch(
   );
   const audioFlags = computeNovelAudioFlags(cleanChapters, novel);
   const latestPublishAt = getNovelLatestPublishAt(novel, cleanChapters) || undefined;
+  const initScheduleSummary = computeNovelChapterScheduleSummary(cleanChapters, nowTs);
+  const initHasPublic = initScheduleSummary.publicChapterCount > 0;
 
   const novelPayload = cleanUndefinedFields({
     ...novel,
+    isHidden: Boolean(novel.isHidden),
+    publishStatus: novel.isHidden ? 'hidden' : 'published',
     status: novel.status || 'Đang ra',
     totalChapters: effectiveTotal,
     latestChapterTitle: latestInfo.latestChapterTitle,
     latestChapterNumber: latestInfo.latestChapterNumber || effectiveTotal,
     lastUpdated: 'Vừa xong',
-    updatedAt: nowTs,
-    lastChapterUpdatedAt: novel.lastChapterUpdatedAt || nowTs,
+    updatedAt: initHasPublic ? nowTs : (novel.updatedAt || novel.createdAt || nowTs),
+    lastChapterUpdatedAt: initHasPublic ? (novel.lastChapterUpdatedAt || nowTs) : (novel.lastChapterUpdatedAt || novel.createdAt || nowTs),
     chapters: strippedChapters,
     hasAudio: audioFlags.hasAudio,
     hasMaleAudio: audioFlags.hasMaleAudio,
@@ -4618,6 +4691,11 @@ export async function saveNovelWithInitialChaptersBatch(
     youtubeLink: typeof novel.youtubeLink === 'string' ? novel.youtubeLink.trim() : '',
     isYoutubeVipLocked: Boolean(novel.isYoutubeVipLocked),
     latestPublishAt,
+    scheduledPublishAt:
+      initScheduleSummary.earliestFuturePublishAt ??
+      (typeof novel.scheduledPublishAt === 'number' && novel.scheduledPublishAt > nowTs ? novel.scheduledPublishAt : null),
+    publicChapterCount: initScheduleSummary.publicChapterCount,
+    latestPublicUpdate: initHasPublic ? nowTs : novel.latestPublicUpdate,
   });
 
   const batch = writeBatch(db);
@@ -4720,14 +4798,39 @@ export async function saveBatchChaptersToFirestore(
   const latestPublishAt = getNovelLatestPublishAt(updatedNovel, mergedTOC) || undefined;
 
   const nowTs = Date.now();
+  const batchScheduleSummary = computeNovelChapterScheduleSummary(mergedTOC, nowTs);
+  // Kiểm tra xem trong lô chương vừa thêm có chương nào công khai ngay bây giờ không.
+  // Nếu TOÀN BỘ chương mới đều là hẹn giờ tương lai -> KHÔNG ghi đè updatedAt / lastChapterUpdatedAt lên thời điểm hiện tại!
+  const hasAnyImmediatePublicNewChapter = newChapters.some(
+    (c) => !c.isHidden && !isChapterScheduledPending(c, nowTs)
+  );
+  const prevUpdatedAt = updatedNovel.updatedAt || updatedNovel.createdAt || nowTs;
+  const prevLastChapUpdatedAt = updatedNovel.lastChapterUpdatedAt || prevUpdatedAt;
+  const nextScheduledAt = batchScheduleSummary.earliestFuturePublishAt ?? null;
+
   const rootUpdateData = cleanUndefinedFields({
     status: updatedNovel.status || 'Đang ra',
     totalChapters: effectiveTotalChapters,
-    latestChapterTitle: latestInfo.latestChapterTitle,
-    latestChapterNumber: latestInfo.latestChapterNumber || effectiveTotalChapters,
-    lastUpdated: 'Vừa xong',
-    updatedAt: nowTs,
-    lastChapterUpdatedAt: nowTs,
+    latestChapterTitle:
+      batchScheduleSummary.publicChapterCount > 0 ? latestInfo.latestChapterTitle : 'Chưa có chương',
+    latestChapterNumber:
+      batchScheduleSummary.publicChapterCount > 0
+        ? (latestInfo.latestChapterNumber || effectiveTotalChapters)
+        : 0,
+    lastUpdated: hasAnyImmediatePublicNewChapter ? 'Vừa xong' : (updatedNovel.lastUpdated || 'Đang hẹn giờ'),
+    ...(hasAnyImmediatePublicNewChapter
+      ? {
+          updatedAt: nowTs,
+          lastChapterUpdatedAt: nowTs,
+          latestPublicUpdate: nowTs,
+        }
+      : {
+          updatedAt: prevUpdatedAt,
+          lastChapterUpdatedAt: prevLastChapUpdatedAt,
+          ...(typeof updatedNovel.latestPublicUpdate === 'number'
+            ? { latestPublicUpdate: updatedNovel.latestPublicUpdate }
+            : {}),
+        }),
     chapters: mergedTOC,
     hasAudio: audioFlags.hasAudio,
     hasMaleAudio: audioFlags.hasMaleAudio,
@@ -4735,6 +4838,8 @@ export async function saveBatchChaptersToFirestore(
     mp3NamMinhCount: audioFlags.mp3NamMinhCount,
     mp3HangNgaCount: audioFlags.mp3HangNgaCount,
     latestPublishAt,
+    scheduledPublishAt: nextScheduledAt,
+    publicChapterCount: batchScheduleSummary.publicChapterCount,
   });
 
   // 1. OPTIMISTIC UI: Lưu cache các chương vào localStorage v2 tức thì
@@ -5623,17 +5728,28 @@ export async function addSingleChapterToFirestore(
     );
     const latestPublishAt = getNovelLatestPublishAt(novelMeta, metaChapsPool) || undefined;
     const audioFlags = strippedMetaChapters ? computeNovelAudioFlags(strippedMetaChapters, novelMeta) : null;
+    const singleScheduleSummary = computeNovelChapterScheduleSummary(metaChapsPool, nowTs);
+    const isThisChapterPublicNow = !chapter.isHidden && !isChapterScheduledPending(chapter, nowTs);
 
     const rootPatch = cleanUndefinedFields({
-      latestChapterTitle: latestInfo.latestChapterTitle,
-      latestChapterNumber: latestInfo.latestChapterNumber,
-      lastUpdated: 'Vừa xong',
-      updatedAt: nowTs,
-      lastChapterUpdatedAt: nowTs,
+      latestChapterTitle:
+        singleScheduleSummary.publicChapterCount > 0 ? latestInfo.latestChapterTitle : 'Chưa có chương',
+      latestChapterNumber:
+        singleScheduleSummary.publicChapterCount > 0 ? latestInfo.latestChapterNumber : 0,
+      lastUpdated: isThisChapterPublicNow ? 'Vừa xong' : (novelMeta?.lastUpdated || 'Đang hẹn giờ'),
+      ...(isThisChapterPublicNow
+        ? {
+            updatedAt: nowTs,
+            lastChapterUpdatedAt: nowTs,
+            latestPublicUpdate: nowTs,
+          }
+        : {}),
       status: novelMeta?.status,
       totalChapters: novelMeta?.totalChapters,
       chapters: strippedMetaChapters,
       latestPublishAt,
+      scheduledPublishAt: singleScheduleSummary.earliestFuturePublishAt ?? null,
+      publicChapterCount: singleScheduleSummary.publicChapterCount,
       ...(audioFlags
         ? {
             hasAudio: audioFlags.hasAudio,
@@ -5747,8 +5863,15 @@ export async function toggleHideNovelInFirestore(novelId: string, isHidden: bool
     publishStatus: isHidden ? 'hidden' : 'published',
   };
 
-  await setDoc(doc(db, 'novels', novelId), updatePayload, { merge: true });
-  invalidateNovelsCache();
+  try {
+    await updateDoc(doc(db, 'novels', novelId), updatePayload);
+  } catch (err: any) {
+    if (err?.code === 'not-found') {
+      await setDoc(doc(db, 'novels', novelId), updatePayload, { merge: true });
+    } else {
+      throw err;
+    }
+  }
 }
 
 /* ==========================================================================

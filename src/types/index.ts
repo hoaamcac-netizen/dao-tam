@@ -106,6 +106,9 @@ export interface Novel {
   mp3NamMinhCount?: number;
   mp3HangNgaCount?: number;
   latestPublishAt?: number;
+  scheduledPublishAt?: number | null;
+  latestPublicUpdate?: number;
+  publicChapterCount?: number;
   flowerCount?: number; // Số hoa được bạn đọc và BQT đề cử
   coinCount?: number; // Tổng số xu được bạn đọc donate
   fullBookPriceXu: number;
@@ -155,6 +158,8 @@ export interface NovelSubmission {
     accountHolder: string;
   };
   isCreatorApplication?: boolean; // Đơn đăng ký từ Độc Giả nâng cấp thành Tác Giả / Editor
+  isHidden?: boolean;
+  scheduledPublishAt?: number;
   submittedAt: number;
   status: 'pending' | 'approved' | 'rejected';
   rejectionReason?: string;

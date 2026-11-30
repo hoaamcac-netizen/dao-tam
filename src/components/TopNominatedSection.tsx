@@ -2,6 +2,7 @@ import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react'
 import { Novel, UserProfile } from '../types';
 import { Trophy, Sparkles, ChevronLeft, ChevronRight } from 'lucide-react';
 import StoryCard, { StoryCardNovel } from './StoryCard';
+import { isNovelPubliclyVisible } from '../utils/rulesAndVoices';
 
 export type MainCategoryLabel = 'Đam Mỹ' | 'Truyện Nam' | 'Truyện Nữ';
 
@@ -85,7 +86,7 @@ export const TopNominatedSection: React.FC<TopNominatedSectionProps> = ({
   // Sắp xếp theo số lượt đề cử/hoa giảm dần và lấy top 12
   const top12Novels = useMemo(() => {
     return [...(novels || [])]
-      .filter((n) => !n.isHidden && n.publishStatus !== 'hidden')
+      .filter((n) => isNovelPubliclyVisible(n))
       .sort((a, b) => (b.flowerCount || 0) - (a.flowerCount || 0))
       .slice(0, 12);
   }, [novels]);

@@ -1,5 +1,6 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useRef } from 'react';
 import { Novel } from '../types';
+import { getNovelPublicVisibilityInfo, formatScheduleShort } from '../utils/rulesAndVoices';
 import { 
   Search, 
   Plus, 
@@ -14,7 +15,8 @@ import {
   Trash2,
   AlertTriangle,
   CheckCircle2,
-  BookOpen
+  BookOpen,
+  Clock
 } from 'lucide-react';
 
 export interface NovelManagementTableProps {
@@ -50,6 +52,8 @@ export const NovelManagementTable: React.FC<NovelManagementTableProps> = ({
 }) => {
   const [searchTerm, setSearchTerm] = useState('');
   const [confirmDeleteNovel, setConfirmDeleteNovel] = useState<Novel | null>(null);
+  const [lockingHideIds, setLockingHideIds] = useState<Set<string>>(new Set());
+  const lockingHideIdsRef = useRef<Set<string>>(new Set());
   
   // Local state for fast reactive toggle feedback before syncing
   const [localFlags, setLocalFlags] = useState<{
@@ -172,6 +176,8 @@ export const NovelManagementTable: React.FC<NovelManagementTableProps> = ({
                 const isOriginalActive = flags.isOriginal !== undefined ? flags.isOriginal : !!novel.isOriginal;
                 const isCompletedActive = flags.isCompleted !== undefined ? flags.isCompleted : (novel.status === 'Hoàn thành' || novel.status === 'Full');
                 const isHidden = !!novel.isHidden;
+                const visibilityInfo = getNovelPublicVisibilityInfo(novel);
+                const isLockingHide = lockingHideIds.has(novel.id);
 
                 return (
                   <tr key={novel.id} className="hover:bg-slate-50/70 transition-colors">
@@ -219,11 +225,20 @@ export const NovelManagementTable: React.FC<NovelManagementTableProps> = ({
 
                     {/* Cột 4: Trạng thái (Tag Hoạt động, Checkbox/Switch Từ ngữ nhạy cảm, Checkbox Truyện sáng tác, Checkbox Hoàn thành) */}
                     <td className="py-4 px-4 align-top space-y-2">
-                      {/* Tag Hoạt động hoặc Tạm ẩn */}
-                      <div>
+                      {/* Tag Hoạt động, Đang hẹn giờ hoặc Đang ẩn */}
+                      <div className="flex flex-wrap items-center gap-1.5">
                         {isHidden ? (
-                          <span className="inline-block bg-slate-500 text-white text-[11px] font-bold px-2.5 py-0.5 rounded">
-                            Tạm ẩn
+                          <span className="inline-flex items-center gap-1 bg-rose-100 text-rose-800 border border-rose-300 text-[11px] font-bold px-2.5 py-0.5 rounded">
+                            <EyeOff className="w-3 h-3" /> Đang ẩn
+                          </span>
+                        ) : visibilityInfo.isScheduledPending ? (
+                          <span className="light-yellow-notice inline-flex items-center gap-1 bg-amber-100 dark:bg-amber-100 text-amber-900 dark:text-amber-900 border border-amber-300 text-[11px] font-bold px-2.5 py-0.5 rounded">
+                            <Clock className="w-3 h-3 text-amber-900" />
+                            Đang hẹn giờ{visibilityInfo.nextScheduledAt ? ` (${formatScheduleShort(visibilityInfo.nextScheduledAt)})` : ''}
+                          </span>
+                        ) : !visibilityInfo.hasPublicChapter ? (
+                          <span className="inline-block bg-slate-200 text-slate-700 text-[11px] font-bold px-2.5 py-0.5 rounded">
+                            Chưa có chương
                           </span>
                         ) : (
                           <span className="inline-block bg-emerald-500 text-white text-[11px] font-bold px-2.5 py-0.5 rounded">
@@ -334,10 +349,23 @@ export const NovelManagementTable: React.FC<NovelManagementTableProps> = ({
                         {/* 6. Ẩn truyện / Bỏ ẩn (xám) */}
                         <button
                           type="button"
-                          onClick={() => onToggleHideNovel?.(novel.id)}
-                          className="w-full py-1 px-3 rounded-full bg-slate-800 hover:bg-slate-700 text-white font-semibold text-xs text-center shadow-2xs transition cursor-pointer"
+                          disabled={isLockingHide}
+                          onClick={async () => {
+                            if (lockingHideIdsRef.current.has(novel.id)) return;
+                            lockingHideIdsRef.current.add(novel.id);
+                            setLockingHideIds(new Set(lockingHideIdsRef.current));
+                            try {
+                              await onToggleHideNovel?.(novel.id);
+                            } finally {
+                              lockingHideIdsRef.current.delete(novel.id);
+                              setLockingHideIds(new Set(lockingHideIdsRef.current));
+                            }
+                          }}
+                          className={`w-full py-1 px-3 rounded-full text-white font-semibold text-xs text-center shadow-2xs transition cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed ${
+                            isHidden ? 'bg-emerald-600 hover:bg-emerald-500' : 'bg-slate-800 hover:bg-slate-700'
+                          }`}
                         >
-                          {isHidden ? 'Hiện truyện' : 'Ẩn truyện'}
+                          {isLockingHide ? 'Đang lưu...' : isHidden ? 'Hiện truyện' : 'Ẩn truyện'}
                         </button>
 
                         {/* 7. Xóa truyện (đỏ) */}

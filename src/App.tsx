@@ -33,6 +33,10 @@ import {
   getChapterAudioUrl,
   getNovelLatestPublishAt,
   isChapterVisibleToReader,
+  isChapterScheduledPending,
+  computeNovelChapterScheduleSummary,
+  isNovelPubliclyVisible,
+  getNovelEffectiveSortTime,
   isUserOwnerOrAdmin,
   getChapterPublishAt,
   computeChapterAudioCounts,
@@ -2010,7 +2014,10 @@ function DaoTamApp() {
     const chapters = exists
       ? (existingChapters || []).map((c) => (Number(c.number) === Number(chapterData.number) ? { ...c, ...newChapter } : c))
       : [...existingChapters, newChapter].sort((a, b) => Number(a.number) - Number(b.number));
-    const visibleChaps = chapters.filter((c) => isChapterVisibleToReader(c, false));
+    const nowTs = Date.now();
+    const visibleChaps = chapters.filter((c) => isChapterVisibleToReader(c, false, nowTs));
+    const scheduleSummary = computeNovelChapterScheduleSummary(chapters, nowTs);
+    const isThisChapPublicNow = !newChapter.isHidden && !isChapterScheduledPending(newChapter, nowTs);
     const latestChap =
       visibleChaps.length > 0
         ? visibleChaps[visibleChaps.length - 1]
@@ -2020,18 +2027,28 @@ function DaoTamApp() {
     const latestPublishAt = getNovelLatestPublishAt(currentNovel, chapters) || undefined;
 
     const fallback = createFallbackNovel(novelId, user?.displayName || 'Tác giả');
+    const prevUpdatedAt = currentNovel?.updatedAt || currentNovel?.createdAt || nowTs;
     const updatedNovelTarget: Novel = {
       ...(currentNovel || fallback),
       chapters,
       totalChapters: Math.max(currentNovel?.totalChapters || 0, chapters?.length || 0),
-      latestChapterTitle: latestChap?.title
-        ? (latestChap.title.startsWith('Chương') ? latestChap.title : `Chương ${latestChap.number}: ${latestChap.title}`)
-        : currentNovel?.latestChapterTitle,
-      latestChapterNumber: latestChap?.number ?? currentNovel?.latestChapterNumber,
+      latestChapterTitle:
+        scheduleSummary.publicChapterCount > 0 && latestChap?.title
+          ? (latestChap.title.startsWith('Chương') ? latestChap.title : `Chương ${latestChap.number}: ${latestChap.title}`)
+          : scheduleSummary.publicChapterCount === 0
+          ? 'Chưa có chương'
+          : currentNovel?.latestChapterTitle,
+      latestChapterNumber:
+        scheduleSummary.publicChapterCount > 0
+          ? (latestChap?.number ?? currentNovel?.latestChapterNumber)
+          : 0,
       latestPublishAt,
-      updatedAt: Date.now(),
-      lastChapterUpdatedAt: Date.now(),
-      lastUpdated: 'Vừa xong',
+      scheduledPublishAt: scheduleSummary.earliestFuturePublishAt ?? null,
+      publicChapterCount: scheduleSummary.publicChapterCount,
+      updatedAt: isThisChapPublicNow ? nowTs : prevUpdatedAt,
+      lastChapterUpdatedAt: isThisChapPublicNow ? nowTs : (currentNovel?.lastChapterUpdatedAt || prevUpdatedAt),
+      latestPublicUpdate: isThisChapPublicNow ? nowTs : currentNovel?.latestPublicUpdate,
+      lastUpdated: isThisChapPublicNow ? 'Vừa xong' : (currentNovel?.lastUpdated || 'Đang hẹn giờ'),
     };
 
     setNovels((prev) => {
@@ -2129,7 +2146,12 @@ function DaoTamApp() {
     }));
     const combined = Array.from(chapterMap.values()).sort((a, b) => Number(a.number) - Number(b.number));
     const maxChapNum = combined.reduce((acc, c) => Math.max(acc, Number(c.number) || 0), 0);
-    const visibleCombined = combined.filter((c) => isChapterVisibleToReader(c, false));
+    const nowTs = Date.now();
+    const visibleCombined = combined.filter((c) => isChapterVisibleToReader(c, false, nowTs));
+    const batchScheduleSummary = computeNovelChapterScheduleSummary(combined, nowTs);
+    const hasAnyPublicNewChap = safeNewChapters.some(
+      (c) => !c.isHidden && !isChapterScheduledPending(c, nowTs)
+    );
     const latestChap =
       visibleCombined.length > 0
         ? visibleCombined[visibleCombined.length - 1]
@@ -2142,20 +2164,30 @@ function DaoTamApp() {
       : (currentNovel?.status || 'Đang ra');
 
     const totalCount = Math.max(currentNovel?.totalChapters || 0, combined?.length || 0, maxChapNum);
+    const prevUpdatedAt = currentNovel?.updatedAt || currentNovel?.createdAt || nowTs;
 
     const updatedNovelTarget: Novel = {
       ...(currentNovel || fallback),
       status: finalStatus,
       chapters: combined,
       totalChapters: totalCount,
-      latestChapterTitle: latestChap?.title
-        ? (latestChap.title.startsWith('Chương') ? latestChap.title : `Chương ${latestChap.number}: ${latestChap.title}`)
-        : currentNovel?.latestChapterTitle || `Chương ${totalCount}`,
-      latestChapterNumber: latestChap?.number || currentNovel?.latestChapterNumber || totalCount,
+      latestChapterTitle:
+        batchScheduleSummary.publicChapterCount > 0 && latestChap?.title
+          ? (latestChap.title.startsWith('Chương') ? latestChap.title : `Chương ${latestChap.number}: ${latestChap.title}`)
+          : batchScheduleSummary.publicChapterCount === 0
+          ? 'Chưa có chương'
+          : currentNovel?.latestChapterTitle || `Chương ${totalCount}`,
+      latestChapterNumber:
+        batchScheduleSummary.publicChapterCount > 0
+          ? (latestChap?.number || currentNovel?.latestChapterNumber || totalCount)
+          : 0,
       latestPublishAt,
-      updatedAt: Date.now(),
-      lastChapterUpdatedAt: Date.now(),
-      lastUpdated: 'Vừa xong',
+      scheduledPublishAt: batchScheduleSummary.earliestFuturePublishAt ?? null,
+      publicChapterCount: batchScheduleSummary.publicChapterCount,
+      updatedAt: hasAnyPublicNewChap ? nowTs : prevUpdatedAt,
+      lastChapterUpdatedAt: hasAnyPublicNewChap ? nowTs : (currentNovel?.lastChapterUpdatedAt || prevUpdatedAt),
+      latestPublicUpdate: hasAnyPublicNewChap ? nowTs : currentNovel?.latestPublicUpdate,
+      lastUpdated: hasAnyPublicNewChap ? 'Vừa xong' : (currentNovel?.lastUpdated || 'Đang hẹn giờ'),
     };
 
     setNovels((prev) => {
@@ -2303,16 +2335,18 @@ function DaoTamApp() {
       }
       invalidateUserOwnedNovelsCache();
       clearNovelsStorageCache();
-      // Bắn thông báo cho độc giả đang theo dõi tác giả / nhà đăng truyện
-      notifyFollowersOfNewNovel(newNovel.author, newNovel.title, newNovel.id, {
-        creatorId: resolvedUid,
-        creatorEmail: resolvedEmail,
-        editorName: newNovel.editor,
-        submittedByUserName: newNovel.submittedBy?.userName,
-        displayLabel: resolvedName,
-      }).catch((err) => {
-        console.error('Lỗi gửi thông báo cho follower:', err);
-      });
+      // CHỈ bắn thông báo cho độc giả nếu truyện không ở trạng thái tạm ẩn và đã công khai
+      if (!newNovel.isHidden && isNovelPubliclyVisible(newNovel)) {
+        notifyFollowersOfNewNovel(newNovel.author, newNovel.title, newNovel.id, {
+          creatorId: resolvedUid,
+          creatorEmail: resolvedEmail,
+          editorName: newNovel.editor,
+          submittedByUserName: newNovel.submittedBy?.userName,
+          displayLabel: resolvedName,
+        }).catch((err) => {
+          console.error('Lỗi gửi thông báo cho follower:', err);
+        });
+      }
     } catch (err) {
       console.warn('Could not save novel to Firestore:', err);
     }
@@ -2417,9 +2451,18 @@ function DaoTamApp() {
           (typeof sub.youtubeUrl === 'string' ? sub.youtubeUrl.trim() : ''),
         isYoutubeVipLocked: Boolean(hasAnyApprovedYoutube && sub.isYoutubeVipLocked),
         status: 'Đang ra',
-        publishStatus: 'published',
+        isHidden: Boolean(sub.isHidden),
+        publishStatus: sub.isHidden ? 'hidden' : 'published',
         isHot: true,
         totalChapters: approvedChapters?.length || 0,
+        ...(() => {
+          const summary = computeNovelChapterScheduleSummary(approvedChapters);
+          return {
+            publicChapterCount: summary.publicChapterCount,
+            scheduledPublishAt: summary.earliestFuturePublishAt ?? null,
+            latestPublicUpdate: summary.latestPublicChapterPublishAt,
+          };
+        })(),
         views: 0,
         dailyViews: 0,
         rating: 5.0,
@@ -2453,16 +2496,18 @@ function DaoTamApp() {
       invalidateUserOwnedNovelsCache();
       clearNovelsStorageCache();
 
-      // Gửi thông báo cho tất cả độc giả đang theo dõi tác giả / nhà đăng truyện
-      notifyFollowersOfNewNovel(sub.author, sub.title, approvedNovel.id, {
-        creatorId: sub.submittedBy?.userId,
-        creatorEmail: sub.submittedBy?.userEmail,
-        editorName: sub.editor,
-        submittedByUserName: sub.submittedBy?.userName,
-        displayLabel: sub.editor || sub.submittedBy?.userName || sub.author,
-      }).catch((err) => {
-        console.error('Lỗi gửi thông báo cho follower:', err);
-      });
+      // Gửi thông báo cho tất cả độc giả đang theo dõi tác giả / nhà đăng truyện (chỉ khi truyện công khai)
+      if (!approvedNovel.isHidden && isNovelPubliclyVisible(approvedNovel)) {
+        notifyFollowersOfNewNovel(sub.author, sub.title, approvedNovel.id, {
+          creatorId: sub.submittedBy?.userId,
+          creatorEmail: sub.submittedBy?.userEmail,
+          editorName: sub.editor,
+          submittedByUserName: sub.submittedBy?.userName,
+          displayLabel: sub.editor || sub.submittedBy?.userName || sub.author,
+        }).catch((err) => {
+          console.error('Lỗi gửi thông báo cho follower:', err);
+        });
+      }
 
       // Nâng cấp quyền tác giả & gửi thông báo phê duyệt vào tài khoản người nộp trong Firestore
       if (sub.submittedBy?.userId || sub.submittedBy?.userEmail) {
@@ -2560,51 +2605,67 @@ function DaoTamApp() {
     }
   };
 
-  // Ẩn hoặc Hiện truyện (Dành cho Quản Trị Viên)
+  // Chống bấm đúp khi ẩn/hiện truyện (1 lần bấm = đúng 1 updateDoc, 0 lượt đọc tải lại)
+  const togglingHideNovelIdsRef = useRef<Set<string>>(new Set());
+  const [togglingHideNovelIds, setTogglingHideNovelIds] = useState<Set<string>>(new Set());
+
+  // Ẩn hoặc Hiện truyện (Dành cho Quản Trị Viên & Chủ truyện)
   const handleToggleHideNovel = async (novelId: string) => {
+    if (!novelId || togglingHideNovelIdsRef.current.has(novelId)) return;
+
     const targetNovel = novels.find((n) => n.id === novelId) || (selectedNovel?.id === novelId ? selectedNovel : null);
-    const nextHiddenState = !(targetNovel?.isHidden);
+    const prevHiddenState = Boolean(targetNovel?.isHidden);
+    const nextHiddenState = !prevHiddenState;
     const novelTitle = targetNovel?.title || novelId;
 
-    setNovels((prev) => {
-      const next = prev.map((n) => {
-        if (n.id === novelId) {
-          return {
-            ...n,
-            isHidden: nextHiddenState,
-            publishStatus: (nextHiddenState ? 'hidden' : 'published') as 'hidden' | 'published',
-          };
-        }
-        return n;
-      });
-      saveNovelsToStorage(next);
-      return next;
-    });
+    togglingHideNovelIdsRef.current.add(novelId);
+    setTogglingHideNovelIds(new Set(togglingHideNovelIdsRef.current));
 
-    if (selectedNovel && selectedNovel.id === novelId) {
+    const applyHiddenState = (hiddenVal: boolean) => {
+      setNovels((prev) => {
+        const next = prev.map((n) => {
+          if (n.id === novelId) {
+            return {
+              ...n,
+              isHidden: hiddenVal,
+              publishStatus: (hiddenVal ? 'hidden' : 'published') as 'hidden' | 'published',
+            };
+          }
+          return n;
+        });
+        saveNovelsToStorage(next);
+        return next;
+      });
+
       setSelectedNovel((prev) =>
-        prev
+        prev && prev.id === novelId
           ? {
               ...prev,
-              isHidden: nextHiddenState,
-              publishStatus: nextHiddenState ? 'hidden' : 'published',
+              isHidden: hiddenVal,
+              publishStatus: hiddenVal ? 'hidden' : 'published',
             }
-          : null
+          : prev
       );
-    }
+    };
+
+    applyHiddenState(nextHiddenState);
 
     try {
       await toggleHideNovelInFirestore(novelId, nextHiddenState);
-      clearNovelsStorageCache();
       showGlobalBanner(
         nextHiddenState 
-          ? `Đã ẩn truyện "${novelTitle}" khỏi trang chủ thành công!` 
-          : `Đã hiển thị lại truyện "${novelTitle}" trên trang chủ!`,
+          ? `Đã ẩn truyện "${novelTitle}" khỏi độc giả thành công!` 
+          : `Đã hiển thị lại truyện "${novelTitle}" công khai!`,
         'success'
       );
     } catch (err: any) {
+      // Hoàn tác state nếu Firestore cập nhật thất bại
+      applyHiddenState(prevHiddenState);
       console.warn('Could not toggle hide novel in Firestore:', err);
       showGlobalBanner(`Lỗi khi cập nhật trạng thái ẩn/hiện: ${err?.message || 'Thất bại'}`, 'error');
+    } finally {
+      togglingHideNovelIdsRef.current.delete(novelId);
+      setTogglingHideNovelIds(new Set(togglingHideNovelIdsRef.current));
     }
   };
 
@@ -2781,13 +2842,28 @@ function DaoTamApp() {
       }
     }
 
+    const nowMs = Date.now();
+    const scheduleSummary = computeNovelChapterScheduleSummary(sorted, nowMs);
+    const savedIsFutureScheduled = Boolean(
+      savedChapter &&
+      typeof savedChapter.publishAt === 'number' &&
+      savedChapter.publishAt > nowMs
+    );
+
     const patchNovel = (n: Novel): Novel => ({
       ...n,
       chapters: sorted,
       totalChapters: sorted.length,
+      publicChapterCount: scheduleSummary.publicChapterCount,
+      scheduledPublishAt: scheduleSummary.earliestFuturePublishAt ?? null,
+      latestPublicUpdate:
+        scheduleSummary.latestPublicChapterPublishAt ?? n.latestPublicUpdate,
       latestChapterNumber: latestChap ? Number(latestChap.number) : 0,
       latestChapterTitle: nextLatestTitle,
-      updatedAt: Date.now(),
+      updatedAt:
+        savedIsFutureScheduled || scheduleSummary.publicChapterCount === 0
+          ? n.updatedAt || nowMs
+          : nowMs,
     });
 
     setNovels((prev) => {
@@ -2846,7 +2922,10 @@ function DaoTamApp() {
       ? (existingChapters || []).map((c) => (Number(c.number) === Number(chapterData.number) ? { ...c, ...newChapter } : c))
       : [...(existingChapters || []), newChapter].sort((a, b) => Number(a.number) - Number(b.number));
 
-    const visibleMerged = mergedChapters.filter((c) => isChapterVisibleToReader(c, false));
+    const nowTs = Date.now();
+    const visibleMerged = mergedChapters.filter((c) => isChapterVisibleToReader(c, false, nowTs));
+    const singleScheduleSummary = computeNovelChapterScheduleSummary(mergedChapters, nowTs);
+    const isNewChapPublicNow = !newChapter.isHidden && !isChapterScheduledPending(newChapter, nowTs);
     const latestChap =
       visibleMerged.length > 0
         ? visibleMerged[visibleMerged.length - 1]
@@ -2858,6 +2937,7 @@ function DaoTamApp() {
       : (currentNovel?.status || 'Đang ra');
 
     const totalCount = Math.max(currentNovel?.totalChapters || 0, mergedChapters?.length || 0, chapterData.number);
+    const prevUpdatedAt = currentNovel?.updatedAt || currentNovel?.createdAt || nowTs;
 
     const fallback = createFallbackNovel(novelId, user?.displayName || 'Tác giả');
     const updatedNovelTarget: Novel = {
@@ -2865,14 +2945,23 @@ function DaoTamApp() {
       status: finalStatus,
       chapters: mergedChapters,
       totalChapters: totalCount,
-      latestChapterTitle: latestChap?.title
-        ? (latestChap.title.startsWith('Chương') ? latestChap.title : `Chương ${latestChap.number}: ${latestChap.title}`)
-        : currentNovel?.latestChapterTitle || `Chương ${chapterData.number}: ${chapterData.title}`,
-      latestChapterNumber: latestChap?.number || currentNovel?.latestChapterNumber || chapterData.number,
+      latestChapterTitle:
+        singleScheduleSummary.publicChapterCount > 0 && latestChap?.title
+          ? (latestChap.title.startsWith('Chương') ? latestChap.title : `Chương ${latestChap.number}: ${latestChap.title}`)
+          : singleScheduleSummary.publicChapterCount === 0
+          ? 'Chưa có chương'
+          : currentNovel?.latestChapterTitle || `Chương ${chapterData.number}: ${chapterData.title}`,
+      latestChapterNumber:
+        singleScheduleSummary.publicChapterCount > 0
+          ? (latestChap?.number || currentNovel?.latestChapterNumber || chapterData.number)
+          : 0,
       latestPublishAt,
-      updatedAt: Date.now(),
-      lastChapterUpdatedAt: Date.now(),
-      lastUpdated: 'Vừa xong',
+      scheduledPublishAt: singleScheduleSummary.earliestFuturePublishAt ?? null,
+      publicChapterCount: singleScheduleSummary.publicChapterCount,
+      updatedAt: isNewChapPublicNow ? nowTs : prevUpdatedAt,
+      lastChapterUpdatedAt: isNewChapPublicNow ? nowTs : (currentNovel?.lastChapterUpdatedAt || prevUpdatedAt),
+      latestPublicUpdate: isNewChapPublicNow ? nowTs : currentNovel?.latestPublicUpdate,
+      lastUpdated: isNewChapPublicNow ? 'Vừa xong' : (currentNovel?.lastUpdated || 'Đang hẹn giờ'),
     };
 
     // 1. Cập nhật state novels và localStorage
@@ -4239,8 +4328,9 @@ function DaoTamApp() {
   const filteredAndSortedNovels = useMemo(() => {
     let list = Array.isArray(novels) ? [...novels] : [];
 
-    // 0. Lọc truyện bị ẩn: Truyện đã ẩn được ẩn hoàn toàn khỏi trang chủ
-    list = list.filter((n) => !n.isHidden && n.publishStatus !== 'hidden');
+    // 0. Lọc trực tiếp ở client (0 Reads): CHỈ hiển thị truyện KHÔNG bị ẩn thủ công VÀ đã có ít nhất 1 chương công khai
+    const nowMs = Date.now();
+    list = list.filter((n) => isNovelPubliclyVisible(n, nowMs));
 
     // 1. Khi đang có từ khóa tìm kiếm: CHỈ khớp đúng Tên truyện hoặc Tác giả (có dấu / không dấu)
     if (searchQuery.trim()) {
@@ -4305,8 +4395,8 @@ function DaoTamApp() {
       list = list.filter((novel) => novel.isShortStory === true);
     }
 
-    // 4. Quy tắc sắp xếp ĐỒNG NHẤT cho mọi tài khoản (Admin, thành viên, khách):
-    const getSortTime = (n: Novel) => Number(n.updatedAt || n.lastChapterUpdatedAt || n.createdAt || 0);
+    // 4. Quy tắc sắp xếp ĐỒNG NHẤT cho mọi tài khoản (Admin, thành viên, khách) theo mốc công khai thực tế:
+    const getSortTime = (n: Novel) => getNovelEffectiveSortTime(n, nowMs);
     const compareByLatestUpdated = (a: Novel, b: Novel) => {
       const timeDiff = getSortTime(b) - getSortTime(a);
       if (timeDiff !== 0) return timeDiff;
@@ -4688,6 +4778,7 @@ function DaoTamApp() {
             onOpenVipPurchase={handleOpenVipPurchase}
             onOpenDonateNovel={handleOpenDonateNovel}
             onToggleHideNovel={handleToggleHideNovel}
+            isTogglingHide={togglingHideNovelIds.has(selectedNovel.id)}
             onDeleteNovel={handleDeleteNovel}
             onOpenEditNovel={handleOpenEditNovel}
             onOpenBatchUpload={handleOpenBatchUpload}
@@ -4778,6 +4869,7 @@ function DaoTamApp() {
               handleSelectNovel(novel);
             }}
             onToggleHideNovel={handleToggleHideNovel}
+            togglingHideNovelIds={togglingHideNovelIds}
             onDeleteNovel={handleDeleteNovel}
             onUpdateNovelFlags={handleUpdateNovelFlags}
           />
@@ -5259,7 +5351,7 @@ function DaoTamApp() {
 
               {/* Right Column: TOP 10 TRUYỆN HOT TRONG NGÀY */}
               <Top10HotSidebar
-                novels={(novels || []).filter((n) => !n.isHidden && n.publishStatus !== 'hidden')}
+                novels={(novels || []).filter((n) => isNovelPubliclyVisible(n))}
                 onSelectNovel={(n) => handleSelectNovel(n)}
                 onSelectCreator={handleSelectCreator}
               />
@@ -5335,6 +5427,7 @@ function DaoTamApp() {
         onApproveNovelSubmission={handleApproveNovelSubmission}
         onRejectNovelSubmission={handleRejectNovelSubmission}
         onToggleHideNovel={handleToggleHideNovel}
+        togglingHideNovelIds={togglingHideNovelIds}
         onDeleteNovel={handleDeleteNovel}
         onOpenEditNovel={handleOpenEditNovel}
         withdrawalRequests={withdrawalRequests}

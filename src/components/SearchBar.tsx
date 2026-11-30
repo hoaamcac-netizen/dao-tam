@@ -10,6 +10,7 @@ import {
 import { db } from '../firebase/config';
 import { Novel } from '../types';
 import { safeGetItem, safeJsonParse } from '../utils/safeStorage';
+import { isNovelPubliclyVisible } from '../utils/rulesAndVoices';
 import { 
   Search, 
   Sparkles, 
@@ -116,7 +117,7 @@ export function searchNovelsSmart(novels: Novel[], rawQuery: string): Novel[] {
   const scoredList: { novel: Novel; score: number }[] = [];
 
   for (const novel of (novels || [])) {
-    if (!novel || novel.isHidden || novel.publishStatus === 'hidden') continue;
+    if (!novel || !isNovelPubliclyVisible(novel)) continue;
 
     const rawTitle = cleanPunctuation(novel.title || '').toLowerCase();
     const noAccentsTitle = removeVietnameseTones(rawTitle);
@@ -201,23 +202,23 @@ export const SearchBar: React.FC<SearchBarProps> = ({ novels: initialNovels = []
       let combinedNovels: Novel[] = [];
 
       if ((initialNovels?.length || 0) > 0) {
-        combinedNovels = initialNovels.filter((n) => n && !n.isHidden && n.publishStatus !== 'hidden');
+        combinedNovels = initialNovels.filter((n) => n && isNovelPubliclyVisible(n));
         memoryNovelsCache = combinedNovels;
       } else {
         const cachedRaw = safeGetItem('dao_tam_novels');
         const cachedList = cachedRaw ? safeJsonParse<Novel[]>(cachedRaw, []) : [];
         if (Array.isArray(cachedList) && cachedList.length > 0) {
-          combinedNovels = cachedList.filter((n) => n && !n.isHidden && n.publishStatus !== 'hidden');
+          combinedNovels = cachedList.filter((n) => n && isNovelPubliclyVisible(n));
           memoryNovelsCache = combinedNovels;
         } else if (memoryNovelsCache && memoryNovelsCache.length > 0) {
-          combinedNovels = memoryNovelsCache;
+          combinedNovels = memoryNovelsCache.filter((n) => n && isNovelPubliclyVisible(n));
         } else {
           try {
             const novelsCol = collection(db, 'novels');
             const snap = await getDocs(query(novelsCol, limit(100)));
             const loaded = (snap?.docs || [])
               .map((docSnap) => transformDocToNovel(docSnap))
-              .filter((n) => !n.isHidden && n.publishStatus !== 'hidden');
+              .filter((n) => isNovelPubliclyVisible(n));
             combinedNovels = loaded;
             if (loaded.length > 0) {
               memoryNovelsCache = loaded;

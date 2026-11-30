@@ -6,7 +6,7 @@ import {
 } from '../firebase/services';
 import { getCachedTop10DailyHotIfFresh } from '../utils/safeStorage';
 import { Novel } from '../types';
-import { getNovelChapterStats } from '../utils/rulesAndVoices';
+import { getNovelChapterStats, isNovelPubliclyVisible } from '../utils/rulesAndVoices';
 
 interface Top10HotSidebarProps {
   novels: Novel[];
@@ -67,7 +67,7 @@ export const Top10HotSidebar: React.FC<Top10HotSidebarProps> = ({
         : [];
 
     return sortNovelsByDailyViewsDesc(
-      primarySource.filter((n) => n && !n.isHidden && n.publishStatus !== 'hidden')
+      primarySource.filter((n) => n && isNovelPubliclyVisible(n))
     ).slice(0, 10);
   }, [dailyTopFromDb, novels]);
 

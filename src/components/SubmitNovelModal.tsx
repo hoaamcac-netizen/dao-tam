@@ -59,6 +59,7 @@ interface SubmitNovelModalProps {
     uploaderName?: string;
     uploaderEmail?: string;
     isSensitive?: boolean;
+    isHidden?: boolean;
     status?: 'Hoàn thành' | 'Đang ra';
     scheduledPublishAt?: number;
     bankInfo?: {
@@ -150,6 +151,7 @@ export const SubmitNovelModal: React.FC<SubmitNovelModalProps> = ({
   const [isYoutubeVipLocked, setIsYoutubeVipLocked] = useState<boolean>(false);
   const [description, setDescription] = useState('');
   const [isCompleted, setIsCompleted] = useState(false); // Toggle Đã bộ / Hoàn thành
+  const [isHidden, setIsHidden] = useState(false); // Toggle Ẩn truyện thủ công (mặc định TẮT = Công khai)
   const [coverImage, setCoverImage] = useState<string>('');
   const [coverFileName, setCoverFileName] = useState<string>('');
   const [coverUrlInput, setCoverUrlInput] = useState<string>('');
@@ -412,7 +414,10 @@ export const SubmitNovelModal: React.FC<SubmitNovelModalProps> = ({
           : {}),
         isSensitive,
         status: isCompleted ? 'Hoàn thành' : 'Đang ra',
-        publishStatus: 'published',
+        isHidden,
+        publishStatus: isHidden ? 'hidden' : 'published',
+        scheduledPublishAt: scheduledTimestamp ?? null,
+        publicChapterCount: scheduledTimestamp ? 0 : (chapters?.length || 0),
         isHot: false,
         totalChapters: chapters?.length || 0,
         views: 0,
@@ -477,6 +482,7 @@ export const SubmitNovelModal: React.FC<SubmitNovelModalProps> = ({
           uploaderName: accountDisplayName,
           uploaderEmail: resolvedEmail,
           isSensitive,
+          isHidden,
           status: isCompleted ? 'Hoàn thành' : 'Đang ra',
           scheduledPublishAt: scheduledTimestamp,
           bankInfo: user?.bankInfo ? {
@@ -497,6 +503,7 @@ export const SubmitNovelModal: React.FC<SubmitNovelModalProps> = ({
         setChapters([]);
         setManuscriptText('');
         setIsShortStory(false);
+        setIsHidden(false);
         setYoutubeEpisodesDraft([]);
         setIsYoutubeVipLocked(false);
       }
@@ -838,6 +845,36 @@ export const SubmitNovelModal: React.FC<SubmitNovelModalProps> = ({
                     className="sr-only peer"
                   />
                   <div className="w-11 h-6 bg-slate-200 dark:bg-slate-700 dark:border dark:border-white peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-blue-500"></div>
+                </label>
+              </div>
+
+              {/* Toggle Ẩn truyện thủ công */}
+              <div className="flex items-center justify-between py-2 border-b border-slate-100 dark:border-slate-800">
+                <div>
+                  <div className="flex items-center gap-2">
+                    <span className="text-sm font-medium text-slate-800 dark:text-slate-200">Ẩn truyện</span>
+                    {isHidden ? (
+                      <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-100 text-rose-800 dark:bg-rose-900/70 dark:text-rose-100 border border-rose-300 dark:border-rose-700">
+                        Đang ẩn
+                      </span>
+                    ) : (
+                      <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800 dark:bg-emerald-900/60 dark:text-emerald-200 border border-emerald-300 dark:border-emerald-700">
+                        Công khai
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    Bật để tạm ẩn truyện khỏi Trang chủ, Tìm kiếm và độc giả (chỉ bạn và Admin thấy)
+                  </p>
+                </div>
+                <label className="relative inline-flex items-center cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={isHidden}
+                    onChange={(e) => setIsHidden(e.target.checked)}
+                    className="sr-only peer"
+                  />
+                  <div className="w-11 h-6 bg-slate-200 dark:bg-slate-700 dark:border dark:border-white peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-rose-600"></div>
                 </label>
               </div>
 

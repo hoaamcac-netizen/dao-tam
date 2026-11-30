@@ -16,6 +16,8 @@ import {
   getChapterPublishAt,
   formatScheduleShort,
   getNovelUploaderName,
+  getNovelPublicVisibilityInfo,
+  isNovelPubliclyVisible,
 } from '../utils/rulesAndVoices';
 import { checkIsAdmin } from '../firebase/config';
 import { safeSetItem } from '../utils/safeStorage';
@@ -69,6 +71,7 @@ interface NovelDetailProps {
   onOpenVipPurchase: (novel: Novel, chapter: Chapter, mode?: 'all' | 'full_book_only' | 'chapter_only') => void;
   onOpenDonateNovel?: (novel: Novel) => void;
   onToggleHideNovel?: (novelId: string) => void;
+  isTogglingHide?: boolean;
   onDeleteNovel?: (novelId: string) => void;
   onOpenEditNovel?: (novel: Novel) => void;
   onOpenBatchUpload?: (novel: Novel) => void;
@@ -93,6 +96,7 @@ export const NovelDetail: React.FC<NovelDetailProps> = ({
   onOpenVipPurchase,
   onOpenDonateNovel,
   onToggleHideNovel,
+  isTogglingHide = false,
   onDeleteNovel,
   onOpenEditNovel,
   onOpenBatchUpload,
@@ -441,11 +445,11 @@ export const NovelDetail: React.FC<NovelDetailProps> = ({
     ? (novel as any).genres
     : [];
 
-  // Related novels (same category or author)
+  // Related novels (same category or author) - CHỈ hiển thị truyện công khai
   const relatedNovels = useMemo(() => {
     return (allNovels || [])
       .filter((n) => {
-        if (!n || n.id === novel?.id) return false;
+        if (!n || n.id === novel?.id || !isNovelPubliclyVisible(n)) return false;
         const itemCats = Array.isArray(n.categories)
           ? n.categories
           : Array.isArray((n as any).genres)
@@ -534,6 +538,53 @@ export const NovelDetail: React.FC<NovelDetailProps> = ({
       ? novel.fullBookDiscountPriceXu
       : shortStoryListedPrice;
 
+  // Kiểm tra trạng thái ẩn thủ công / hẹn giờ công khai (0 Reads)
+  const visibilityInfo = useMemo(
+    () =>
+      getNovelPublicVisibilityInfo({
+        ...novel,
+        chapters: activeChapters.length > 0 ? activeChapters : novel.chapters,
+      }),
+    [novel, activeChapters]
+  );
+
+  // Chặn độc giả thường truy cập link trực tiếp vào truyện đang tạm ẩn (hoặc chưa tới giờ công khai)
+  const isBlockedForReader =
+    !isOwnerOrAdmin &&
+    (Boolean(novel.isHidden) ||
+      novel.publishStatus === 'hidden' ||
+      (!isLoadingChapters && !visibilityInfo.isPubliclyVisible));
+
+  if (isBlockedForReader) {
+    return (
+      <div className="max-w-2xl mx-auto px-4 py-16 sm:py-24 text-center">
+        <div className="bg-white dark:bg-slate-900 border border-pink-100 dark:border-slate-800 rounded-3xl p-8 sm:p-10 shadow-lg space-y-5">
+          <div className="w-16 h-16 mx-auto rounded-2xl bg-rose-100 dark:bg-rose-950/60 border border-rose-200 dark:border-rose-800 flex items-center justify-center">
+            <EyeOff className="w-8 h-8 text-rose-600 dark:text-rose-400" />
+          </div>
+          <h1 className="text-xl sm:text-2xl font-black text-slate-900 dark:text-white">
+            Truyện này hiện đang tạm ẩn
+          </h1>
+          <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed max-w-md mx-auto">
+            {visibilityInfo.isScheduledPending && visibilityInfo.nextScheduledAt
+              ? `Tác phẩm đang được hẹn giờ công khai vào lúc ${formatScheduleShort(visibilityInfo.nextScheduledAt)}. Vui lòng quay lại sau nhé!`
+              : 'Tác phẩm hiện chưa mở công khai hoặc đã được tác giả / quản trị viên tạm ẩn khỏi độc giả.'}
+          </p>
+          <div className="pt-2 flex items-center justify-center gap-3">
+            <button
+              type="button"
+              onClick={onHomeClick || onBack}
+              className="min-h-[44px] px-6 py-2.5 rounded-xl bg-pink-600 hover:bg-pink-700 text-white font-bold text-sm shadow-md shadow-pink-600/20 inline-flex items-center gap-2 cursor-pointer transition"
+            >
+              <ArrowLeft className="w-4 h-4" />
+              <span>Quay về Trang chủ</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div 
       className={`max-w-6xl mx-auto px-4 pt-6 pb-28 sm:pb-12 overflow-x-hidden text-slate-800 dark:text-slate-100 transition-colors ${
@@ -564,14 +615,25 @@ export const NovelDetail: React.FC<NovelDetailProps> = ({
         </span>
       </nav>
 
-      {/* Admin Quick Toolbar */}
-      {(user?.role === 'admin' || checkIsAdmin(user?.email)) && (
+      {/* Admin & Owner Quick Toolbar */}
+      {isOwnerOrAdmin && (
         <div className="mb-6 p-4 rounded-2xl bg-purple-50/80 dark:bg-purple-950/30 border border-purple-200 dark:border-purple-800/50 flex flex-wrap items-center justify-between gap-3 text-xs shadow-sm">
-          <div className="flex items-center gap-2.5">
-            <span className="font-bold text-purple-700 dark:text-purple-300">Quản Trị Viên:</span>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <span className="font-bold text-purple-700 dark:text-purple-300">
+              {isAdmin ? 'Quản Trị Viên:' : 'Người Đăng Truyện:'}
+            </span>
             {novel.isHidden ? (
-              <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-purple-100 text-purple-800 dark:bg-purple-900 dark:text-purple-200 border border-purple-300 dark:border-purple-700 flex items-center gap-1">
-                <EyeOff className="w-3.5 h-3.5" /> Truyện Đang Ẩn Khỏi Độc Giả
+              <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-rose-100 text-rose-800 dark:bg-rose-900/70 dark:text-rose-100 border border-rose-300 dark:border-rose-700 flex items-center gap-1">
+                <EyeOff className="w-3.5 h-3.5" /> Đang ẩn khỏi độc giả
+              </span>
+            ) : visibilityInfo.isScheduledPending ? (
+              <span className="light-yellow-notice px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-100 dark:bg-amber-100 text-amber-900 dark:text-amber-900 border border-amber-300 flex items-center gap-1">
+                <Clock className="w-3.5 h-3.5 text-amber-900" />
+                Đang hẹn giờ{visibilityInfo.nextScheduledAt ? ` (${formatScheduleShort(visibilityInfo.nextScheduledAt)})` : ''}
+              </span>
+            ) : !visibilityInfo.hasPublicChapter ? (
+              <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-slate-200 text-slate-800 dark:bg-slate-700 dark:text-slate-100 border border-slate-300 dark:border-slate-600 flex items-center gap-1">
+                <EyeOff className="w-3.5 h-3.5" /> Chưa có chương công khai
               </span>
             ) : (
               <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-emerald-100 text-emerald-800 dark:bg-emerald-900 dark:text-emerald-200 border border-emerald-300 dark:border-emerald-700 flex items-center gap-1">
@@ -601,15 +663,17 @@ export const NovelDetail: React.FC<NovelDetailProps> = ({
 
             {onToggleHideNovel && (
               <button
+                type="button"
+                disabled={isTogglingHide}
                 onClick={() => onToggleHideNovel(novel.id)}
-                className={`min-h-[40px] px-3 py-2 rounded-lg font-semibold flex items-center gap-1.5 cursor-pointer ${
+                className={`min-h-[40px] px-3 py-2 rounded-lg font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed ${
                   novel.isHidden
-                    ? 'bg-purple-600 hover:bg-purple-500 text-white'
+                    ? 'bg-emerald-600 hover:bg-emerald-500 text-white'
                     : 'bg-slate-200 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200'
                 }`}
               >
                 {novel.isHidden ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
-                {novel.isHidden ? 'Bỏ Ẩn' : 'Ẩn Truyện'}
+                {isTogglingHide ? 'Đang cập nhật...' : novel.isHidden ? 'Hiện Truyện' : 'Ẩn Truyện'}
               </button>
             )}
 

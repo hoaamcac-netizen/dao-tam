@@ -1,6 +1,10 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { Novel, UserProfile } from '../types';
-import { doesNovelBelongToUser } from '../utils/rulesAndVoices';
+import {
+  doesNovelBelongToUser,
+  getNovelPublicVisibilityInfo,
+  formatScheduleShort,
+} from '../utils/rulesAndVoices';
 import { auth, db } from '../firebase/config';
 import { doc, getDoc } from 'firebase/firestore';
 import { fetchUserOwnedNovelsFromFirestore } from '../firebase/services';
@@ -15,6 +19,8 @@ import {
   ChevronRight,
   Loader2,
   Eye,
+  EyeOff,
+  Clock,
   Calendar,
 } from 'lucide-react';
 
@@ -31,7 +37,8 @@ interface MyNovelsModalProps {
   onBatchUploadChapters: (novel: Novel) => void;
   onAddNewChapter: (novel: Novel) => void;
   onManageComments: (novel: Novel) => void;
-  onToggleHideNovel: (novelId: string) => void;
+  onToggleHideNovel: (novelId: string) => Promise<void> | void;
+  togglingHideNovelIds?: Set<string>;
   onDeleteNovel: (novelId: string) => void;
   onUpdateNovelFlags?: (novelId: string, flags: {
     isSensitive?: boolean;
@@ -55,7 +62,8 @@ export const MyNovelsModal: React.FC<MyNovelsModalProps> = ({
   onBatchUploadChapters,
   onAddNewChapter,
   onManageComments,
-  onToggleHideNovel: _onToggleHideNovel,
+  onToggleHideNovel,
+  togglingHideNovelIds,
   onDeleteNovel,
   onUpdateNovelFlags,
 }) => {
@@ -268,6 +276,19 @@ export const MyNovelsModal: React.FC<MyNovelsModalProps> = ({
     }
   };
 
+  const handleQuickToggleHide = async (novelId: string) => {
+    const lockKey = `${novelId}:isHidden`;
+    if (lockingFlagKeysRef.current.has(lockKey) || togglingHideNovelIds?.has(novelId)) return;
+    lockingFlagKeysRef.current.add(lockKey);
+    setLockingFlagKeys(new Set(lockingFlagKeysRef.current));
+    try {
+      await onToggleHideNovel(novelId);
+    } finally {
+      lockingFlagKeysRef.current.delete(lockKey);
+      setLockingFlagKeys(new Set(lockingFlagKeysRef.current));
+    }
+  };
+
   const getNovelFlags = (novel: Novel) => {
     const flags = localFlags[novel.id] || {};
     return {
@@ -382,6 +403,9 @@ export const MyNovelsModal: React.FC<MyNovelsModalProps> = ({
                 const isLockSensitive = lockingFlagKeys.has(`${novel.id}:isSensitive`);
                 const isLockOriginal = lockingFlagKeys.has(`${novel.id}:isOriginal`);
                 const isLockCompleted = lockingFlagKeys.has(`${novel.id}:isCompleted`);
+                const isLockHidden =
+                  lockingFlagKeys.has(`${novel.id}:isHidden`) || Boolean(togglingHideNovelIds?.has(novel.id));
+                const visibilityInfo = getNovelPublicVisibilityInfo(novel);
 
                 return (
                   <div
@@ -403,6 +427,26 @@ export const MyNovelsModal: React.FC<MyNovelsModalProps> = ({
                         <h3 className="font-bold text-slate-900 dark:text-white text-sm leading-snug line-clamp-2 break-words">
                           {novel.title}
                         </h3>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {visibilityInfo.isManuallyHidden ? (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-100 text-rose-800 dark:bg-rose-900/70 dark:text-rose-100 border border-rose-300 dark:border-rose-700">
+                              <EyeOff className="w-3 h-3" /> Đang ẩn
+                            </span>
+                          ) : visibilityInfo.isScheduledPending ? (
+                            <span className="light-yellow-notice inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 dark:bg-amber-100 text-amber-900 dark:text-amber-900 border border-amber-300">
+                              <Clock className="w-3 h-3 text-amber-900" />
+                              Đang hẹn giờ{visibilityInfo.nextScheduledAt ? ` (${formatScheduleShort(visibilityInfo.nextScheduledAt)})` : ''}
+                            </span>
+                          ) : !visibilityInfo.hasPublicChapter ? (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-200 border border-slate-300 dark:border-slate-600">
+                              Chưa có chương
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800 dark:bg-emerald-900/60 dark:text-emerald-200 border border-emerald-300 dark:border-emerald-700">
+                              <Eye className="w-3 h-3" /> Công khai
+                            </span>
+                          )}
+                        </div>
                         <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-500 dark:text-slate-400">
                           <span className="inline-flex items-center gap-1">
                             <Eye className="w-3.5 h-3.5" />
@@ -531,6 +575,19 @@ export const MyNovelsModal: React.FC<MyNovelsModalProps> = ({
                       </button>
                       <button
                         type="button"
+                        disabled={isLockHidden}
+                        onClick={() => handleQuickToggleHide(novel.id)}
+                        className={`min-h-[44px] py-2 px-3 rounded-xl text-xs font-bold transition text-center cursor-pointer shadow-2xs flex items-center justify-center gap-1.5 disabled:opacity-60 disabled:cursor-not-allowed ${
+                          novel.isHidden
+                            ? 'bg-emerald-600 hover:bg-emerald-500 text-white'
+                            : 'bg-slate-700 hover:bg-slate-800 text-white'
+                        }`}
+                      >
+                        {novel.isHidden ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
+                        <span>{isLockHidden ? 'Đang lưu...' : novel.isHidden ? 'Hiện truyện' : 'Ẩn truyện'}</span>
+                      </button>
+                      <button
+                        type="button"
                         onClick={() => setConfirmDeleteNovel(novel)}
                         className="min-h-[44px] py-2 px-3 rounded-xl bg-[#ef4444] hover:bg-rose-600 text-white text-xs font-bold transition text-center cursor-pointer shadow-2xs"
                       >
@@ -561,6 +618,9 @@ export const MyNovelsModal: React.FC<MyNovelsModalProps> = ({
                     const isLockSensitive = lockingFlagKeys.has(`${novel.id}:isSensitive`);
                     const isLockOriginal = lockingFlagKeys.has(`${novel.id}:isOriginal`);
                     const isLockCompleted = lockingFlagKeys.has(`${novel.id}:isCompleted`);
+                    const isLockHidden =
+                      lockingFlagKeys.has(`${novel.id}:isHidden`) || Boolean(togglingHideNovelIds?.has(novel.id));
+                    const visibilityInfo = getNovelPublicVisibilityInfo(novel);
 
                     return (
                       <tr key={novel.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40 transition">
@@ -569,6 +629,26 @@ export const MyNovelsModal: React.FC<MyNovelsModalProps> = ({
                           <p className="font-bold text-slate-900 dark:text-white line-clamp-2 text-xs sm:text-sm mb-1 leading-snug">
                             {novel.title}
                           </p>
+                          <div className="flex flex-wrap items-center gap-1.5 mb-1.5">
+                            {visibilityInfo.isManuallyHidden ? (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-100 text-rose-800 dark:bg-rose-900/70 dark:text-rose-100 border border-rose-300 dark:border-rose-700">
+                                <EyeOff className="w-3 h-3" /> Đang ẩn
+                              </span>
+                            ) : visibilityInfo.isScheduledPending ? (
+                              <span className="light-yellow-notice inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 dark:bg-amber-100 text-amber-900 dark:text-amber-900 border border-amber-300">
+                                <Clock className="w-3 h-3 text-amber-900" />
+                                Đang hẹn giờ{visibilityInfo.nextScheduledAt ? ` (${formatScheduleShort(visibilityInfo.nextScheduledAt)})` : ''}
+                              </span>
+                            ) : !visibilityInfo.hasPublicChapter ? (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-200 border border-slate-300 dark:border-slate-600">
+                                Chưa có chương
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800 dark:bg-emerald-900/60 dark:text-emerald-200 border border-emerald-300 dark:border-emerald-700">
+                                <Eye className="w-3 h-3" /> Công khai
+                              </span>
+                            )}
+                          </div>
                           <button
                             type="button"
                             onClick={() => onViewNovel(novel)}
@@ -696,6 +776,19 @@ export const MyNovelsModal: React.FC<MyNovelsModalProps> = ({
                               className="w-full py-1.5 px-3 rounded-full bg-[#10b981] hover:bg-emerald-600 text-white text-[11px] font-bold transition text-center cursor-pointer shadow-2xs"
                             >
                               Quản lý bình luận
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isLockHidden}
+                              onClick={() => handleQuickToggleHide(novel.id)}
+                              className={`w-full py-1.5 px-3 rounded-full text-white text-[11px] font-bold transition text-center cursor-pointer shadow-2xs flex items-center justify-center gap-1 disabled:opacity-60 disabled:cursor-not-allowed ${
+                                novel.isHidden
+                                  ? 'bg-emerald-600 hover:bg-emerald-500'
+                                  : 'bg-slate-700 hover:bg-slate-800'
+                              }`}
+                            >
+                              {novel.isHidden ? <Eye className="w-3 h-3" /> : <EyeOff className="w-3 h-3" />}
+                              <span>{isLockHidden ? 'Đang lưu...' : novel.isHidden ? 'Hiện truyện' : 'Ẩn truyện'}</span>
                             </button>
                             <button
                               type="button"

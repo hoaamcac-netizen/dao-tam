@@ -22,6 +22,8 @@ import {
 import { Novel, UserProfile, ChatTargetUser } from '../types';
 import StoryCard from './StoryCard';
 import { canChatTogether, normalizeChatRole } from '../services/chatService';
+import { isNovelPubliclyVisible } from '../utils/rulesAndVoices';
+import { checkIsAdmin } from '../firebase/config';
 
 export interface CreatorProfileData {
   id?: string;
@@ -106,16 +108,19 @@ export const CreatorProfile: React.FC<CreatorProfileProps> = ({
     return check.allowed;
   }, [currentUser, creator.id, creator.name, creator.role, isSelf]);
 
-  // Lọc tất cả truyện liên quan đến Creator này
+  const isAdminViewer = Boolean(currentUser?.role === 'admin' || checkIsAdmin(currentUser?.email));
+
+  // Lọc tất cả truyện liên quan đến Creator này (độc giả thường chỉ thấy truyện công khai, chính chủ & admin thấy đủ)
   const creatorNovels = useMemo(() => {
     const creatorNameLower = (creator?.name || '').toLowerCase().trim();
     return (allNovels || []).filter((n) => {
+      if (!isSelf && !isAdminViewer && !isNovelPubliclyVisible(n)) return false;
       const matchAuthor = n.author?.toLowerCase().trim() === creatorNameLower;
       const matchEditor = n.editor?.toLowerCase().trim() === creatorNameLower;
       const matchUserId = creator?.id && n.submittedBy?.userId === creator.id;
       return matchAuthor || matchEditor || matchUserId;
     });
-  }, [allNovels, creator]);
+  }, [allNovels, creator, isSelf, isAdminViewer]);
 
   // Kiểm tra tài khoản có phải là nhà đăng truyện / tác giả / admin đã được duyệt
   const targetRole = isSelf ? currentUser.role : (creator.role || 'reader');

@@ -990,6 +990,205 @@ export function isChapterVisibleToReader(
   return !isChapterScheduledPending(chapter, nowMs);
 }
 
+/**
+ * Tính toán tóm tắt trạng thái công khai & hẹn giờ từ mảng chương (tính thuần, 0 lượt đọc Firebase).
+ */
+export function computeNovelChapterScheduleSummary(
+  chapters?: Partial<Chapter>[] | null,
+  nowMs: number = Date.now()
+): {
+  publicChapterCount: number;
+  futureScheduledCount: number;
+  earliestFuturePublishAt?: number;
+  latestPublicChapterPublishAt?: number;
+} {
+  const safeChapters = Array.isArray(chapters) ? chapters : [];
+  let publicChapterCount = 0;
+  let futureScheduledCount = 0;
+  let earliestFuturePublishAt: number | undefined = undefined;
+  let latestPublicChapterPublishAt: number | undefined = undefined;
+
+  for (const ch of safeChapters) {
+    if (!ch || ch.isHidden) continue;
+    const pubAt = getChapterPublishAt(ch);
+    if (typeof pubAt === 'number' && pubAt > nowMs) {
+      futureScheduledCount += 1;
+      if (earliestFuturePublishAt === undefined || pubAt < earliestFuturePublishAt) {
+        earliestFuturePublishAt = pubAt;
+      }
+    } else {
+      publicChapterCount += 1;
+      if (typeof pubAt === 'number' && pubAt > 0 && pubAt <= nowMs) {
+        if (latestPublicChapterPublishAt === undefined || pubAt > latestPublicChapterPublishAt) {
+          latestPublicChapterPublishAt = pubAt;
+        }
+      }
+    }
+  }
+
+  return {
+    publicChapterCount,
+    futureScheduledCount,
+    earliestFuturePublishAt,
+    latestPublicChapterPublishAt,
+  };
+}
+
+/**
+ * Đánh giá trạng thái hiển thị công khai của một bộ truyện ở phía client (0 Reads, không polling):
+ * - Ẩn hoàn toàn với độc giả nếu isHidden === true (hoặc publishStatus === 'hidden').
+ * - Ẩn hoàn toàn với độc giả nếu truyện chưa có chương công khai nào (0 chương, hoặc toàn bộ chương đều hẹn giờ tương lai).
+ * - Tương thích ngược 100% với các bộ truyện cũ đã công khai trước đây (chưa có trường isHidden / publicChapterCount / scheduledPublishAt).
+ */
+export function getNovelPublicVisibilityInfo(
+  novel?: Partial<Novel> | null,
+  nowMs: number = Date.now()
+): {
+  isManuallyHidden: boolean;
+  hasPublicChapter: boolean;
+  isScheduledPending: boolean;
+  nextScheduledAt?: number;
+  isPubliclyVisible: boolean;
+  effectivePublicSortTime: number;
+} {
+  if (!novel) {
+    return {
+      isManuallyHidden: true,
+      hasPublicChapter: false,
+      isScheduledPending: false,
+      nextScheduledAt: undefined,
+      isPubliclyVisible: false,
+      effectivePublicSortTime: 0,
+    };
+  }
+
+  const isManuallyHidden = Boolean(novel.isHidden === true || novel.publishStatus === 'hidden');
+  const rawScheduledAt =
+    typeof novel.scheduledPublishAt === 'number' && Number.isFinite(novel.scheduledPublishAt) && novel.scheduledPublishAt > 0
+      ? novel.scheduledPublishAt
+      : undefined;
+
+  const chaptersList = Array.isArray(novel.chapters) ? novel.chapters : [];
+  let hasPublicChapter = false;
+  let isScheduledPending = false;
+  let nextScheduledAt: number | undefined = undefined;
+  let latestPublicChapterPublishAt: number | undefined = undefined;
+
+  if (chaptersList.length > 0) {
+    const summary = computeNovelChapterScheduleSummary(chaptersList, nowMs);
+    hasPublicChapter = summary.publicChapterCount > 0;
+    latestPublicChapterPublishAt = summary.latestPublicChapterPublishAt;
+    if (!hasPublicChapter) {
+      if (summary.earliestFuturePublishAt !== undefined) {
+        isScheduledPending = true;
+        nextScheduledAt = summary.earliestFuturePublishAt;
+      } else if (rawScheduledAt !== undefined && rawScheduledAt > nowMs) {
+        isScheduledPending = true;
+        nextScheduledAt = rawScheduledAt;
+      }
+    } else if (summary.earliestFuturePublishAt !== undefined) {
+      nextScheduledAt = summary.earliestFuturePublishAt;
+    }
+  } else if (typeof novel.publicChapterCount === 'number' && Number.isFinite(novel.publicChapterCount)) {
+    if (novel.publicChapterCount > 0) {
+      hasPublicChapter = true;
+      if (rawScheduledAt !== undefined && rawScheduledAt > nowMs) {
+        nextScheduledAt = rawScheduledAt;
+      }
+    } else {
+      // Trường hợp truyện trước đó lưu publicChapterCount = 0 nhưng nay đã qua giờ hẹn công khai
+      if (rawScheduledAt !== undefined && rawScheduledAt <= nowMs) {
+        hasPublicChapter = true;
+      } else {
+        hasPublicChapter = false;
+        if (rawScheduledAt !== undefined && rawScheduledAt > nowMs) {
+          isScheduledPending = true;
+          nextScheduledAt = rawScheduledAt;
+        }
+      }
+    }
+  } else {
+    // Tương thích ngược với truyện cũ chưa có trường publicChapterCount (hoặc bản cache gọn không lưu mảng chapters)
+    const totalChaps = Number(novel.totalChapters || 0);
+    const latestNum = Number((novel as any).latestChapterNumber || 0);
+    const rawLatestTitle = String(novel.latestChapterTitle || '').trim().toLowerCase();
+    const isExplicitlyEmpty =
+      totalChaps <= 0 &&
+      latestNum <= 0 &&
+      (rawLatestTitle === '' || rawLatestTitle === 'chưa có chương');
+
+    if (rawScheduledAt !== undefined && rawScheduledAt > nowMs && isExplicitlyEmpty) {
+      hasPublicChapter = false;
+      isScheduledPending = true;
+      nextScheduledAt = rawScheduledAt;
+    } else if (rawScheduledAt !== undefined && rawScheduledAt <= nowMs && isExplicitlyEmpty) {
+      hasPublicChapter = true;
+    } else {
+      hasPublicChapter = !isExplicitlyEmpty && (totalChaps > 0 || latestNum > 0);
+      if (!hasPublicChapter && rawScheduledAt !== undefined && rawScheduledAt > nowMs) {
+        isScheduledPending = true;
+        nextScheduledAt = rawScheduledAt;
+      }
+    }
+  }
+
+  const baseSortTime = Number(
+    novel.latestPublicUpdate || novel.updatedAt || novel.lastChapterUpdatedAt || novel.createdAt || 0
+  );
+  let effectivePublicSortTime = Number.isFinite(baseSortTime) ? baseSortTime : 0;
+
+  if (
+    typeof latestPublicChapterPublishAt === 'number' &&
+    latestPublicChapterPublishAt <= nowMs &&
+    latestPublicChapterPublishAt > effectivePublicSortTime
+  ) {
+    effectivePublicSortTime = latestPublicChapterPublishAt;
+  }
+  if (
+    typeof rawScheduledAt === 'number' &&
+    rawScheduledAt <= nowMs &&
+    rawScheduledAt > effectivePublicSortTime
+  ) {
+    effectivePublicSortTime = rawScheduledAt;
+  }
+  const latestPubAt =
+    typeof novel.latestPublishAt === 'number' && Number.isFinite(novel.latestPublishAt)
+      ? novel.latestPublishAt
+      : 0;
+  if (latestPubAt > 0 && latestPubAt <= nowMs && latestPubAt > effectivePublicSortTime) {
+    effectivePublicSortTime = latestPubAt;
+  }
+
+  return {
+    isManuallyHidden,
+    hasPublicChapter,
+    isScheduledPending,
+    nextScheduledAt,
+    isPubliclyVisible: !isManuallyHidden && hasPublicChapter,
+    effectivePublicSortTime,
+  };
+}
+
+/**
+ * Chỉ hiển thị cho độc giả khi truyện KHÔNG bị ẩn thủ công VÀ đã có ít nhất 1 chương công khai.
+ */
+export function isNovelPubliclyVisible(
+  novel?: Partial<Novel> | null,
+  nowMs: number = Date.now()
+): boolean {
+  return getNovelPublicVisibilityInfo(novel, nowMs).isPubliclyVisible;
+}
+
+/**
+ * Mốc thời gian sắp xếp "Truyện Mới Cập Nhật" theo thời điểm công khai thực tế.
+ */
+export function getNovelEffectiveSortTime(
+  novel?: Partial<Novel> | null,
+  nowMs: number = Date.now()
+): number {
+  return getNovelPublicVisibilityInfo(novel, nowMs).effectivePublicSortTime;
+}
+
 const PLACEHOLDER_UPLOADER_NAMES = new Set([
   'đạo tâm team',
   'dao tam team',

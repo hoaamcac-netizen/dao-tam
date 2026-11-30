@@ -1,6 +1,12 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { TopUpRequest, UserProfile, Novel, Chapter, NovelSubmission, WithdrawalRequest, NovelReport, Comment, YouTubeEpisode } from '../types';
-import { parseBatchChapters, calculateChapterVip, getNovelMp3Counts } from '../utils/rulesAndVoices';
+import {
+  parseBatchChapters,
+  calculateChapterVip,
+  getNovelMp3Counts,
+  getNovelPublicVisibilityInfo,
+  formatScheduleShort,
+} from '../utils/rulesAndVoices';
 import { 
   fetchCommentsPageForAdmin,
   deleteNovelCommentFromFirestore,
@@ -120,7 +126,8 @@ interface AdminDashboardModalProps {
   novelSubmissions: NovelSubmission[];
   onApproveNovelSubmission: (submissionId: string) => void;
   onRejectNovelSubmission: (submissionId: string, reason?: string) => void;
-  onToggleHideNovel?: (novelId: string) => void;
+  onToggleHideNovel?: (novelId: string) => Promise<void> | void;
+  togglingHideNovelIds?: Set<string>;
   onDeleteNovel?: (novelId: string) => void;
   onOpenEditNovel?: (novel: Novel) => void;
   withdrawalRequests?: WithdrawalRequest[];
@@ -179,6 +186,7 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
   onApproveNovelSubmission,
   onRejectNovelSubmission,
   onToggleHideNovel,
+  togglingHideNovelIds,
   onDeleteNovel,
   onOpenEditNovel,
   withdrawalRequests = [],
@@ -706,7 +714,7 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
 
   // Novel Management state
   const [novelSearchQuery, setNovelSearchQuery] = useState('');
-  const [novelStatusFilter, setNovelStatusFilter] = useState<'all' | 'visible' | 'hidden' | 'short_stories' | 'missing_male' | 'missing_female'>('all');
+  const [novelStatusFilter, setNovelStatusFilter] = useState<'all' | 'visible' | 'hidden' | 'scheduled' | 'short_stories' | 'missing_male' | 'missing_female'>('all');
   const [confirmDeleteNovel, setConfirmDeleteNovel] = useState<Novel | null>(null);
   const [isReloadingNovels, setIsReloadingNovels] = useState(false);
   const [downloadingTxtNovelId, setDownloadingTxtNovelId] = useState<string | null>(null);
@@ -957,6 +965,10 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
     if (!matchesSearch) return false;
     if (novelStatusFilter === 'visible') return !n.isHidden;
     if (novelStatusFilter === 'hidden') return !!n.isHidden;
+    if (novelStatusFilter === 'scheduled') {
+      const info = getNovelPublicVisibilityInfo(n);
+      return !info.isManuallyHidden && info.isScheduledPending;
+    }
     if (novelStatusFilter === 'short_stories') return Boolean(n.isShortStory);
     if (novelStatusFilter === 'missing_male') {
       const { totalChapters, namMinhCount } = getNovelMp3Counts(n);
@@ -3087,11 +3099,12 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
                               {onToggleHideNovel && targetNovel && (
                                 <button
                                   type="button"
+                                  disabled={Boolean(togglingHideNovelIds?.has(report.novelId))}
                                   onClick={() => {
                                     onToggleHideNovel(report.novelId);
                                     if (onResolveReport) onResolveReport(report.id, 'hide_novel', report.novelId);
                                   }}
-                                  className="px-3 py-1.5 rounded-xl bg-purple-50 hover:bg-purple-100 text-purple-700 border border-purple-200 font-semibold text-xs flex items-center gap-1.5 cursor-pointer transition-colors"
+                                  className="px-3 py-1.5 rounded-xl bg-purple-50 hover:bg-purple-100 text-purple-700 border border-purple-200 font-semibold text-xs flex items-center gap-1.5 cursor-pointer transition-colors disabled:opacity-60 disabled:cursor-wait"
                                   title="Ẩn truyện khỏi độc giả để kiểm tra"
                                 >
                                   {targetNovel.isHidden ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
@@ -3173,7 +3186,7 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
                 </div>
 
                 <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap">
-                  {(['all', 'visible', 'hidden', 'short_stories', 'missing_male', 'missing_female'] as const).map((st) => (
+                  {(['all', 'visible', 'hidden', 'scheduled', 'short_stories', 'missing_male', 'missing_female'] as const).map((st) => (
                     <button
                       key={st}
                       type="button"
@@ -3189,7 +3202,12 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
                         : st === 'visible'
                         ? `Đang hiện (${safeNovels.filter((n) => !n.isHidden)?.length || 0})`
                         : st === 'hidden'
-                        ? `Đã ẩn (${safeNovels.filter((n) => n.isHidden)?.length || 0})`
+                        ? `Đang ẩn (${safeNovels.filter((n) => n.isHidden)?.length || 0})`
+                        : st === 'scheduled'
+                        ? `Đang hẹn giờ (${safeNovels.filter((n) => {
+                            const info = getNovelPublicVisibilityInfo(n);
+                            return !info.isManuallyHidden && info.isScheduledPending;
+                          })?.length || 0})`
                         : st === 'short_stories'
                         ? `Truyện Ngắn (${shortStoriesCount})`
                         : st === 'missing_male'
@@ -3222,6 +3240,8 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
               <div className="space-y-2.5 overflow-x-hidden">
                 {(filteredNovels || []).map((novel) => {
                   const { totalChapters, namMinhCount, hangNgaCount } = getNovelMp3Counts(novel);
+                  const visibilityInfo = getNovelPublicVisibilityInfo(novel);
+                  const isTogglingHide = Boolean(togglingHideNovelIds?.has(novel.id));
                   const maleBadgeClass =
                     totalChapters > 0 && namMinhCount >= totalChapters
                       ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
@@ -3258,6 +3278,20 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
                           Tác giả: <span className="text-pink-600 font-semibold">{novel.author}</span> • {totalChapters} chương • {(novel.views || 0).toLocaleString()} lượt xem
                         </div>
                         <div className="flex flex-wrap items-center gap-1.5 mt-1.5 max-w-full">
+                          {visibilityInfo.isManuallyHidden ? (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-bold bg-rose-100 text-rose-800 border border-rose-300">
+                              <EyeOff className="w-3 h-3" /> Đang ẩn
+                            </span>
+                          ) : visibilityInfo.isScheduledPending ? (
+                            <span className="light-yellow-notice inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-bold bg-amber-100 dark:bg-amber-100 text-amber-900 dark:text-amber-900 border border-amber-300">
+                              <Clock className="w-3 h-3 text-amber-900" />
+                              Đang hẹn giờ{visibilityInfo.nextScheduledAt ? ` (${formatScheduleShort(visibilityInfo.nextScheduledAt)})` : ''}
+                            </span>
+                          ) : !visibilityInfo.hasPublicChapter ? (
+                            <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-bold bg-slate-100 text-slate-700 border border-slate-300">
+                              Chưa có chương
+                            </span>
+                          ) : null}
                           <span className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-bold border tabular-nums max-w-full ${maleBadgeClass}`}>
                             Nam Minh: {namMinhCount}/{totalChapters}
                           </span>
@@ -3351,15 +3385,17 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
 
                       {onToggleHideNovel && (
                         <button
+                          type="button"
+                          disabled={isTogglingHide}
                           onClick={() => onToggleHideNovel(novel.id)}
-                          className={`px-3 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-1 cursor-pointer transition ${
+                          className={`px-3 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-1 cursor-pointer transition disabled:opacity-60 disabled:cursor-not-allowed ${
                             novel.isHidden 
-                              ? 'bg-emerald-50 text-emerald-700 border border-emerald-200' 
+                              ? 'bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200' 
                               : 'bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200'
                           }`}
                         >
                           {novel.isHidden ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
-                          <span>{novel.isHidden ? 'Hiện truyện' : 'Ẩn truyện'}</span>
+                          <span>{isTogglingHide ? 'Đang lưu...' : novel.isHidden ? 'Hiện truyện' : 'Ẩn truyện'}</span>
                         </button>
                       )}
 

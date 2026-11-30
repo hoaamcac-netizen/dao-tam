@@ -99,6 +99,7 @@ export const EditNovelModal: React.FC<EditNovelModalProps> = ({
   const [isEditorRole, setIsEditorRole] = useState(novel.publisherRoles?.includes('editor') ?? !!novel.editor);
   const [isExclusive, setIsExclusive] = useState(!!novel.isExclusive);
   const [isShortStory, setIsShortStory] = useState(!!novel.isShortStory);
+  const [isHidden, setIsHidden] = useState<boolean>(Boolean(novel.isHidden));
   const [youtubeEpisodesDraft, setYoutubeEpisodesDraft] = useState<YouTubeEpisodeDraft[]>(() =>
     novelToYouTubeEpisodeDrafts(novel)
   );
@@ -172,6 +173,7 @@ export const EditNovelModal: React.FC<EditNovelModalProps> = ({
       setIsEditorRole(novel.publisherRoles?.includes('editor') ?? !!novel.editor);
       setIsExclusive(!!novel.isExclusive);
       setIsShortStory(!!novel.isShortStory);
+      setIsHidden(Boolean(novel.isHidden));
       setYoutubeEpisodesDraft(novelToYouTubeEpisodeDrafts(novel));
       setIsYoutubeVipLocked(Boolean(novel.isYoutubeVipLocked));
       setMainCategory(novel.mainCategory || 'dam-my');
@@ -701,6 +703,8 @@ export const EditNovelModal: React.FC<EditNovelModalProps> = ({
         : {}),
       mainCategory,
       isOriginal: mainCategory === 'truyen-sang-tac',
+      isHidden,
+      publishStatus: isHidden ? 'hidden' : 'published',
       status,
       coverImage: coverImage || 'https://images.unsplash.com/photo-1544716278-ca5e3f4abd8c?auto=format&fit=crop&w=400&q=80',
       description: description.trim(),
@@ -713,7 +717,7 @@ export const EditNovelModal: React.FC<EditNovelModalProps> = ({
       fullBookPriceXu: effectiveListedPrice,
       fullBookDiscountPriceXu: effectiveDiscountPrice,
       chapters,
-      updatedAt: Date.now(),
+      updatedAt: hasChapterChanges ? Date.now() : (novel.updatedAt || Date.now()),
       lastChapterUpdatedAt: hasChapterChanges ? Date.now() : (novel.lastChapterUpdatedAt ?? novel.updatedAt),
       lastUpdated: hasChapterChanges ? 'Vừa xong' : (novel.lastUpdated || 'Vừa chỉnh sửa xong'),
     };
@@ -1035,6 +1039,22 @@ export const EditNovelModal: React.FC<EditNovelModalProps> = ({
                       />
                       <span className="font-bold flex items-center gap-1.5 text-xs dark:text-slate-200">
                         📖 Truyện Ngắn / Đoản Văn
+                      </span>
+                    </label>
+
+                    <label className={`flex items-center gap-2 cursor-pointer px-3.5 py-2 rounded-xl border shadow-2xs select-none transition ${
+                      isHidden
+                        ? 'bg-rose-50 border-rose-400 text-rose-800 ring-1 ring-rose-300 dark:bg-rose-950/60 dark:border-rose-500 dark:text-rose-100 dark:ring-rose-500/40'
+                        : 'bg-white border-slate-200 text-slate-900 dark:bg-slate-800 dark:border-slate-700 dark:text-slate-200'
+                    }`}>
+                      <input
+                        type="checkbox"
+                        checked={isHidden}
+                        onChange={(e) => setIsHidden(e.target.checked)}
+                        className="w-4 h-4 rounded text-rose-600 accent-rose-600 dark:border-slate-600 dark:bg-slate-800"
+                      />
+                      <span className="font-bold flex items-center gap-1.5 text-xs">
+                        {isHidden ? '🙈 Đang Ẩn Truyện' : '👁️ Ẩn Truyện'}
                       </span>
                     </label>
                   </div>

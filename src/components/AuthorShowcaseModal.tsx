@@ -1,12 +1,18 @@
 import React, { useState, useMemo } from 'react';
 import { Novel, UserProfile } from '../types';
-import { formatXu } from '../utils/rulesAndVoices';
+import {
+  formatXu,
+  normalizeViText,
+  getNovelPublicVisibilityInfo,
+  formatScheduleShort,
+} from '../utils/rulesAndVoices';
 import { 
   X, 
   Book, 
   BookOpen, 
   BookCheck, 
   Eye, 
+  EyeOff,
   Coins, 
   Sparkles, 
   Plus, 
@@ -23,7 +29,6 @@ import {
   Share2
 } from 'lucide-react';
 import { DaoTamLogo } from './DaoTamLogo';
-import { normalizeViText } from '../utils/rulesAndVoices';
 
 interface AuthorShowcaseModalProps {
   isOpen: boolean;
@@ -36,6 +41,8 @@ interface AuthorShowcaseModalProps {
   onOpenEditNovel: (novel: Novel) => void;
   onOpenSubmitNovel: () => void;
   onOpenWithdraw?: () => void;
+  onToggleHideNovel?: (novelId: string) => Promise<void> | void;
+  togglingHideNovelIds?: Set<string>;
 }
 
 export const AuthorShowcaseModal: React.FC<AuthorShowcaseModalProps> = ({
@@ -49,6 +56,8 @@ export const AuthorShowcaseModal: React.FC<AuthorShowcaseModalProps> = ({
   onOpenEditNovel,
   onOpenSubmitNovel,
   onOpenWithdraw,
+  onToggleHideNovel,
+  togglingHideNovelIds,
 }) => {
   // Extract all distinct authors and editors from novels list
   const creatorList = useMemo(() => {
@@ -410,6 +419,8 @@ export const AuthorShowcaseModal: React.FC<AuthorShowcaseModalProps> = ({
                 {(filteredNovels || []).map((novel) => {
                   const vipCount = (Array.isArray(novel?.chapters) ? novel.chapters : []).filter((c) => c?.isVip)?.length || 0;
                   const estimatedCoin = Math.round(vipCount * 4.5 * (novel.royaltyRate ? novel.royaltyRate / 100 : 0.95));
+                  const visibilityInfo = getNovelPublicVisibilityInfo(novel);
+                  const isTogglingHide = Boolean(togglingHideNovelIds?.has(novel.id));
 
                   return (
                     <div
@@ -447,6 +458,17 @@ export const AuthorShowcaseModal: React.FC<AuthorShowcaseModalProps> = ({
                             <span>{novel.totalChapters} chương</span>
                             <span>•</span>
                             <span>{(novel.views / 1000).toFixed(1)}k view</span>
+                            {visibilityInfo.isManuallyHidden && (
+                              <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-rose-100 text-rose-800 dark:bg-rose-900/70 dark:text-rose-100 border border-rose-300 dark:border-rose-700">
+                                <EyeOff className="w-2.5 h-2.5" /> Đang ẩn
+                              </span>
+                            )}
+                            {!visibilityInfo.isManuallyHidden && visibilityInfo.isScheduledPending && (
+                              <span className="light-yellow-notice inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 dark:bg-amber-100 text-amber-900 dark:text-amber-900 border border-amber-300">
+                                <Clock className="w-2.5 h-2.5 text-amber-900" />
+                                Đang hẹn giờ{visibilityInfo.nextScheduledAt ? ` (${formatScheduleShort(visibilityInfo.nextScheduledAt)})` : ''}
+                              </span>
+                            )}
                           </div>
 
                           <h4 
@@ -482,6 +504,22 @@ export const AuthorShowcaseModal: React.FC<AuthorShowcaseModalProps> = ({
                               <BookOpen className="w-3 h-3" />
                               Đọc
                             </button>
+
+                            {canManage && onToggleHideNovel && (
+                              <button
+                                type="button"
+                                disabled={isTogglingHide}
+                                onClick={() => onToggleHideNovel(novel.id)}
+                                className={`px-2.5 py-1 rounded-lg text-xs font-semibold border transition-colors cursor-pointer flex items-center gap-1 disabled:opacity-60 disabled:cursor-not-allowed ${
+                                  novel.isHidden
+                                    ? 'bg-emerald-600 hover:bg-emerald-500 text-white border-emerald-600'
+                                    : 'bg-slate-200 hover:bg-slate-300 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100 border-slate-300 dark:border-slate-700'
+                                }`}
+                              >
+                                {novel.isHidden ? <Eye className="w-3 h-3" /> : <EyeOff className="w-3 h-3" />}
+                                {isTogglingHide ? 'Đang lưu...' : novel.isHidden ? 'Hiện' : 'Ẩn'}
+                              </button>
+                            )}
 
                             {canManage && (
                               <button

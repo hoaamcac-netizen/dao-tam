@@ -30,7 +30,7 @@ import { checkIsAdmin } from '../firebase/config';
 import { PWAHeaderInstallButton } from './PWAInstallPrompt';
 import { FilterMenu } from './FilterMenu';
 import type { CategoryFilterId } from '../data/genreConfig';
-import { removeVietnameseTones } from '../utils/rulesAndVoices';
+import { removeVietnameseTones, isNovelPubliclyVisible } from '../utils/rulesAndVoices';
 
 interface HeaderProps {
   currentTab: 'home' | 'completed' | 'latest';
@@ -169,7 +169,7 @@ export const Header: React.FC<HeaderProps> = ({
     const qWords = noAccentsQ.split(/\s+/).filter(Boolean);
     const safeNovels = Array.isArray(allNovels) ? allNovels : [];
     return safeNovels
-      .filter((n) => n && !n.isHidden && n.publishStatus !== 'hidden')
+      .filter((n) => n && isNovelPubliclyVisible(n))
       .filter((novel) => {
         const titleRaw = (novel.title || '').toLowerCase();
         const titleNoAccents = removeVietnameseTones(titleRaw);
