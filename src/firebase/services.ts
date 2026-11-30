@@ -6855,6 +6855,23 @@ export async function rejectNovelSubmissionAndNotify(
       notifications: [notifPayload, ...existingNotifs],
     }, { merge: true }).catch(() => {});
   }
+
+  // Đồng bộ từ chối đơn creator_applications tương ứng nếu đang ở trạng thái pending
+  try {
+    if (userId && userId !== 'guest') {
+      const appsCol = collection(db, 'creator_applications');
+      const snapApps = await getDocs(query(appsCol, where('userId', '==', userId)));
+      for (const d of snapApps.docs) {
+        if (d.data().status === 'pending') {
+          await updateDoc(doc(db, 'creator_applications', d.id), {
+            status: 'rejected',
+            rejectionReason: reason || '',
+            reviewedAt: Date.now(),
+          }).catch(() => {});
+        }
+      }
+    }
+  } catch {}
 }
 
 /* ==========================================================================

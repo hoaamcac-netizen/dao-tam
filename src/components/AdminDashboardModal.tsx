@@ -126,6 +126,8 @@ interface AdminDashboardModalProps {
   novelSubmissions: NovelSubmission[];
   onApproveNovelSubmission: (submissionId: string) => void;
   onRejectNovelSubmission: (submissionId: string, reason?: string) => void;
+  onHideNovelSubmission?: (submissionId: string) => void;
+  onDeleteNovelSubmission?: (submissionId: string) => void;
   onToggleHideNovel?: (novelId: string) => Promise<void> | void;
   togglingHideNovelIds?: Set<string>;
   onDeleteNovel?: (novelId: string) => void;
@@ -185,6 +187,8 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
   novelSubmissions = [],
   onApproveNovelSubmission,
   onRejectNovelSubmission,
+  onHideNovelSubmission,
+  onDeleteNovelSubmission,
   onToggleHideNovel,
   togglingHideNovelIds,
   onDeleteNovel,
@@ -1063,8 +1067,13 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
   const pendingSubmissions = safeNovelSubmissions.filter((s) => s.status === 'pending');
   const processedSubmissions = safeNovelSubmissions.filter((s) => s.status !== 'pending');
   const displayedSubmissions = submissionFilterStatus === 'pending' ? pendingSubmissions : processedSubmissions;
-  const pendingTopUpCount =
-    (monthlyTopUpCache[currentVnMonthKey] || safeTopUpRequests).filter((r) => r.status === 'pending')?.length || 0;
+  const hasLoadedCurrentMonthTopUps = monthlyTopUpCache[currentVnMonthKey] !== undefined;
+  const localCurrentMonthPendingTopUps = hasLoadedCurrentMonthTopUps
+    ? (monthlyTopUpCache[currentVnMonthKey] || []).filter((r) => r.status === 'pending').length
+    : safeTopUpRequests.filter((r) => r.status === 'pending').length;
+  const pendingTopUpCount = hasLoadedCurrentMonthTopUps
+    ? Math.max(localCurrentMonthPendingTopUps, serverPendingCounts?.topups ?? 0)
+    : (serverPendingCounts?.topups ?? localCurrentMonthPendingTopUps);
   const pendingSubmissionsBadgeCount = visitedTabsRef.current.has('submissions')
     ? pendingSubmissions.length
     : Math.max(pendingSubmissions.length, serverPendingCounts?.submissions || 0);
@@ -1420,11 +1429,11 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
           </div>
 
           <div className="flex items-center gap-3">
-            {(pendingTopUpCount > 0 || (pendingSubmissions?.length || 0) > 0 || pendingWithdrawalCount > 0 || pendingReportsCount > 0) && (
+            {(pendingTopUpCount > 0 || pendingSubmissionsBadgeCount > 0 || pendingWithdrawalCount > 0 || pendingReportsCount > 0) && (
               <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-pink-50 border border-pink-200 text-pink-700 text-xs font-bold">
                 <span className="w-2 h-2 rounded-full bg-pink-600" />
                 <span>
-                  {pendingTopUpCount + (pendingSubmissions?.length || 0) + pendingWithdrawalCount + pendingReportsCount} việc cần xử lý
+                  {pendingTopUpCount + pendingSubmissionsBadgeCount + pendingWithdrawalCount + pendingReportsCount} việc cần xử lý
                 </span>
               </div>
             )}
@@ -2415,7 +2424,8 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
                   currentUser={user}
                   onApproveSubmission={onApproveNovelSubmission}
                   onRejectSubmission={onRejectNovelSubmission}
-                  onDeleteSubmission={onDeleteNovel}
+                  onHideSubmission={onHideNovelSubmission}
+                  onDeleteSubmission={onDeleteNovelSubmission}
                 />
               ) : (displayedSubmissions?.length || 0) === 0 ? (
                 <div className="text-center py-12 text-slate-400 text-xs bg-white rounded-2xl border border-slate-200 shadow-xs flex flex-col items-center justify-center gap-2">
