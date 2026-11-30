@@ -7,7 +7,7 @@
       // Browser Extension (Urban VPN, proxy, ad blockers) compatibility shim for window.fetch
       (function() {
         try {
-          var _origFetch = typeof window.fetch === 'function' ? window.fetch.bind(window) : window.fetch;
+          var _origFetch = window.fetch;
           var _currentFetch = _origFetch;
           Object.defineProperty(window, 'fetch', {
             get: function() {
