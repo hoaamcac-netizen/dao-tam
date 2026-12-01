@@ -1017,12 +1017,177 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
     }
   };
 
+  const safeTopUpRequests = useMemo(
+    () => (Array.isArray(topUpRequests) ? topUpRequests : []),
+    [topUpRequests]
+  );
+  const safeWithdrawalRequests = useMemo(
+    () => (Array.isArray(withdrawalRequests) ? withdrawalRequests : []),
+    [withdrawalRequests]
+  );
+
+  const toTimestampMs = (val: any): number => {
+    if (typeof val === 'number' && Number.isFinite(val)) return val;
+    if (val && typeof val.toMillis === 'function') return val.toMillis();
+    if (val && typeof val.seconds === 'number') return val.seconds * 1000;
+    return 0;
+  };
+
+  const formatYearMonthMmYyyy = (ym: string): string => {
+    const m = /^(\d{4})-(\d{2})$/.exec((ym || '').trim());
+    return m ? `${m[2]}/${m[1]}` : ym;
+  };
+
+  const vnStartOfDayMs = getVietnamStartOfDayMs();
+
+  // Tính doanh thu & Xu đã duyệt theo THÁNG ĐANG CHỌN bằng useMemo (luôn gọi cố định trên mọi lần render, 0 Reads phát sinh)
+  const selectedTopUpMonthLabel = formatYearMonthMmYyyy(selectedTopUpMonth);
+  const selectedMonthTopUpStats = useMemo(() => {
+    if (!isOpen) return { vnd: 0, xu: 0, count: 0 };
+    const sourceRows =
+      monthlyTopUpCache[selectedTopUpMonth] ??
+      safeTopUpRequests.filter(
+        (r) => getVietnamYearMonthKey(toTimestampMs(r.createdAt)) === selectedTopUpMonth
+      );
+    let vnd = 0;
+    let xu = 0;
+    let count = 0;
+    for (const r of sourceRows || []) {
+      if (r?.status === 'approved') {
+        vnd += Number(r.amountVnd) || 0;
+        xu += Number(r.xuAmount) || 0;
+        count += 1;
+      }
+    }
+    return { vnd, xu, count };
+  }, [isOpen, monthlyTopUpCache, selectedTopUpMonth, safeTopUpRequests]);
+
+  // Tính doanh thu & Xu đã duyệt HÔM NAY từ cache tháng hiện tại bằng useMemo (0 Reads phát sinh)
+  const { todayRevenueVnd, todayXuApproved } = useMemo(() => {
+    if (!isOpen) return { todayRevenueVnd: 0, todayXuApproved: 0 };
+    const approvedTopUpsById = new Map<string, TopUpRequest>();
+    [
+      ...(monthlyTopUpCache[currentVnMonthKey] || []),
+      ...safeTopUpRequests,
+    ].forEach((req) => {
+      if (!req?.id || req.status !== 'approved') return;
+      approvedTopUpsById.set(req.id, req);
+    });
+
+    let rev = 0;
+    let xu = 0;
+    approvedTopUpsById.forEach((r) => {
+      const actionTimeMs =
+        toTimestampMs(r.processedAt) || toTimestampMs(r.approvedAt) || toTimestampMs(r.createdAt);
+      if (actionTimeMs >= vnStartOfDayMs) {
+        rev += Number(r.amountVnd) || 0;
+        xu += Number(r.xuAmount) || 0;
+      }
+    });
+    return { todayRevenueVnd: rev, todayXuApproved: xu };
+  }, [isOpen, monthlyTopUpCache, currentVnMonthKey, safeTopUpRequests, vnStartOfDayMs]);
+
+  // TAB 3 (RÚT LƯƠNG): Dữ liệu đang chọn, lọc theo Ngày/Gmail & 4 thẻ thống kê bằng useMemo (luôn gọi cố định trên mọi lần render, 0 Reads phát sinh)
+  const selectedPayoutMonthLabel = formatYearMonthMmYyyy(selectedPayoutMonth);
+  const activePayoutSourceList = useMemo<WithdrawalRequest[]>(() => {
+    if (!isOpen) return [];
+    if (globalPayoutGmailEmail) return globalPayoutGmailResults;
+    if (monthlyWithdrawalCache[selectedPayoutMonth] !== undefined) {
+      return monthlyWithdrawalCache[selectedPayoutMonth];
+    }
+    return safeWithdrawalRequests.filter(
+      (w) => getVietnamYearMonthKey(toTimestampMs(w.createdAt)) === selectedPayoutMonth
+    );
+  }, [
+    isOpen,
+    globalPayoutGmailEmail,
+    globalPayoutGmailResults,
+    monthlyWithdrawalCache,
+    selectedPayoutMonth,
+    safeWithdrawalRequests,
+  ]);
+
+  const scopedWithdrawalRequests = useMemo(() => {
+    if (!isOpen) return [];
+    const qEmail = appliedPayoutGmailFilter.trim().toLowerCase();
+    return (activePayoutSourceList || []).filter((req) => {
+      if (!globalPayoutGmailEmail && selectedPayoutDate) {
+        const reqDateKey = getVietnamDateKey(toTimestampMs(req.createdAt));
+        if (reqDateKey !== selectedPayoutDate) return false;
+      }
+      if (qEmail) {
+        const emailMatch = (req.authorEmail || '').toLowerCase().includes(qEmail);
+        const nameMatch = (req.authorName || '').toLowerCase().includes(qEmail);
+        const codeMatch = (req.code || '').toLowerCase().includes(qEmail);
+        if (!emailMatch && !nameMatch && !codeMatch) return false;
+      }
+      return true;
+    });
+  }, [isOpen, activePayoutSourceList, globalPayoutGmailEmail, selectedPayoutDate, appliedPayoutGmailFilter]);
+
+  const payoutTabCounts = useMemo(
+    () => ({
+      pending: scopedWithdrawalRequests.filter((r) => r.status === 'pending').length,
+      approved: scopedWithdrawalRequests.filter((r) => r.status === 'approved').length,
+      rejected: scopedWithdrawalRequests.filter((r) => r.status === 'rejected').length,
+      all: scopedWithdrawalRequests.length,
+    }),
+    [scopedWithdrawalRequests]
+  );
+
+  const filteredWithdrawals = useMemo(
+    () =>
+      scopedWithdrawalRequests.filter((r) =>
+        payoutFilterStatus === 'all' ? true : r.status === payoutFilterStatus
+      ),
+    [scopedWithdrawalRequests, payoutFilterStatus]
+  );
+
+  const selectedMonthPayoutStats = useMemo(() => {
+    if (!isOpen) return { vnd: 0, xu: 0 };
+    const rows =
+      monthlyWithdrawalCache[selectedPayoutMonth] ??
+      safeWithdrawalRequests.filter(
+        (w) => getVietnamYearMonthKey(toTimestampMs(w.createdAt)) === selectedPayoutMonth
+      );
+    let vnd = 0;
+    let xu = 0;
+    for (const r of rows || []) {
+      if (r?.status === 'approved') {
+        vnd += Number(r.amountVnd) || 0;
+        xu += Number(r.amountXu) || 0;
+      }
+    }
+    return { vnd, xu };
+  }, [isOpen, monthlyWithdrawalCache, selectedPayoutMonth, safeWithdrawalRequests]);
+
+  const todayPayoutStats = useMemo(() => {
+    if (!isOpen) return { vnd: 0, xu: 0 };
+    const approvedById = new Map<string, WithdrawalRequest>();
+    [
+      ...(monthlyWithdrawalCache[currentVnMonthKey] || []),
+      ...safeWithdrawalRequests,
+    ].forEach((req) => {
+      if (!req?.id || req.status !== 'approved') return;
+      approvedById.set(req.id, req);
+    });
+    let vnd = 0;
+    let xu = 0;
+    approvedById.forEach((r) => {
+      const actionTimeMs =
+        toTimestampMs(r.approvedAt) || toTimestampMs(r.createdAt);
+      if (actionTimeMs >= vnStartOfDayMs) {
+        vnd += Number(r.amountVnd) || 0;
+        xu += Number(r.amountXu) || 0;
+      }
+    });
+    return { vnd, xu };
+  }, [isOpen, monthlyWithdrawalCache, currentVnMonthKey, safeWithdrawalRequests, vnStartOfDayMs]);
+
   if (!isOpen) return null;
 
   const safeNovels = Array.isArray(novels) ? novels : [];
-  const safeTopUpRequests = Array.isArray(topUpRequests) ? topUpRequests : [];
   const safeNovelSubmissions = Array.isArray(novelSubmissions) ? novelSubmissions : [];
-  const safeWithdrawalRequests = Array.isArray(withdrawalRequests) ? withdrawalRequests : [];
   const safeNovelReports = Array.isArray(novelReports) ? novelReports : [];
 
   const targetNovel = safeNovels.find((n) => n.id === selectedNovelId) || safeNovels[0];
@@ -1065,13 +1230,6 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
     }
     return true;
   });
-
-  const toTimestampMs = (val: any): number => {
-    if (typeof val === 'number' && Number.isFinite(val)) return val;
-    if (val && typeof val.toMillis === 'function') return val.toMillis();
-    if (val && typeof val.seconds === 'number') return val.seconds * 1000;
-    return 0;
-  };
 
   const formatDateTimeDdMmYyyyHhMm = (val: any): string => {
     const ms = toTimestampMs(val);
@@ -1145,11 +1303,6 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
     }
   });
 
-  const formatYearMonthMmYyyy = (ym: string): string => {
-    const m = /^(\d{4})-(\d{2})$/.exec((ym || '').trim());
-    return m ? `${m[2]}/${m[1]}` : ym;
-  };
-
   const pendingSubmissions = safeNovelSubmissions.filter((s) => s.status === 'pending');
   const processedSubmissions = safeNovelSubmissions.filter((s) => s.status !== 'pending');
   const displayedSubmissions = submissionFilterStatus === 'pending' ? pendingSubmissions : processedSubmissions;
@@ -1181,146 +1334,8 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
     pendingReportsCount +
     pendingChatsCount;
 
-  // Tính doanh thu & Xu đã duyệt theo THÁNG ĐANG CHỌN bằng useMemo (0 Reads phát sinh)
-  const selectedTopUpMonthLabel = formatYearMonthMmYyyy(selectedTopUpMonth);
-  const selectedMonthTopUpStats = useMemo(() => {
-    const sourceRows =
-      monthlyTopUpCache[selectedTopUpMonth] ??
-      safeTopUpRequests.filter(
-        (r) => getVietnamYearMonthKey(toTimestampMs(r.createdAt)) === selectedTopUpMonth
-      );
-    let vnd = 0;
-    let xu = 0;
-    let count = 0;
-    for (const r of sourceRows || []) {
-      if (r?.status === 'approved') {
-        vnd += Number(r.amountVnd) || 0;
-        xu += Number(r.xuAmount) || 0;
-        count += 1;
-      }
-    }
-    return { vnd, xu, count };
-  }, [monthlyTopUpCache, selectedTopUpMonth, safeTopUpRequests]);
-
-  // Tính doanh thu & Xu đã duyệt HÔM NAY từ cache tháng hiện tại bằng useMemo (0 Reads phát sinh)
-  const vnStartOfDayMs = getVietnamStartOfDayMs();
-  const { todayRevenueVnd, todayXuApproved } = useMemo(() => {
-    const approvedTopUpsById = new Map<string, TopUpRequest>();
-    [
-      ...(monthlyTopUpCache[currentVnMonthKey] || []),
-      ...safeTopUpRequests,
-    ].forEach((req) => {
-      if (!req?.id || req.status !== 'approved') return;
-      approvedTopUpsById.set(req.id, req);
-    });
-
-    let rev = 0;
-    let xu = 0;
-    approvedTopUpsById.forEach((r) => {
-      const actionTimeMs =
-        toTimestampMs(r.processedAt) || toTimestampMs(r.approvedAt) || toTimestampMs(r.createdAt);
-      if (actionTimeMs >= vnStartOfDayMs) {
-        rev += Number(r.amountVnd) || 0;
-        xu += Number(r.xuAmount) || 0;
-      }
-    });
-    return { todayRevenueVnd: rev, todayXuApproved: xu };
-  }, [monthlyTopUpCache, currentVnMonthKey, safeTopUpRequests, vnStartOfDayMs]);
-
   const allTimeRevenueVnd = financeStats?.totalRevenueVnd ?? 0;
   const allTimeApprovedXu = financeStats?.totalApprovedXu ?? 0;
-
-  // TAB 3 (RÚT LƯƠNG): Dữ liệu đang chọn, lọc theo Ngày/Gmail & 4 thẻ thống kê bằng useMemo (0 Reads phát sinh)
-  const selectedPayoutMonthLabel = formatYearMonthMmYyyy(selectedPayoutMonth);
-  const activePayoutSourceList = useMemo<WithdrawalRequest[]>(() => {
-    if (globalPayoutGmailEmail) return globalPayoutGmailResults;
-    if (monthlyWithdrawalCache[selectedPayoutMonth] !== undefined) {
-      return monthlyWithdrawalCache[selectedPayoutMonth];
-    }
-    return safeWithdrawalRequests.filter(
-      (w) => getVietnamYearMonthKey(toTimestampMs(w.createdAt)) === selectedPayoutMonth
-    );
-  }, [
-    globalPayoutGmailEmail,
-    globalPayoutGmailResults,
-    monthlyWithdrawalCache,
-    selectedPayoutMonth,
-    safeWithdrawalRequests,
-  ]);
-
-  const scopedWithdrawalRequests = useMemo(() => {
-    const qEmail = appliedPayoutGmailFilter.trim().toLowerCase();
-    return (activePayoutSourceList || []).filter((req) => {
-      if (!globalPayoutGmailEmail && selectedPayoutDate) {
-        const reqDateKey = getVietnamDateKey(toTimestampMs(req.createdAt));
-        if (reqDateKey !== selectedPayoutDate) return false;
-      }
-      if (qEmail) {
-        const emailMatch = (req.authorEmail || '').toLowerCase().includes(qEmail);
-        const nameMatch = (req.authorName || '').toLowerCase().includes(qEmail);
-        const codeMatch = (req.code || '').toLowerCase().includes(qEmail);
-        if (!emailMatch && !nameMatch && !codeMatch) return false;
-      }
-      return true;
-    });
-  }, [activePayoutSourceList, globalPayoutGmailEmail, selectedPayoutDate, appliedPayoutGmailFilter]);
-
-  const payoutTabCounts = useMemo(
-    () => ({
-      pending: scopedWithdrawalRequests.filter((r) => r.status === 'pending').length,
-      approved: scopedWithdrawalRequests.filter((r) => r.status === 'approved').length,
-      rejected: scopedWithdrawalRequests.filter((r) => r.status === 'rejected').length,
-      all: scopedWithdrawalRequests.length,
-    }),
-    [scopedWithdrawalRequests]
-  );
-
-  const filteredWithdrawals = useMemo(
-    () =>
-      scopedWithdrawalRequests.filter((r) =>
-        payoutFilterStatus === 'all' ? true : r.status === payoutFilterStatus
-      ),
-    [scopedWithdrawalRequests, payoutFilterStatus]
-  );
-
-  const selectedMonthPayoutStats = useMemo(() => {
-    const rows =
-      monthlyWithdrawalCache[selectedPayoutMonth] ??
-      safeWithdrawalRequests.filter(
-        (w) => getVietnamYearMonthKey(toTimestampMs(w.createdAt)) === selectedPayoutMonth
-      );
-    let vnd = 0;
-    let xu = 0;
-    for (const r of rows || []) {
-      if (r?.status === 'approved') {
-        vnd += Number(r.amountVnd) || 0;
-        xu += Number(r.amountXu) || 0;
-      }
-    }
-    return { vnd, xu };
-  }, [monthlyWithdrawalCache, selectedPayoutMonth, safeWithdrawalRequests]);
-
-  const todayPayoutStats = useMemo(() => {
-    const approvedById = new Map<string, WithdrawalRequest>();
-    [
-      ...(monthlyWithdrawalCache[currentVnMonthKey] || []),
-      ...safeWithdrawalRequests,
-    ].forEach((req) => {
-      if (!req?.id || req.status !== 'approved') return;
-      approvedById.set(req.id, req);
-    });
-    let vnd = 0;
-    let xu = 0;
-    approvedById.forEach((r) => {
-      const actionTimeMs =
-        toTimestampMs(r.approvedAt) || toTimestampMs(r.createdAt);
-      if (actionTimeMs >= vnStartOfDayMs) {
-        vnd += Number(r.amountVnd) || 0;
-        xu += Number(r.amountXu) || 0;
-      }
-    });
-    return { vnd, xu };
-  }, [monthlyWithdrawalCache, currentVnMonthKey, safeWithdrawalRequests, vnStartOfDayMs]);
 
   const allTimePayoutVnd = Math.max(allTimePayoutStats?.totalVnd ?? 0, selectedMonthPayoutStats.vnd);
   const allTimePayoutXu = Math.max(allTimePayoutStats?.totalXu ?? 0, selectedMonthPayoutStats.xu);

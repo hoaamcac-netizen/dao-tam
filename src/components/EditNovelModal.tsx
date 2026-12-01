@@ -75,7 +75,12 @@ export interface EditNovelModalProps {
   onHomeClick?: () => void;
 }
 
-export const EditNovelModal: React.FC<EditNovelModalProps> = ({
+export const EditNovelModal: React.FC<EditNovelModalProps> = (props) => {
+  if (!props.isOpen || !props.novel) return null;
+  return <EditNovelModalContent {...props} novel={props.novel} />;
+};
+
+const EditNovelModalContent: React.FC<Omit<EditNovelModalProps, 'novel'> & { novel: Novel }> = ({
   isOpen,
   isPageView = true,
   isAdmin = false,
@@ -87,8 +92,6 @@ export const EditNovelModal: React.FC<EditNovelModalProps> = ({
   onChapterAudioUpdated,
   onHomeClick,
 }) => {
-  if (!isOpen || !novel) return null;
-
   const [activeTab, setActiveTab] = useState<'info' | 'chapters'>('info');
 
   // Form states for Novel Metadata with complete null/undefined protection

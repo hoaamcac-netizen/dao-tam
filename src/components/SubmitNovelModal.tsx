@@ -205,6 +205,8 @@ export const SubmitNovelModal: React.FC<SubmitNovelModalProps> = ({
     return (allGenreList || []).filter((g) => g.toLowerCase().includes(q));
   }, [allGenreList, genreSearchQuery]);
 
+  const submittingRef = useRef(false);
+
   if (!isOpen) return null;
 
   // Xử lý tải ảnh bìa từ máy
@@ -315,7 +317,6 @@ export const SubmitNovelModal: React.FC<SubmitNovelModalProps> = ({
     }
   };
 
-  const submittingRef = useRef(false);
 
   // Submit Handler: Bắt buộc tối thiểu 5 chương cho lần đầu gửi duyệt, awaited promises, pending status
   const handleSubmitForm = async (e: React.FormEvent) => {

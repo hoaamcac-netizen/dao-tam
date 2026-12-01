@@ -52,6 +52,8 @@ export const VipPurchaseModal: React.FC<VipPurchaseModalProps> = ({
     }
   }, [isFullBookOnly, isChapterOnly]);
 
+  const [isSubmitting, setIsSubmitting] = useState(false);
+
   if (!isOpen) return null;
 
   // Single chapter price (supports decimal like 0.01 or 0.35)
@@ -86,7 +88,6 @@ export const VipPurchaseModal: React.FC<VipPurchaseModalProps> = ({
   // Tổng số dư Xu khả dụng thực tế của người dùng
   const totalSpendableXu = (user.xuBalance || 0) + (user.authorEarnedXu || 0);
   const hasEnoughBalance = totalSpendableXu >= selectedPrice;
-  const [isSubmitting, setIsSubmitting] = useState(false);
 
   const handlePurchase = async () => {
     if (!hasEnoughBalance) {
