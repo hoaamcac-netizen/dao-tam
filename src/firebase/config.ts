@@ -7,9 +7,8 @@ import {
 } from "firebase/firestore";
 import { getStorage } from "firebase/storage";
 import { getAnalytics, isSupported } from "firebase/analytics";
-import { initializeAppCheck, ReCaptchaV3Provider, AppCheck } from "firebase/app-check";
 
-// Ghi thẳng cấu hình trong code để không bao giờ lỗi build trên Cloudflare/Vercel
+// Ghi thẳng cấu hình dự án dao-tam để không bao giờ lỗi build trên GitHub / Cloudflare Pages
 const firebaseConfig = {
   apiKey: "AIzaSyC9aoqv2xUbCmIu-U1SkqAwVzpyr_iFmI8",
   authDomain: "dao-tam.firebaseapp.com",
@@ -27,23 +26,24 @@ export { firebaseConfig };
 // 1. Khởi tạo app cho Firestore, Storage & Auth
 export const app = !getApps().length ? initializeApp(firebaseConfig) : getApp();
 
+// Khởi tạo Analytics an toàn trên trình duyệt
 export let analytics: any = null;
 if (typeof window !== "undefined") {
-  isSupported().then((yes) => {
-    if (yes) analytics = getAnalytics(app);
-  });
+  isSupported()
+    .then((yes) => {
+      if (yes) analytics = getAnalytics(app);
+    })
+    .catch(() => {});
 }
 
-// 2. Khởi tạo Firestore (tối ưu mạng di động) & Storage (tránh treo upload ảnh)
+// 2. Khởi tạo Firestore an toàn & tối ưu mạng di động
 let db: Firestore;
 try {
-  db = initializeFirestore(
-    app,
-    { experimentalForceLongPolling: true },
-    firebaseConfig.firestoreDatabaseId
-  );
+  db = initializeFirestore(app, {
+    experimentalAutoDetectLongPolling: true,
+  });
 } catch {
-  db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+  db = getFirestore(app);
 }
 
 const storage = getStorage(app);
@@ -53,50 +53,10 @@ const auth = getAuth(app);
 
 export { db, auth, storage };
 
-// 3. App Check an toàn (chỉ bật khi có key thật, không dùng key giả)
-export let appCheck: AppCheck | null = null;
-
-export function initFirebaseAppCheck(): AppCheck | null {
-  if (typeof window === "undefined") return null;
-  if (appCheck) return appCheck;
-
-  try {
-    const recaptchaKey = (
-      (firebaseConfig as any).recaptchaSiteKey ||
-      import.meta.env?.VITE_RECAPTCHA_SITE_KEY ||
-      ""
-    ).trim();
-
-    if (!recaptchaKey || recaptchaKey.includes("YOUR_RECAPTCHA") || recaptchaKey.includes("XXXX")) {
-      return null;
-    }
-
-    const isDevEnv =
-      window.location.hostname === "localhost" ||
-      window.location.hostname === "127.0.0.1" ||
-      window.location.hostname.includes("run.app") ||
-      window.location.hostname.includes("vercel.app");
-
-    if (isDevEnv) {
-      (self as any).FIREBASE_APPCHECK_DEBUG_TOKEN = true;
-    }
-
-    appCheck = initializeAppCheck(app, {
-      provider: new ReCaptchaV3Provider(recaptchaKey),
-      isTokenAutoRefreshEnabled: true,
-    });
-
-    return appCheck;
-  } catch (err) {
-    console.warn("[AppCheck] Fallback:", err);
-    return null;
-  }
-}
-
-if (typeof window !== "undefined") {
-  try {
-    initFirebaseAppCheck();
-  } catch {}
+// 3. Tắt App Check để không bị chặn kết nối trên Cloudflare Pages
+export let appCheck: any = null;
+export function initFirebaseAppCheck() {
+  return null;
 }
 
 // 4. Đăng nhập Google
@@ -104,7 +64,7 @@ export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: "select_account" });
 export const GOOGLE_OAUTH_CLIENT_ID = firebaseConfig.oAuthClientId;
 
-// 5. Danh sách 2 Quản Trị Viên (Admin) chính thức
+// 5. Danh sách 2 Quản Trị Viên (Admin) chính thức duy nhất
 export const ADMIN_EMAILS: string[] = [
   "hoaamcac@gmail.com",
   "meoyeutien22@gmail.com",

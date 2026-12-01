@@ -1,13 +1,16 @@
 export const MAX_CHAT_IMAGE_INPUT_BYTES = 20 * 1024 * 1024; // Cho phép chọn ảnh gốc lên tới 20MB
-export const TARGET_COMPRESSED_IMAGE_BYTES = 120 * 1024; // Mục tiêu sau nén < 120KB
-export const MAX_CHAT_IMAGE_DIMENSION = 800; // maxWidth / maxHeight <= 800px
-export const CHAT_IMAGE_TIMEOUT_MS = 10_000; // Timeout tối đa 10 giây
+export const FIRST_PASS_MAX_DIMENSION = 800; // Nén lần 1: tối đa 800px
+export const FIRST_PASS_QUALITY = 0.6; // Nén lần 1: JPEG 0.6
+export const RECOMPRESS_TRIGGER_BASE64_BYTES = 300 * 1024; // Nếu Base64 > 300KB thì nén lại lần 2
+export const SECOND_PASS_MAX_DIMENSION = 600; // Nén lần 2: tối đa 600px
+export const SECOND_PASS_QUALITY = 0.4; // Nén lần 2: JPEG 0.4
+export const SAFE_FIRESTORE_BASE64_BYTES = 200 * 1024; // Đảm bảo < 200KB để lưu trực tiếp an toàn trong Firestore (< 1MB)
+export const CHAT_IMAGE_TIMEOUT_MS = 12_000; // Timeout tối đa 12 giây
 
 const ALLOWED_IMAGE_EXTENSIONS = /\.(jpe?g|png|webp|heic|heif|avif|bmp)$/i;
-const COMPRESSION_QUALITIES = [0.6, 0.4] as const;
 
 export interface CompressedChatImageResult {
-  blob: Blob;
+  dataUrl: string;
   sizeBytes: number;
   width: number;
   height: number;
@@ -16,7 +19,7 @@ export interface CompressedChatImageResult {
 }
 
 export class ChatOperationTimeoutError extends Error {
-  constructor(message = 'Quá thời gian xử lý (10 giây). Vui lòng kiểm tra kết nối mạng và thử lại.') {
+  constructor(message = 'Quá thời gian xử lý (12 giây). Vui lòng kiểm tra kết nối mạng và thử lại.') {
     super(message);
     this.name = 'ChatOperationTimeoutError';
   }
@@ -25,7 +28,7 @@ export class ChatOperationTimeoutError extends Error {
 export function withChatTimeout<T>(
   promise: Promise<T>,
   timeoutMs = CHAT_IMAGE_TIMEOUT_MS,
-  timeoutMessage = 'Quá thời gian gửi (10 giây). Vui lòng kiểm tra kết nối mạng và thử lại.'
+  timeoutMessage = 'Quá thời gian gửi (12 giây). Vui lòng kiểm tra kết nối mạng và thử lại.'
 ): Promise<T> {
   let timerId: ReturnType<typeof setTimeout> | null = null;
   const timeoutPromise = new Promise<never>((_, reject) => {
@@ -46,26 +49,29 @@ export function formatLiveChatSendError(err: unknown): string {
   if (err instanceof ChatOperationTimeoutError) {
     return err.message;
   }
+  const rawMessage =
+    err instanceof Error
+      ? err.message
+      : typeof (err as any)?.message === 'string'
+      ? (err as any).message
+      : '';
   const code = String((err as any)?.code || '').toLowerCase();
-  const message = String((err as any)?.message || '').toLowerCase();
+  const lowerMsg = rawMessage.toLowerCase();
 
-  if (message.includes('quá thời gian') || message.includes('timeout')) {
-    return (err as any)?.message || 'Quá thời gian gửi (10 giây). Vui lòng kiểm tra kết nối mạng và thử lại.';
+  if (lowerMsg.includes('quá thời gian') || lowerMsg.includes('timeout')) {
+    return rawMessage || 'Quá thời gian gửi tin nhắn. Vui lòng kiểm tra kết nối mạng và thử lại.';
   }
-  if (code.includes('storage/unauthorized') || code.includes('permission-denied')) {
-    return 'Không có quyền tải ảnh lên máy chủ. Vui lòng đăng nhập lại hoặc báo Admin kiểm tra quyền Storage.';
+  if (code.includes('permission-denied')) {
+    return `Không có quyền ghi dữ liệu trò chuyện (${rawMessage || 'permission-denied'}). Vui lòng đăng nhập lại và thử lại.`;
   }
-  if (code.includes('storage/retry-limit-exceeded') || code.includes('storage/canceled')) {
-    return 'Kết nối tải ảnh bị gián đoạn hoặc quá thời gian chờ (10 giây). Vui lòng thử lại.';
+  if (code.includes('invalid-argument') || lowerMsg.includes('exceeds the maximum allowed size')) {
+    return `Ảnh sau nén vượt giới hạn kích thước lưu trữ (${rawMessage || 'invalid-argument'}). Vui lòng chọn ảnh khác nhỏ hơn.`;
   }
-  if (code.includes('storage/')) {
-    return `Lỗi tải ảnh lên máy chủ (${(err as any)?.code || 'Storage'}). Vui lòng thử lại.`;
+  if (code.includes('unavailable') || lowerMsg.includes('offline') || lowerMsg.includes('network')) {
+    return `Kết nối mạng không ổn định (${rawMessage || 'network'}). Vui lòng kiểm tra Wi-Fi/4G và thử gửi lại.`;
   }
-  if (code.includes('unavailable') || message.includes('offline') || message.includes('network')) {
-    return 'Không có kết nối mạng ổn định. Vui lòng kiểm tra Wi-Fi/4G và thử gửi lại.';
-  }
-  if ((err as any)?.message && typeof (err as any).message === 'string') {
-    return (err as any).message;
+  if (rawMessage.trim()) {
+    return rawMessage.trim();
   }
   return 'Gửi tin nhắn thất bại. Vui lòng thử lại.';
 }
@@ -78,7 +84,7 @@ export function validateChatImageFile(file: File): string | null {
   const isImageExt = ALLOWED_IMAGE_EXTENSIONS.test(file.name || '');
 
   if (!isImageMime && !isImageExt) {
-    return 'Tệp đã chọn không phải là hình ảnh hợp lệ (chỉ hỗ trợ JPG, PNG, WebP, ảnh chụp điện thoại).';
+    return 'Tệp đã chọn không phải là hình ảnh hợp lệ (hỗ trợ JPG, PNG, WebP).';
   }
 
   if (file.size > MAX_CHAT_IMAGE_INPUT_BYTES) {
@@ -96,24 +102,8 @@ export function formatImageSizeLabel(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-function canvasToJpegBlob(canvas: HTMLCanvasElement, quality: number): Promise<Blob> {
-  return withChatTimeout(
-    new Promise<Blob>((resolve, reject) => {
-      canvas.toBlob(
-        (blob) => {
-          if (blob) {
-            resolve(blob);
-          } else {
-            reject(new Error('Không thể xuất dữ liệu ảnh JPEG từ Canvas.'));
-          }
-        },
-        'image/jpeg',
-        quality
-      );
-    }),
-    CHAT_IMAGE_TIMEOUT_MS,
-    'Quá thời gian nén ảnh (10 giây). Vui lòng chọn ảnh nhỏ hơn hoặc thử lại.'
-  );
+function getBase64ByteLength(dataUrl: string): number {
+  return dataUrl.length;
 }
 
 function loadImageFromObjectUrl(objectUrl: string): Promise<HTMLImageElement> {
@@ -134,17 +124,24 @@ function loadImageFromObjectUrl(objectUrl: string): Promise<HTMLImageElement> {
       };
 
       img.onerror = () => {
-        reject(new Error('Trình duyệt không giải mã được định dạng ảnh này. Vui lòng chọn ảnh JPG/PNG/WebP.'));
+        reject(
+          new Error(
+            'Trình duyệt không giải mã được định dạng ảnh này. Vui lòng chọn ảnh JPG, PNG hoặc WebP.'
+          )
+        );
       };
 
       img.src = objectUrl;
     }),
     CHAT_IMAGE_TIMEOUT_MS,
-    'Quá thời gian đọc ảnh (10 giây). Vui lòng thử chọn ảnh khác.'
+    'Quá thời gian đọc ảnh (12 giây). Vui lòng thử chọn ảnh khác.'
   );
 }
 
-function releaseCanvasResources(canvas: HTMLCanvasElement | null, ctx: CanvasRenderingContext2D | null) {
+function releaseCanvasResources(
+  canvas: HTMLCanvasElement | null,
+  ctx: CanvasRenderingContext2D | null
+) {
   if (ctx && canvas) {
     try {
       ctx.clearRect(0, 0, canvas.width, canvas.height);
@@ -156,11 +153,41 @@ function releaseCanvasResources(canvas: HTMLCanvasElement | null, ctx: CanvasRen
   }
 }
 
+function renderToCanvas(
+  source: HTMLImageElement | HTMLCanvasElement,
+  srcWidth: number,
+  srcHeight: number,
+  maxDimension: number
+): { canvas: HTMLCanvasElement; ctx: CanvasRenderingContext2D; width: number; height: number } {
+  const scale = Math.min(1, maxDimension / Math.max(srcWidth, srcHeight));
+  const width = Math.max(1, Math.round(srcWidth * scale));
+  const height = Math.max(1, Math.round(srcHeight * scale));
+
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+
+  const ctx = canvas.getContext('2d', { alpha: false });
+  if (!ctx) {
+    throw new Error('Thiết bị không hỗ trợ xử lý ảnh HTML5 Canvas.');
+  }
+
+  // Tô nền trắng tránh nền đen khi chuyển ảnh PNG/WebP trong suốt sang JPEG
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, width, height);
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(source, 0, 0, width, height);
+
+  return { canvas, ctx, width, height };
+}
+
 /**
- * Nén ảnh phía client bằng HTML5 Canvas (hỗ trợ cả iPhone Safari & Android Chrome):
- * - Thu nhỏ kích thước tối đa 800px, giữ đúng tỷ lệ gốc.
- * - Nén sang JPEG chất lượng 0.6 -> tự giảm xuống 0.4 nếu vẫn > 120KB (và hạ nhẹ kích thước nếu vẫn vượt).
- * - Giải phóng triệt để objectUrl và canvas tạm sau khi nén xong để tránh lag máy.
+ * Nén ảnh phía client bằng HTML5 Canvas để lưu trực tiếp dạng Base64 vào Firestore (KHÔNG dùng Firebase Storage):
+ * - Hỗ trợ .jpg, .png, .webp trên cả điện thoại và máy tính.
+ * - Lần 1: Thu nhỏ kích thước tối đa 800px (giữ tỷ lệ gốc), xuất image/jpeg chất lượng 0.6.
+ * - Nếu chuỗi Base64 sau nén > 300 KB: tự động nén lại ở kích thước tối đa 600px, chất lượng 0.4
+ *   (và giảm nhẹ thêm nếu cần) để chắc chắn dưới 200 KB (an toàn tuyệt đối dưới giới hạn 1 MB của Firestore).
  */
 export async function compressChatImage(file: File): Promise<CompressedChatImageResult> {
   const validationError = validateChatImageFile(file);
@@ -170,8 +197,8 @@ export async function compressChatImage(file: File): Promise<CompressedChatImage
 
   let objectUrl: string | null = null;
   let img: HTMLImageElement | null = null;
-  let canvas: HTMLCanvasElement | null = null;
-  let ctx: CanvasRenderingContext2D | null = null;
+  let primaryCanvas: HTMLCanvasElement | null = null;
+  let primaryCtx: CanvasRenderingContext2D | null = null;
   let secondaryCanvas: HTMLCanvasElement | null = null;
   let secondaryCtx: CanvasRenderingContext2D | null = null;
 
@@ -186,27 +213,14 @@ export async function compressChatImage(file: File): Promise<CompressedChatImage
       throw new Error('Không đọc được kích thước ảnh. Vui lòng chọn lại ảnh khác.');
     }
 
-    const scale = Math.min(1, MAX_CHAT_IMAGE_DIMENSION / Math.max(srcWidth, srcHeight));
-    let targetWidth = Math.max(1, Math.round(srcWidth * scale));
-    let targetHeight = Math.max(1, Math.round(srcHeight * scale));
+    // LẦN 1: tối đa 800px, JPEG 0.6
+    const pass1 = renderToCanvas(img, srcWidth, srcHeight, FIRST_PASS_MAX_DIMENSION);
+    primaryCanvas = pass1.canvas;
+    primaryCtx = pass1.ctx;
+    let targetWidth = pass1.width;
+    let targetHeight = pass1.height;
 
-    canvas = document.createElement('canvas');
-    canvas.width = targetWidth;
-    canvas.height = targetHeight;
-
-    ctx = canvas.getContext('2d', { alpha: false });
-    if (!ctx) {
-      throw new Error('Thiết bị không hỗ trợ xử lý ảnh Canvas.');
-    }
-
-    // Tô nền trắng tránh nền đen khi chuyển ảnh PNG/WebP trong suốt sang JPEG
-    ctx.fillStyle = '#ffffff';
-    ctx.fillRect(0, 0, targetWidth, targetHeight);
-    ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = 'high';
-    ctx.drawImage(img, 0, 0, targetWidth, targetHeight);
-
-    // Giải phóng ngay ảnh nguồn khỏi bộ nhớ sau khi vẽ lên canvas
+    // Giải phóng ảnh gốc khỏi RAM sớm nhất có thể
     img.onload = null;
     img.onerror = null;
     img.src = '';
@@ -216,61 +230,47 @@ export async function compressChatImage(file: File): Promise<CompressedChatImage
       objectUrl = null;
     }
 
-    let finalBlob: Blob | null = null;
-    let finalQuality: number = COMPRESSION_QUALITIES[0];
+    let finalQuality = FIRST_PASS_QUALITY;
+    let finalDataUrl = primaryCanvas.toDataURL('image/jpeg', finalQuality);
+    let finalBytes = getBase64ByteLength(finalDataUrl);
 
-    for (const quality of COMPRESSION_QUALITIES) {
-      const candidateBlob = await canvasToJpegBlob(canvas, quality);
-      finalBlob = candidateBlob;
-      finalQuality = quality;
-      if (candidateBlob.size < TARGET_COMPRESSED_IMAGE_BYTES) {
-        break;
+    // LẦN 2: Nếu Base64 > 300 KB (hoặc >= 200 KB để đảm bảo an toàn < 200 KB), nén lại 600px chất lượng 0.4
+    if (finalBytes > RECOMPRESS_TRIGGER_BASE64_BYTES || finalBytes >= SAFE_FIRESTORE_BASE64_BYTES) {
+      const pass2 = renderToCanvas(
+        primaryCanvas,
+        targetWidth,
+        targetHeight,
+        SECOND_PASS_MAX_DIMENSION
+      );
+      secondaryCanvas = pass2.canvas;
+      secondaryCtx = pass2.ctx;
+      targetWidth = pass2.width;
+      targetHeight = pass2.height;
+
+      const candidateUrl = secondaryCanvas.toDataURL('image/jpeg', SECOND_PASS_QUALITY);
+      const candidateBytes = getBase64ByteLength(candidateUrl);
+      if (candidateBytes < finalBytes) {
+        finalDataUrl = candidateUrl;
+        finalBytes = candidateBytes;
+        finalQuality = SECOND_PASS_QUALITY;
       }
-    }
 
-    // Nếu ảnh chi tiết phức tạp vẫn >= 120KB ở 0.4, giảm nhẹ thêm độ phân giải (<= 600px) để đảm bảo < 120KB
-    if (finalBlob && finalBlob.size >= TARGET_COMPRESSED_IMAGE_BYTES) {
-      const reducedMax = 600;
-      const reducedScale = Math.min(1, reducedMax / Math.max(targetWidth, targetHeight));
-      if (reducedScale < 1) {
-        const w2 = Math.max(1, Math.round(targetWidth * reducedScale));
-        const h2 = Math.max(1, Math.round(targetHeight * reducedScale));
-        secondaryCanvas = document.createElement('canvas');
-        secondaryCanvas.width = w2;
-        secondaryCanvas.height = h2;
-        secondaryCtx = secondaryCanvas.getContext('2d', { alpha: false });
-        if (secondaryCtx) {
-          secondaryCtx.fillStyle = '#ffffff';
-          secondaryCtx.fillRect(0, 0, w2, h2);
-          secondaryCtx.imageSmoothingEnabled = true;
-          secondaryCtx.imageSmoothingQuality = 'high';
-          secondaryCtx.drawImage(canvas, 0, 0, w2, h2);
-          const candidateReduced = await canvasToJpegBlob(secondaryCanvas, 0.4);
-          if (candidateReduced.size < finalBlob.size) {
-            finalBlob = candidateReduced;
-            finalQuality = 0.4;
-            targetWidth = w2;
-            targetHeight = h2;
-          }
-          if (candidateReduced.size >= TARGET_COMPRESSED_IMAGE_BYTES) {
-            const candidateLowerQ = await canvasToJpegBlob(secondaryCanvas, 0.3);
-            if (candidateLowerQ.size < finalBlob.size) {
-              finalBlob = candidateLowerQ;
-              finalQuality = 0.3;
-            }
-          }
-        }
-      } else {
-        const candidateLowerQ = await canvasToJpegBlob(canvas, 0.3);
-        if (candidateLowerQ.size < finalBlob.size) {
-          finalBlob = candidateLowerQ;
-          finalQuality = 0.3;
+      // Đảm bảo chắc chắn dưới 200 KB nếu ảnh có chi tiết cực dày
+      const fallbackQualities = [0.32, 0.25];
+      for (const q of fallbackQualities) {
+        if (finalBytes < SAFE_FIRESTORE_BASE64_BYTES) break;
+        const nextUrl = secondaryCanvas.toDataURL('image/jpeg', q);
+        const nextBytes = getBase64ByteLength(nextUrl);
+        if (nextBytes < finalBytes) {
+          finalDataUrl = nextUrl;
+          finalBytes = nextBytes;
+          finalQuality = q;
         }
       }
     }
 
-    if (!finalBlob) {
-      throw new Error('Không tạo được tệp ảnh nén.');
+    if (!finalDataUrl || !finalDataUrl.startsWith('data:image/')) {
+      throw new Error('Không tạo được dữ liệu ảnh nén từ Canvas.');
     }
 
     const baseName =
@@ -280,8 +280,8 @@ export async function compressChatImage(file: File): Promise<CompressedChatImage
         .slice(0, 48) || 'chat_image';
 
     return {
-      blob: finalBlob,
-      sizeBytes: finalBlob.size,
+      dataUrl: finalDataUrl,
+      sizeBytes: finalBytes,
       width: targetWidth,
       height: targetHeight,
       qualityUsed: finalQuality,
@@ -301,8 +301,8 @@ export async function compressChatImage(file: File): Promise<CompressedChatImage
     releaseCanvasResources(secondaryCanvas, secondaryCtx);
     secondaryCanvas = null;
     secondaryCtx = null;
-    releaseCanvasResources(canvas, ctx);
-    canvas = null;
-    ctx = null;
+    releaseCanvasResources(primaryCanvas, primaryCtx);
+    primaryCanvas = null;
+    primaryCtx = null;
   }
 }

@@ -14,9 +14,8 @@ import {
   type QueryDocumentSnapshot,
   type DocumentData,
 } from 'firebase/firestore';
-import { ref, uploadBytes, getDownloadURL } from 'firebase/storage';
 import { onAuthStateChanged, User } from 'firebase/auth';
-import { db, auth, storage, checkIsAdmin } from '../firebase/config';
+import { db, auth, checkIsAdmin } from '../firebase/config';
 import {
   MessageSquare,
   ShieldCheck,
@@ -61,6 +60,7 @@ export interface SupportChatSession {
   lastMessage: string;
   lastMessageTime: number;
   unreadCount: number;
+  hasUnreadAdmin: boolean;
 }
 
 interface PendingCompressedImage extends CompressedChatImageResult {
@@ -69,6 +69,8 @@ interface PendingCompressedImage extends CompressedChatImageResult {
 
 interface AdminChatDashboardProps {
   currentUser?: UserProfile | null;
+  onMarkSessionRead?: (userId: string) => void;
+  onSessionsLoaded?: (unreadSessionsCount: number) => void;
 }
 
 const CHAT_PAGE_SIZE = 25;
@@ -92,6 +94,8 @@ function mapSnapshotDocToAdminMessage(
 
 export const AdminChatDashboard: React.FC<AdminChatDashboardProps> = ({
   currentUser: propUser,
+  onMarkSessionRead,
+  onSessionsLoaded,
 }) => {
   const [isMounted, setIsMounted] = useState(false);
   const [authUser, setAuthUser] = useState<User | null>(null);
@@ -142,14 +146,6 @@ export const AdminChatDashboard: React.FC<AdminChatDashboardProps> = ({
   }, [pendingImage]);
 
   useEffect(() => {
-    return () => {
-      if (pendingImageRef.current?.previewUrl) {
-        URL.revokeObjectURL(pendingImageRef.current.previewUrl);
-      }
-    };
-  }, []);
-
-  useEffect(() => {
     if (!previewImageUrl) return;
     const onKeyDown = (ev: KeyboardEvent) => {
       if (ev.key === 'Escape') {
@@ -175,11 +171,16 @@ export const AdminChatDashboard: React.FC<AdminChatDashboardProps> = ({
 
   const [isRefreshingSessions, setIsRefreshingSessions] = useState(false);
 
+  const onSessionsLoadedRef = useRef(onSessionsLoaded);
+  onSessionsLoadedRef.current = onSessionsLoaded;
+  const onMarkSessionReadRef = useRef(onMarkSessionRead);
+  onMarkSessionReadRef.current = onMarkSessionRead;
+
   const loadSessionsOnce = React.useCallback(async () => {
     if (!isMounted || !isAuthorizedAdmin) return;
     setIsRefreshingSessions(true);
     try {
-      const sessionsQuery = query(collection(db, 'support_chats'), limit(30));
+      const sessionsQuery = query(collection(db, 'support_chats'), limit(40));
       const snap = await getDocs(sessionsQuery);
       const list: SupportChatSession[] = (snap?.docs || []).map((d) => {
         const data = d.data() || {};
@@ -187,9 +188,13 @@ export const AdminChatDashboard: React.FC<AdminChatDashboardProps> = ({
         const unread =
           typeof data.unreadCount === 'number'
             ? data.unreadCount
-            : data.unreadByAdmin
+            : data.unreadByAdmin || data.hasUnreadAdmin
             ? 1
             : 0;
+        const hasUnreadAdmin =
+          typeof data.hasUnreadAdmin === 'boolean'
+            ? data.hasUnreadAdmin
+            : unread > 0 || Boolean(data.unreadByAdmin);
         return {
           userId: d.id,
           userName: String(data.userName || data.displayName || 'Độc giả Đạo Tâm'),
@@ -198,11 +203,13 @@ export const AdminChatDashboard: React.FC<AdminChatDashboardProps> = ({
           lastMessage: String(data.lastMessage || ''),
           lastMessageTime: time,
           unreadCount: unread,
+          hasUnreadAdmin,
         };
       });
 
       list.sort((a, b) => b.lastMessageTime - a.lastMessageTime);
       setSessions(Array.isArray(list) ? list : []);
+      onSessionsLoadedRef.current?.(list.filter((s) => s.hasUnreadAdmin).length);
     } catch (err) {
       console.warn('[AdminChatDashboard] Lỗi tải danh sách support_chats:', err);
     } finally {
@@ -256,9 +263,6 @@ export const AdminChatDashboard: React.FC<AdminChatDashboardProps> = ({
       return;
     }
 
-    if (pendingImageRef.current?.previewUrl) {
-      URL.revokeObjectURL(pendingImageRef.current.previewUrl);
-    }
     setPendingImage(null);
     setUploadError(null);
     setOlderMessages([]);
@@ -286,9 +290,14 @@ export const AdminChatDashboard: React.FC<AdminChatDashboardProps> = ({
     return Array.from(byId.values()).sort((a, b) => a.createdAt - b.createdAt);
   }, [olderMessages, realtimeMessages]);
 
+  // Khi Admin bấm mở 1 hội thoại đang có hasUnreadAdmin === true (hoặc unreadCount > 0):
+  // gọi đúng 1 lệnh updateDoc đổi hasUnreadAdmin: false, lập tức trừ 1 trên giao diện và xóa cache đếm
   useEffect(() => {
-    if (!selectedChatId || !activeSession || activeSession.unreadCount <= 0) {
-      if (!activeSession || activeSession.unreadCount <= 0) {
+    const needsMarkRead = Boolean(
+      activeSession && (activeSession.hasUnreadAdmin || activeSession.unreadCount > 0)
+    );
+    if (!selectedChatId || !needsMarkRead) {
+      if (!needsMarkRead) {
         clearingUnreadChatRef.current = null;
       }
       return;
@@ -298,23 +307,28 @@ export const AdminChatDashboard: React.FC<AdminChatDashboardProps> = ({
       return;
     }
 
-    const timer = setTimeout(() => {
-      clearingUnreadChatRef.current = selectedChatId;
-      updateDoc(doc(db, 'support_chats', selectedChatId), {
-        unreadCount: 0,
-      })
-        .then(() => {
-          setSessions((prev) =>
-            prev.map((s) => (s.userId === selectedChatId ? { ...s, unreadCount: 0 } : s))
-          );
-        })
-        .catch(() => {
-          clearingUnreadChatRef.current = null;
-        });
-    }, 350);
+    const targetId = selectedChatId;
+    const wasHasUnreadAdmin = Boolean(activeSession?.hasUnreadAdmin);
+    clearingUnreadChatRef.current = targetId;
 
-    return () => clearTimeout(timer);
-  }, [selectedChatId, activeSession?.unreadCount]);
+    // Cập nhật ngay state nội bộ và gọi trừ 1 badge Admin + xóa cache (0 lượt đọc thêm)
+    setSessions((prev) =>
+      prev.map((s) =>
+        s.userId === targetId ? { ...s, hasUnreadAdmin: false, unreadCount: 0 } : s
+      )
+    );
+    if (wasHasUnreadAdmin) {
+      onMarkSessionReadRef.current?.(targetId);
+    }
+
+    updateDoc(doc(db, 'support_chats', targetId), {
+      hasUnreadAdmin: false,
+      unreadCount: 0,
+    }).catch((err) => {
+      console.warn('[AdminChatDashboard] Lỗi cập nhật hasUnreadAdmin: false:', err);
+      clearingUnreadChatRef.current = null;
+    });
+  }, [selectedChatId, activeSession?.hasUnreadAdmin, activeSession?.unreadCount]);
 
   useLayoutEffect(() => {
     const container = scrollContainerRef.current;
@@ -401,13 +415,10 @@ export const AdminChatDashboard: React.FC<AdminChatDashboardProps> = ({
 
   const handleClearPendingImage = () => {
     if (isSending || isCompressingImage) return;
-    if (pendingImage?.previewUrl) {
-      URL.revokeObjectURL(pendingImage.previewUrl);
-    }
     setPendingImage(null);
   };
 
-  // Tự động nén ảnh ngay trên trình duyệt (Android & iPhone) trước khi gửi
+  // Tự động nén ảnh sang Base64 JPEG (< 200KB) bằng HTML5 Canvas ngay trên trình duyệt
   const handleImageSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
@@ -431,18 +442,12 @@ export const AdminChatDashboard: React.FC<AdminChatDashboardProps> = ({
       const compressed = await withChatTimeout(
         compressChatImage(file),
         CHAT_IMAGE_TIMEOUT_MS,
-        'Quá thời gian nén ảnh (10 giây). Vui lòng thử chọn ảnh nhỏ hơn.'
+        'Quá thời gian nén ảnh (12 giây). Vui lòng thử chọn ảnh nhỏ hơn.'
       );
-      const previewUrl = URL.createObjectURL(compressed.blob);
 
-      setPendingImage((prev) => {
-        if (prev?.previewUrl) {
-          URL.revokeObjectURL(prev.previewUrl);
-        }
-        return {
-          ...compressed,
-          previewUrl,
-        };
+      setPendingImage({
+        ...compressed,
+        previewUrl: compressed.dataUrl,
       });
 
       setTimeout(() => {
@@ -457,7 +462,7 @@ export const AdminChatDashboard: React.FC<AdminChatDashboardProps> = ({
     }
   };
 
-  // Bảo mật danh tính Admin: TUYỆT ĐỐI KHÔNG lưu email hay tên thật
+  // Bảo mật danh tính Admin: TUYỆT ĐỐI KHÔNG lưu email hay tên thật; lưu ảnh Base64 trực tiếp vào Firestore (KHÔNG dùng Storage)
   const handleSendReply = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     const text = replyText.trim();
@@ -481,26 +486,11 @@ export const AdminChatDashboard: React.FC<AdminChatDashboardProps> = ({
     const now = Date.now();
 
     let createdMsgId = `adm-${now}`;
-    let finalImageUrl: string | undefined;
+    const finalImageUrl = imageToSend?.dataUrl || undefined;
 
     try {
       await withChatTimeout(
         (async () => {
-          let uploadedImageUrl: string | undefined;
-
-          if (imageToSend) {
-            const storageRef = ref(
-              storage,
-              `support_chat_images/${selectedChatId}/${now}_${imageToSend.fileName}`
-            );
-            await uploadBytes(storageRef, imageToSend.blob, {
-              contentType: 'image/jpeg',
-              cacheControl: 'public, max-age=31536000',
-            });
-            uploadedImageUrl = await getDownloadURL(storageRef);
-            finalImageUrl = uploadedImageUrl;
-          }
-
           const batch = writeBatch(db);
           const chatDocRef = doc(db, 'support_chats', selectedChatId);
           const newMsgRef = doc(
@@ -510,7 +500,7 @@ export const AdminChatDashboard: React.FC<AdminChatDashboardProps> = ({
 
           batch.set(newMsgRef, {
             text,
-            ...(uploadedImageUrl ? { imageUrl: uploadedImageUrl } : {}),
+            ...(finalImageUrl ? { imageUrl: finalImageUrl } : {}),
             createdAt: now,
             senderType: 'admin',
             senderName: 'Admin',
@@ -521,6 +511,7 @@ export const AdminChatDashboard: React.FC<AdminChatDashboardProps> = ({
             {
               lastMessage: text || '[Hình ảnh]',
               lastMessageTime: now,
+              hasUnreadAdmin: false,
               unreadCount: 0,
               unreadAdminCount: increment(1),
             },
@@ -530,7 +521,7 @@ export const AdminChatDashboard: React.FC<AdminChatDashboardProps> = ({
           await batch.commit();
         })(),
         CHAT_IMAGE_TIMEOUT_MS,
-        'Quá thời gian gửi phản hồi (10 giây). Vui lòng kiểm tra kết nối mạng và thử lại.'
+        'Quá thời gian gửi phản hồi (12 giây). Vui lòng kiểm tra kết nối mạng và thử lại.'
       );
 
       // Cập nhật lạc quan vào local state ngay lập tức (0 lượt đọc Firestore phát sinh)
@@ -555,6 +546,7 @@ export const AdminChatDashboard: React.FC<AdminChatDashboardProps> = ({
                   ...s,
                   lastMessage: text || '[Hình ảnh]',
                   lastMessageTime: now,
+                  hasUnreadAdmin: false,
                   unreadCount: 0,
                 }
               : s
@@ -562,9 +554,6 @@ export const AdminChatDashboard: React.FC<AdminChatDashboardProps> = ({
           .sort((a, b) => b.lastMessageTime - a.lastMessageTime)
       );
 
-      if (imageToSend?.previewUrl) {
-        URL.revokeObjectURL(imageToSend.previewUrl);
-      }
       setPendingImage(null);
       setReplyText('');
 
@@ -581,9 +570,13 @@ export const AdminChatDashboard: React.FC<AdminChatDashboardProps> = ({
   };
 
   const handleConfirmDelete = async (userId: string) => {
+    const targetSession = sessions.find((s) => s.userId === userId);
     try {
       await deleteDoc(doc(db, 'support_chats', userId));
       setSessions((prev) => prev.filter((s) => s.userId !== userId));
+      if (targetSession?.hasUnreadAdmin) {
+        onMarkSessionReadRef.current?.(userId);
+      }
       setConfirmDeleteId(null);
       if (selectedChatId === userId) {
         setSelectedChatId(null);
@@ -758,7 +751,7 @@ export const AdminChatDashboard: React.FC<AdminChatDashboardProps> = ({
 
                         <p
                           className={`text-xs truncate mt-1 ${
-                            session.unreadCount > 0
+                            session.hasUnreadAdmin || session.unreadCount > 0
                               ? 'font-bold text-pink-700 dark:text-pink-300'
                               : 'text-slate-500 dark:text-slate-400'
                           }`}
@@ -767,9 +760,13 @@ export const AdminChatDashboard: React.FC<AdminChatDashboardProps> = ({
                         </p>
                       </div>
 
-                      {session.unreadCount > 0 && (
-                        <span className="min-w-5 h-5 px-1.5 rounded-full bg-pink-600 text-white text-[10px] font-bold flex items-center justify-center shrink-0 mt-1 tabular-nums">
-                          {session.unreadCount > 99 ? '99+' : session.unreadCount}
+                      {(session.hasUnreadAdmin || session.unreadCount > 0) && (
+                        <span className="min-w-5 h-5 px-1.5 rounded-full bg-rose-600 text-white text-[10px] font-bold flex items-center justify-center shrink-0 mt-1 tabular-nums">
+                          {session.unreadCount > 0
+                            ? session.unreadCount > 99
+                              ? '99+'
+                              : session.unreadCount
+                            : 'Mới'}
                         </span>
                       )}
                     </button>

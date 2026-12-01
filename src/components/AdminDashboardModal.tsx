@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { TopUpRequest, UserProfile, Novel, Chapter, NovelSubmission, WithdrawalRequest, NovelReport, Comment, YouTubeEpisode } from '../types';
 import {
   parseBatchChapters,
@@ -14,6 +14,9 @@ import {
   rejectTopUpTransactionInFirestore,
   fetchTopUpRequestsByMonthFromFirestore,
   fetchTopUpRequestsByGmailFromFirestore,
+  fetchWithdrawalRequestsByMonthFromFirestore,
+  fetchWithdrawalRequestsByGmailFromFirestore,
+  fetchTotalApprovedWithdrawalsStatsFromFirestore,
   fetchUsersPaginatedFromFirestore,
   searchUsersByEmailPrefixFromFirestore,
   fetchLockedUsersCountFromFirestore,
@@ -126,13 +129,15 @@ interface AdminDashboardModalProps {
   novelSubmissions: NovelSubmission[];
   onApproveNovelSubmission: (submissionId: string) => void;
   onRejectNovelSubmission: (submissionId: string, reason?: string) => void;
+  onHideNovelSubmission?: (submissionId: string) => void;
+  onDeleteNovelSubmission?: (submissionId: string) => void;
   onToggleHideNovel?: (novelId: string) => Promise<void> | void;
   togglingHideNovelIds?: Set<string>;
   onDeleteNovel?: (novelId: string) => void;
   onOpenEditNovel?: (novel: Novel) => void;
   withdrawalRequests?: WithdrawalRequest[];
-  onApproveWithdrawal?: (requestId: string) => void;
-  onRejectWithdrawal?: (requestId: string, reason?: string) => void;
+  onApproveWithdrawal?: (requestId: string, requestOverride?: WithdrawalRequest) => Promise<boolean> | void;
+  onRejectWithdrawal?: (requestId: string, reason?: string, requestOverride?: WithdrawalRequest) => Promise<boolean> | void;
   royaltyConfig?: { authorRate: number; editorRate: number; exclusiveRate: number };
   onUpdateRoyaltyConfig?: (config: { authorRate: number; editorRate: number; exclusiveRate: number }) => void;
   onOpenXmlModal?: () => void;
@@ -170,7 +175,10 @@ interface AdminDashboardModalProps {
     submissions: number;
     withdrawals: number;
     reports: number;
+    chats?: number;
   };
+  onSupportChatRead?: () => void;
+  onSupportChatsSynced?: (unreadCount: number) => void;
 }
 
 export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
@@ -185,6 +193,8 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
   novelSubmissions = [],
   onApproveNovelSubmission,
   onRejectNovelSubmission,
+  onHideNovelSubmission,
+  onDeleteNovelSubmission,
   onToggleHideNovel,
   togglingHideNovelIds,
   onDeleteNovel,
@@ -207,6 +217,8 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
   onUpdateNovelYoutubeSettings,
   onTabChange,
   serverPendingCounts,
+  onSupportChatRead,
+  onSupportChatsSynced,
 }) => {
   const [activeTab, setActiveTab] = useState<'requests' | 'submissions' | 'payouts' | 'reports' | 'novels' | 'batch' | 'comments' | 'tools' | 'users' | 'support_chat' | 'global_banner'>('requests');
   const visitedTabsRef = useRef<Set<string>>(new Set());
@@ -318,6 +330,79 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
       isMounted = false;
     };
   }, [isOpen, activeTab, selectedTopUpMonth, globalGmailSearchEmail]);
+
+  // Bộ lọc Tab 3 (Đối Soát & Rút Lương) đồng bộ hoàn toàn với Tab 1: Tháng, Ngày cụ thể, Gmail & Cache theo tháng
+  const [selectedPayoutMonth, setSelectedPayoutMonth] = useState<string>(currentVnMonthKey);
+  const [selectedPayoutDate, setSelectedPayoutDate] = useState<string>('');
+  const [payoutGmailSearchInput, setPayoutGmailSearchInput] = useState<string>('');
+  const [appliedPayoutGmailFilter, setAppliedPayoutGmailFilter] = useState<string>('');
+  const [monthlyWithdrawalCache, setMonthlyWithdrawalCache] = useState<Record<string, WithdrawalRequest[]>>({});
+  const [loadingPayoutMonth, setLoadingPayoutMonth] = useState<string | null>(null);
+  const [globalPayoutGmailEmail, setGlobalPayoutGmailEmail] = useState<string | null>(null);
+  const [globalPayoutGmailResults, setGlobalPayoutGmailResults] = useState<WithdrawalRequest[]>([]);
+  const [isSearchingGlobalPayoutGmail, setIsSearchingGlobalPayoutGmail] = useState<boolean>(false);
+  const [payoutFeedback, setPayoutFeedback] = useState<{
+    type: 'success' | 'warning_error';
+    text: string;
+  } | null>(null);
+  const [allTimePayoutStats, setAllTimePayoutStats] = useState<{ totalVnd: number; totalXu: number } | null>(null);
+  const [isLoadingAllTimePayoutStats, setIsLoadingAllTimePayoutStats] = useState<boolean>(false);
+  const allTimePayoutStatsLoadedRef = useRef<boolean>(false);
+
+  const loadMonthWithdrawals = async (monthKey: string, forceRefresh = false) => {
+    if (!monthKey) return;
+    if (!forceRefresh && monthlyWithdrawalCache[monthKey] !== undefined) {
+      return;
+    }
+    setLoadingPayoutMonth(monthKey);
+    try {
+      const rows = await fetchWithdrawalRequestsByMonthFromFirestore(monthKey);
+      setMonthlyWithdrawalCache((prev) => ({
+        ...prev,
+        [monthKey]: Array.isArray(rows) ? rows : [],
+      }));
+    } catch (err: any) {
+      console.warn(`Lỗi tải danh sách rút lương tháng ${monthKey}:`, err);
+      setPayoutFeedback({
+        type: 'warning_error',
+        text: `Không thể tải danh sách rút lương tháng ${monthKey}: ${err?.message || 'Lỗi kết nối hệ thống'}`,
+      });
+    } finally {
+      setLoadingPayoutMonth((prev) => (prev === monthKey ? null : prev));
+    }
+  };
+
+  useEffect(() => {
+    if (!isOpen || activeTab !== 'payouts') return;
+
+    let isMounted = true;
+
+    // Chỉ gọi 1 lệnh tổng hợp aggregate cho Tổng Chi Trả Tích Lũy toàn thời gian (1 lần/phiên)
+    if (!allTimePayoutStatsLoadedRef.current) {
+      setIsLoadingAllTimePayoutStats(true);
+      fetchTotalApprovedWithdrawalsStatsFromFirestore()
+        .then((stats) => {
+          if (!isMounted) return;
+          allTimePayoutStatsLoadedRef.current = true;
+          setAllTimePayoutStats(stats);
+        })
+        .catch((err) => {
+          console.warn('Không thể tải tổng chi trả nhuận bút tích lũy:', err);
+        })
+        .finally(() => {
+          if (isMounted) setIsLoadingAllTimePayoutStats(false);
+        });
+    }
+
+    // Chỉ truy vấn Firebase đúng tháng đang chọn nếu tháng đó chưa có trong cache phiên
+    if (!globalPayoutGmailEmail && monthlyWithdrawalCache[selectedPayoutMonth] === undefined) {
+      void loadMonthWithdrawals(selectedPayoutMonth);
+    }
+
+    return () => {
+      isMounted = false;
+    };
+  }, [isOpen, activeTab, selectedPayoutMonth, globalPayoutGmailEmail]);
 
   // User Management State (Spark Quota Optimized with limit 25 & startAfter)
   const [usersList, setUsersList] = useState<UserProfile[]>([]);
@@ -847,7 +932,7 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
   const [confirmingWithdrawId, setConfirmingWithdrawId] = useState<string | null>(null);
   const [rejectingWithdrawId, setRejectingWithdrawId] = useState<string | null>(null);
   const [rejectWithdrawReason, setRejectWithdrawReason] = useState<string>('');
-  const [payoutFilterStatus, setPayoutFilterStatus] = useState<'all' | 'pending' | 'approved' | 'rejected'>('all');
+  const [payoutFilterStatus, setPayoutFilterStatus] = useState<'all' | 'pending' | 'approved' | 'rejected'>('pending');
   const [payoutVisibleLimit, setPayoutVisibleLimit] = useState<number>(20);
   const [processingWithdrawIds, setProcessingWithdrawIds] = useState<Set<string>>(new Set());
   const processingWithdrawUiRef = useRef<Set<string>>(new Set());
@@ -1060,49 +1145,269 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
     }
   });
 
+  const formatYearMonthMmYyyy = (ym: string): string => {
+    const m = /^(\d{4})-(\d{2})$/.exec((ym || '').trim());
+    return m ? `${m[2]}/${m[1]}` : ym;
+  };
+
   const pendingSubmissions = safeNovelSubmissions.filter((s) => s.status === 'pending');
   const processedSubmissions = safeNovelSubmissions.filter((s) => s.status !== 'pending');
   const displayedSubmissions = submissionFilterStatus === 'pending' ? pendingSubmissions : processedSubmissions;
-  const pendingTopUpCount =
-    (monthlyTopUpCache[currentVnMonthKey] || safeTopUpRequests).filter((r) => r.status === 'pending')?.length || 0;
+  const hasLoadedCurrentMonthTopUps = monthlyTopUpCache[currentVnMonthKey] !== undefined;
+  const localCurrentMonthPendingTopUps = hasLoadedCurrentMonthTopUps
+    ? (monthlyTopUpCache[currentVnMonthKey] || []).filter((r) => r.status === 'pending').length
+    : safeTopUpRequests.filter((r) => r.status === 'pending').length;
+  const pendingTopUpCount = Math.max(
+    0,
+    serverPendingCounts ? serverPendingCounts.topups : localCurrentMonthPendingTopUps
+  );
   const pendingSubmissionsBadgeCount = visitedTabsRef.current.has('submissions')
     ? pendingSubmissions.length
     : Math.max(pendingSubmissions.length, serverPendingCounts?.submissions || 0);
-  const pendingWithdrawalCount = visitedTabsRef.current.has('payouts')
-    ? safeWithdrawalRequests.filter((w) => w.status === 'pending')?.length || 0
-    : Math.max(safeWithdrawalRequests.filter((w) => w.status === 'pending')?.length || 0, serverPendingCounts?.withdrawals || 0);
+  const pendingWithdrawalCount = Math.max(
+    0,
+    serverPendingCounts
+      ? serverPendingCounts.withdrawals
+      : safeWithdrawalRequests.filter((w) => w.status === 'pending')?.length || 0
+  );
   const pendingReportsCount = visitedTabsRef.current.has('reports')
     ? safeNovelReports.filter((r) => r.status === 'pending')?.length || 0
     : Math.max(safeNovelReports.filter((r) => r.status === 'pending')?.length || 0, serverPendingCounts?.reports || 0);
+  const pendingChatsCount = Math.max(0, serverPendingCounts?.chats ?? 0);
+  const totalAdminPendingCount =
+    pendingTopUpCount +
+    pendingSubmissionsBadgeCount +
+    pendingWithdrawalCount +
+    pendingReportsCount +
+    pendingChatsCount;
 
-  // Tính doanh thu & Xu đã duyệt HÔM NAY từ cache tháng hiện tại (0 Reads phát sinh)
+  // Tính doanh thu & Xu đã duyệt theo THÁNG ĐANG CHỌN bằng useMemo (0 Reads phát sinh)
+  const selectedTopUpMonthLabel = formatYearMonthMmYyyy(selectedTopUpMonth);
+  const selectedMonthTopUpStats = useMemo(() => {
+    const sourceRows =
+      monthlyTopUpCache[selectedTopUpMonth] ??
+      safeTopUpRequests.filter(
+        (r) => getVietnamYearMonthKey(toTimestampMs(r.createdAt)) === selectedTopUpMonth
+      );
+    let vnd = 0;
+    let xu = 0;
+    let count = 0;
+    for (const r of sourceRows || []) {
+      if (r?.status === 'approved') {
+        vnd += Number(r.amountVnd) || 0;
+        xu += Number(r.xuAmount) || 0;
+        count += 1;
+      }
+    }
+    return { vnd, xu, count };
+  }, [monthlyTopUpCache, selectedTopUpMonth, safeTopUpRequests]);
+
+  // Tính doanh thu & Xu đã duyệt HÔM NAY từ cache tháng hiện tại bằng useMemo (0 Reads phát sinh)
   const vnStartOfDayMs = getVietnamStartOfDayMs();
-  const approvedTopUpsById = new Map<string, TopUpRequest>();
-  [
-    ...(monthlyTopUpCache[currentVnMonthKey] || []),
-    ...safeTopUpRequests,
-  ].forEach((req) => {
-    if (!req?.id || req.status !== 'approved') return;
-    approvedTopUpsById.set(req.id, req);
-  });
+  const { todayRevenueVnd, todayXuApproved } = useMemo(() => {
+    const approvedTopUpsById = new Map<string, TopUpRequest>();
+    [
+      ...(monthlyTopUpCache[currentVnMonthKey] || []),
+      ...safeTopUpRequests,
+    ].forEach((req) => {
+      if (!req?.id || req.status !== 'approved') return;
+      approvedTopUpsById.set(req.id, req);
+    });
 
-  const todayApprovedList = Array.from(approvedTopUpsById.values()).filter((r) => {
-    const actionTimeMs = toTimestampMs(r.processedAt) || toTimestampMs(r.approvedAt) || toTimestampMs(r.createdAt);
-    return actionTimeMs >= vnStartOfDayMs;
-  });
-
-  const todayRevenueVnd = todayApprovedList.reduce(
-    (acc, cur) => acc + (Number(cur.amountVnd) || 0),
-    0
-  );
-
-  const todayXuApproved = todayApprovedList.reduce(
-    (acc, cur) => acc + (Number(cur.xuAmount) || 0),
-    0
-  );
+    let rev = 0;
+    let xu = 0;
+    approvedTopUpsById.forEach((r) => {
+      const actionTimeMs =
+        toTimestampMs(r.processedAt) || toTimestampMs(r.approvedAt) || toTimestampMs(r.createdAt);
+      if (actionTimeMs >= vnStartOfDayMs) {
+        rev += Number(r.amountVnd) || 0;
+        xu += Number(r.xuAmount) || 0;
+      }
+    });
+    return { todayRevenueVnd: rev, todayXuApproved: xu };
+  }, [monthlyTopUpCache, currentVnMonthKey, safeTopUpRequests, vnStartOfDayMs]);
 
   const allTimeRevenueVnd = financeStats?.totalRevenueVnd ?? 0;
   const allTimeApprovedXu = financeStats?.totalApprovedXu ?? 0;
+
+  // TAB 3 (RÚT LƯƠNG): Dữ liệu đang chọn, lọc theo Ngày/Gmail & 4 thẻ thống kê bằng useMemo (0 Reads phát sinh)
+  const selectedPayoutMonthLabel = formatYearMonthMmYyyy(selectedPayoutMonth);
+  const activePayoutSourceList = useMemo<WithdrawalRequest[]>(() => {
+    if (globalPayoutGmailEmail) return globalPayoutGmailResults;
+    if (monthlyWithdrawalCache[selectedPayoutMonth] !== undefined) {
+      return monthlyWithdrawalCache[selectedPayoutMonth];
+    }
+    return safeWithdrawalRequests.filter(
+      (w) => getVietnamYearMonthKey(toTimestampMs(w.createdAt)) === selectedPayoutMonth
+    );
+  }, [
+    globalPayoutGmailEmail,
+    globalPayoutGmailResults,
+    monthlyWithdrawalCache,
+    selectedPayoutMonth,
+    safeWithdrawalRequests,
+  ]);
+
+  const scopedWithdrawalRequests = useMemo(() => {
+    const qEmail = appliedPayoutGmailFilter.trim().toLowerCase();
+    return (activePayoutSourceList || []).filter((req) => {
+      if (!globalPayoutGmailEmail && selectedPayoutDate) {
+        const reqDateKey = getVietnamDateKey(toTimestampMs(req.createdAt));
+        if (reqDateKey !== selectedPayoutDate) return false;
+      }
+      if (qEmail) {
+        const emailMatch = (req.authorEmail || '').toLowerCase().includes(qEmail);
+        const nameMatch = (req.authorName || '').toLowerCase().includes(qEmail);
+        const codeMatch = (req.code || '').toLowerCase().includes(qEmail);
+        if (!emailMatch && !nameMatch && !codeMatch) return false;
+      }
+      return true;
+    });
+  }, [activePayoutSourceList, globalPayoutGmailEmail, selectedPayoutDate, appliedPayoutGmailFilter]);
+
+  const payoutTabCounts = useMemo(
+    () => ({
+      pending: scopedWithdrawalRequests.filter((r) => r.status === 'pending').length,
+      approved: scopedWithdrawalRequests.filter((r) => r.status === 'approved').length,
+      rejected: scopedWithdrawalRequests.filter((r) => r.status === 'rejected').length,
+      all: scopedWithdrawalRequests.length,
+    }),
+    [scopedWithdrawalRequests]
+  );
+
+  const filteredWithdrawals = useMemo(
+    () =>
+      scopedWithdrawalRequests.filter((r) =>
+        payoutFilterStatus === 'all' ? true : r.status === payoutFilterStatus
+      ),
+    [scopedWithdrawalRequests, payoutFilterStatus]
+  );
+
+  const selectedMonthPayoutStats = useMemo(() => {
+    const rows =
+      monthlyWithdrawalCache[selectedPayoutMonth] ??
+      safeWithdrawalRequests.filter(
+        (w) => getVietnamYearMonthKey(toTimestampMs(w.createdAt)) === selectedPayoutMonth
+      );
+    let vnd = 0;
+    let xu = 0;
+    for (const r of rows || []) {
+      if (r?.status === 'approved') {
+        vnd += Number(r.amountVnd) || 0;
+        xu += Number(r.amountXu) || 0;
+      }
+    }
+    return { vnd, xu };
+  }, [monthlyWithdrawalCache, selectedPayoutMonth, safeWithdrawalRequests]);
+
+  const todayPayoutStats = useMemo(() => {
+    const approvedById = new Map<string, WithdrawalRequest>();
+    [
+      ...(monthlyWithdrawalCache[currentVnMonthKey] || []),
+      ...safeWithdrawalRequests,
+    ].forEach((req) => {
+      if (!req?.id || req.status !== 'approved') return;
+      approvedById.set(req.id, req);
+    });
+    let vnd = 0;
+    let xu = 0;
+    approvedById.forEach((r) => {
+      const actionTimeMs =
+        toTimestampMs(r.approvedAt) || toTimestampMs(r.createdAt);
+      if (actionTimeMs >= vnStartOfDayMs) {
+        vnd += Number(r.amountVnd) || 0;
+        xu += Number(r.amountXu) || 0;
+      }
+    });
+    return { vnd, xu };
+  }, [monthlyWithdrawalCache, currentVnMonthKey, safeWithdrawalRequests, vnStartOfDayMs]);
+
+  const allTimePayoutVnd = Math.max(allTimePayoutStats?.totalVnd ?? 0, selectedMonthPayoutStats.vnd);
+  const allTimePayoutXu = Math.max(allTimePayoutStats?.totalXu ?? 0, selectedMonthPayoutStats.xu);
+
+  const applyWithdrawalPatchInMemory = (
+    requestId: string,
+    updater: (prevReq: WithdrawalRequest) => WithdrawalRequest
+  ) => {
+    setMonthlyWithdrawalCache((prev) => {
+      const next: Record<string, WithdrawalRequest[]> = {};
+      for (const [k, list] of Object.entries(prev)) {
+        next[k] = list.map((r) => (r.id === requestId ? updater(r) : r));
+      }
+      return next;
+    });
+    setGlobalPayoutGmailResults((prev) =>
+      prev.map((r) => (r.id === requestId ? updater(r) : r))
+    );
+  };
+
+  const handleSelectPayoutMonth = (nextMonth: string) => {
+    if (!nextMonth) return;
+    setGlobalPayoutGmailEmail(null);
+    setSelectedPayoutMonth(nextMonth);
+    setPayoutVisibleLimit(20);
+    if (selectedPayoutDate && !selectedPayoutDate.startsWith(nextMonth)) {
+      setSelectedPayoutDate('');
+    }
+    if (monthlyWithdrawalCache[nextMonth] === undefined) {
+      void loadMonthWithdrawals(nextMonth);
+    }
+  };
+
+  const handleSelectPayoutDate = (nextDate: string) => {
+    setGlobalPayoutGmailEmail(null);
+    setSelectedPayoutDate(nextDate);
+    setPayoutVisibleLimit(20);
+    if (nextDate && nextDate.length >= 7) {
+      const monthFromDate = nextDate.slice(0, 7);
+      if (monthFromDate !== selectedPayoutMonth) {
+        setSelectedPayoutMonth(monthFromDate);
+        if (monthlyWithdrawalCache[monthFromDate] === undefined) {
+          void loadMonthWithdrawals(monthFromDate);
+        }
+      }
+    }
+  };
+
+  const handleSubmitLocalPayoutGmailSearch = (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    setAppliedPayoutGmailFilter(payoutGmailSearchInput.trim());
+    setPayoutVisibleLimit(20);
+  };
+
+  const handleSearchAllPayoutHistoryByGmail = async () => {
+    const clean = payoutGmailSearchInput.trim().toLowerCase();
+    if (!clean) {
+      setPayoutFeedback({
+        type: 'warning_error',
+        text: 'Vui lòng nhập Gmail tác giả trước khi tìm toàn bộ lịch sử rút lương.',
+      });
+      return;
+    }
+    setIsSearchingGlobalPayoutGmail(true);
+    setPayoutFeedback(null);
+    try {
+      const rows = await fetchWithdrawalRequestsByGmailFromFirestore(clean);
+      setGlobalPayoutGmailEmail(clean);
+      setGlobalPayoutGmailResults(Array.isArray(rows) ? rows : []);
+      setAppliedPayoutGmailFilter(clean);
+      setPayoutVisibleLimit(20);
+    } catch (err: any) {
+      console.warn('Lỗi tìm lịch sử rút lương theo Gmail:', err);
+      setPayoutFeedback({
+        type: 'warning_error',
+        text: `Không thể tìm lịch sử Gmail "${clean}": ${err?.message || 'Lỗi truy vấn Firebase'}`,
+      });
+    } finally {
+      setIsSearchingGlobalPayoutGmail(false);
+    }
+  };
+
+  const handleExitGlobalPayoutGmailSearch = () => {
+    setGlobalPayoutGmailEmail(null);
+    setGlobalPayoutGmailResults([]);
+    setPayoutVisibleLimit(20);
+  };
 
   const handleBatchPublish = (e: React.FormEvent) => {
     e.preventDefault();
@@ -1365,15 +1670,20 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
       
       {/* 1. Header Trang Quản Trị Admin (Cố định top-0, z-40, h-16) */}
       <header className="fixed top-0 inset-x-0 z-40 h-16 bg-white/95 backdrop-blur-md border-b border-pink-100 shadow-xs">
-        {/* Header Mobile (< md): Tối giản gọn gàng đúng 3 phần (Hamburger | Admin Đạo Tâm | Thoát) */}
+        {/* Header Mobile (< md): Tối giản gọn gàng đúng 3 phần (Hamburger + tổng badge | Admin Đạo Tâm | Thoát) */}
         <div className="flex md:hidden items-center justify-between h-full px-3 gap-2">
           <button
             type="button"
             onClick={() => setIsMobileMenuOpen(true)}
             aria-label="Mở danh mục quản lý"
-            className="w-10 h-10 rounded-xl bg-pink-50 hover:bg-pink-100 text-pink-600 flex items-center justify-center border border-pink-200 transition-colors cursor-pointer shrink-0"
+            className="relative min-w-[44px] min-h-[44px] rounded-xl bg-pink-50 hover:bg-pink-100 text-pink-600 flex items-center justify-center border border-pink-200 transition-colors cursor-pointer shrink-0"
           >
             <Menu className="w-5 h-5" />
+            {totalAdminPendingCount > 0 && (
+              <span className="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-rose-600 text-white text-[10px] font-black flex items-center justify-center leading-none shadow-sm ring-2 ring-white tabular-nums">
+                {totalAdminPendingCount > 99 ? '99+' : totalAdminPendingCount}
+              </span>
+            )}
           </button>
 
           <h1 className="text-base font-black bg-gradient-to-r from-pink-600 to-rose-500 bg-clip-text text-transparent truncate text-center">
@@ -1383,7 +1693,7 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
           <button
             type="button"
             onClick={onClose}
-            className="px-3 py-2 rounded-xl bg-pink-600 hover:bg-pink-700 text-white text-xs font-bold flex items-center gap-1 shadow-xs transition-colors cursor-pointer whitespace-nowrap shrink-0"
+            className="min-h-[40px] px-3 py-2 rounded-xl bg-pink-600 hover:bg-pink-700 text-white text-xs font-bold flex items-center gap-1 shadow-xs transition-colors cursor-pointer whitespace-nowrap shrink-0"
           >
             <ArrowLeft className="w-3.5 h-3.5" />
             <span>Thoát</span>
@@ -1420,11 +1730,11 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
           </div>
 
           <div className="flex items-center gap-3">
-            {(pendingTopUpCount > 0 || (pendingSubmissions?.length || 0) > 0 || pendingWithdrawalCount > 0 || pendingReportsCount > 0) && (
+            {totalAdminPendingCount > 0 && (
               <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-pink-50 border border-pink-200 text-pink-700 text-xs font-bold">
                 <span className="w-2 h-2 rounded-full bg-pink-600" />
                 <span>
-                  {pendingTopUpCount + (pendingSubmissions?.length || 0) + pendingWithdrawalCount + pendingReportsCount} việc cần xử lý
+                  {totalAdminPendingCount} việc cần xử lý
                 </span>
               </div>
             )}
@@ -1733,7 +2043,16 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
                   <div className="text-[10px] text-slate-400 dark:text-slate-400 group-hover:dark:text-slate-900 font-normal truncate">support_chats Realtime</div>
                 </div>
               </div>
-              <span className="w-2 h-2 rounded-full bg-emerald-500 shrink-0" title="Trực tuyến" />
+              {pendingChatsCount > 0 ? (
+                <span
+                  className="min-w-[20px] h-5 px-1.5 rounded-full bg-rose-600 text-white text-[10px] font-black flex items-center justify-center shrink-0 tabular-nums shadow-xs"
+                  title={`${pendingChatsCount} hội thoại chưa đọc`}
+                >
+                  {pendingChatsCount > 99 ? '99+' : pendingChatsCount}
+                </span>
+              ) : (
+                <span className="w-2 h-2 rounded-full bg-emerald-500 shrink-0" title="Trực tuyến" />
+              )}
             </button>
 
             {/* 12. Thông Báo Toàn Trang (Global Banner) */}
@@ -1742,14 +2061,14 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
               onClick={() => handleSelectTab('global_banner')}
               className={`w-full p-3 rounded-xl font-semibold flex items-center justify-between transition-all cursor-pointer text-left group ${
                 activeTab === 'global_banner'
-                  ? 'bg-yellow-50 text-amber-950 ring-1 ring-amber-300 shadow-xs'
-                  : 'text-slate-600 dark:text-slate-300 hover:text-amber-900 hover:bg-yellow-50/70'
+                  ? 'bg-yellow-50 text-[#78350f] ring-1 ring-amber-300 shadow-xs'
+                  : 'text-slate-600 dark:text-slate-300 hover:text-[#78350f] hover:bg-yellow-50/70'
               }`}
             >
               <div className="flex items-center gap-2.5 min-w-0">
-                <Megaphone className={`w-4 h-4 shrink-0 ${activeTab === 'global_banner' ? 'text-amber-700' : 'text-slate-400 group-hover:text-amber-600'}`} />
+                <Megaphone className={`w-4 h-4 shrink-0 ${activeTab === 'global_banner' ? 'text-[#78350f]' : 'text-slate-400 group-hover:text-[#78350f]'}`} />
                 <div className="min-w-0">
-                  <div className={`text-xs font-bold truncate ${activeTab === 'global_banner' ? 'text-amber-950' : 'text-slate-800 dark:text-slate-200'}`}>
+                  <div className={`text-xs font-bold truncate ${activeTab === 'global_banner' ? 'text-[#78350f]' : 'text-slate-800 dark:text-slate-200'}`}>
                     12. Thông Báo Toàn Trang
                   </div>
                   <div className="text-[10px] text-slate-400 font-normal truncate">
@@ -1760,7 +2079,7 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
               <span
                 className={`px-2 py-0.5 rounded-full text-[9px] font-black shrink-0 ${
                   bannerIsActive
-                    ? 'bg-yellow-300 text-amber-950 border border-yellow-500'
+                    ? 'bg-yellow-200 !text-[#78350f] border border-amber-400'
                     : 'bg-slate-100 text-slate-500 border border-slate-200'
                 }`}
               >
@@ -1772,8 +2091,54 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
         </aside>
 
         {/* CỘT BÊN PHẢI: Toàn bộ thông báo và nội dung chi tiết tương ứng từng mục - Cuộn độc lập & chừa pt-16 tránh Header cố định */}
-        <main className="flex-1 h-full bg-slate-50 pt-16 overflow-y-auto text-slate-800">
-          <div className="p-4 sm:p-6 lg:p-8 pb-40 space-y-6">
+        <main className="flex-1 min-w-0 h-full bg-slate-50 pt-16 overflow-y-auto overflow-x-hidden text-slate-800">
+          {/* Thanh chuyển Tab nhanh dạng trượt ngang trên Mobile (< md) giúp bấm 1 chạm không bị chật */}
+          <div className="md:hidden bg-white border-b border-pink-100 px-3 py-2 flex items-center gap-1.5 overflow-x-auto">
+            {(
+              [
+                { id: 'requests' as const, label: 'Nạp Xu', badge: pendingTopUpCount },
+                { id: 'submissions' as const, label: 'Duyệt Truyện', badge: pendingSubmissionsBadgeCount },
+                { id: 'payouts' as const, label: 'Rút Lương', badge: pendingWithdrawalCount },
+                { id: 'support_chat' as const, label: 'Live Chat', badge: pendingChatsCount },
+                { id: 'reports' as const, label: 'Báo Cáo', badge: pendingReportsCount },
+                { id: 'novels' as const, label: 'Kho Truyện', badge: 0 },
+              ]
+            ).map((item) => {
+              const isAct = activeTab === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => handleSelectTab(item.id)}
+                  className={`min-h-[38px] px-3 py-1.5 rounded-xl text-xs font-bold whitespace-nowrap shrink-0 flex items-center gap-1.5 border transition cursor-pointer ${
+                    isAct
+                      ? 'bg-pink-600 text-white border-pink-600 shadow-xs'
+                      : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-pink-50'
+                  }`}
+                >
+                  <span>{item.label}</span>
+                  {item.badge > 0 && (
+                    <span
+                      className={`min-w-[18px] h-[18px] px-1 rounded-full text-[10px] font-black flex items-center justify-center leading-none tabular-nums ${
+                        isAct ? 'bg-white text-pink-700' : 'bg-rose-600 text-white'
+                      }`}
+                    >
+                      {item.badge > 99 ? '99+' : item.badge}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+            <button
+              type="button"
+              onClick={() => setIsMobileMenuOpen(true)}
+              className="min-h-[38px] px-3 py-1.5 rounded-xl text-xs font-bold whitespace-nowrap shrink-0 bg-pink-50 text-pink-700 border border-pink-200 cursor-pointer"
+            >
+              12 mục ▾
+            </button>
+          </div>
+
+          <div className="p-3 sm:p-6 lg:p-8 pb-36 space-y-5 max-w-full overflow-x-hidden">
           
           {/* Thông báo tương ứng mục đang chọn (Nếu có việc cần xử lý) */}
           {activeTab === 'requests' && pendingTopUpCount > 0 && (
@@ -1826,36 +2191,55 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
           {activeTab === 'requests' && (
             <div className="space-y-4 overflow-x-hidden">
               <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 sm:gap-3">
-                <div className="p-3.5 sm:p-4 rounded-2xl bg-white border border-slate-200 shadow-xs">
-                  <div className="text-slate-500 text-[11px] sm:text-xs font-semibold">Doanh Thu Hôm Nay</div>
-                  <div className="text-base sm:text-xl font-black text-emerald-600 mt-1 tabular-nums">
-                    {todayRevenueVnd.toLocaleString('vi-VN')} VNĐ
+                <div className="p-3 sm:p-4 rounded-2xl bg-white border border-pink-200 shadow-xs min-w-0">
+                  <div className="text-slate-500 text-[11px] sm:text-xs font-semibold truncate">
+                    Doanh Thu Tháng {selectedTopUpMonthLabel}
+                  </div>
+                  <div className="text-sm sm:text-xl font-black text-pink-600 mt-1 tabular-nums break-words">
+                    {loadingTopUpMonth === selectedTopUpMonth && monthlyTopUpCache[selectedTopUpMonth] === undefined
+                      ? '...'
+                      : `${selectedMonthTopUpStats.vnd.toLocaleString('vi-VN')} VNĐ`}
+                  </div>
+                  <div className="text-[11px] font-semibold text-slate-500 mt-0.5 tabular-nums truncate">
+                    {selectedMonthTopUpStats.xu.toLocaleString('vi-VN')} Xu ({selectedMonthTopUpStats.count} đơn)
                   </div>
                 </div>
 
-                <div className="p-3.5 sm:p-4 rounded-2xl bg-white border border-slate-200 shadow-xs">
-                  <div className="text-slate-500 text-[11px] sm:text-xs font-semibold">Xu Duyệt Hôm Nay</div>
-                  <div className="text-base sm:text-xl font-black text-pink-600 mt-1 tabular-nums">
+                <div className="p-3 sm:p-4 rounded-2xl bg-white border border-slate-200 shadow-xs min-w-0">
+                  <div className="text-slate-500 text-[11px] sm:text-xs font-semibold truncate">
+                    Doanh Thu Hôm Nay
+                  </div>
+                  <div className="text-sm sm:text-xl font-black text-emerald-600 mt-1 tabular-nums break-words">
+                    {todayRevenueVnd.toLocaleString('vi-VN')} VNĐ
+                  </div>
+                  <div className="text-[11px] font-semibold text-slate-500 mt-0.5 tabular-nums truncate">
                     {todayXuApproved.toLocaleString('vi-VN')} Xu
                   </div>
                 </div>
 
-                <div className="p-3.5 sm:p-4 rounded-2xl bg-white border border-slate-200 shadow-xs">
-                  <div className="text-slate-500 text-[11px] sm:text-xs font-semibold">Tổng Tích Lũy</div>
-                  <div className="text-base sm:text-xl font-black text-indigo-600 mt-1 tabular-nums">
+                <div className="p-3 sm:p-4 rounded-2xl bg-white border border-slate-200 shadow-xs min-w-0">
+                  <div className="text-slate-500 text-[11px] sm:text-xs font-semibold truncate">
+                    Tổng Tích Lũy
+                  </div>
+                  <div className="text-sm sm:text-xl font-black text-indigo-600 mt-1 tabular-nums break-words">
                     {isLoadingFinanceStats && !financeStats
                       ? '...'
                       : `${allTimeRevenueVnd.toLocaleString('vi-VN')} VNĐ`}
                   </div>
-                  <div className="text-[11px] font-semibold text-slate-400 mt-0.5 tabular-nums truncate">
+                  <div className="text-[11px] font-semibold text-slate-500 mt-0.5 tabular-nums truncate">
                     {allTimeApprovedXu.toLocaleString('vi-VN')} Xu
                   </div>
                 </div>
 
-                <div className="p-3.5 sm:p-4 rounded-2xl bg-white border border-slate-200 shadow-xs">
-                  <div className="text-slate-500 text-[11px] sm:text-xs font-semibold">Chờ Duyệt Hiện Tại</div>
-                  <div className="text-base sm:text-xl font-black text-rose-600 mt-1 tabular-nums">
+                <div className="p-3 sm:p-4 rounded-2xl bg-white border border-slate-200 shadow-xs min-w-0">
+                  <div className="text-slate-500 text-[11px] sm:text-xs font-semibold truncate">
+                    Chờ Duyệt Hiện Tại
+                  </div>
+                  <div className="text-sm sm:text-xl font-black text-rose-600 mt-1 tabular-nums">
                     {topUpTabCounts.pending} lệnh
+                  </div>
+                  <div className="text-[11px] font-semibold text-slate-500 mt-0.5 tabular-nums truncate">
+                    Toàn hệ thống: {pendingTopUpCount}
                   </div>
                 </div>
               </div>
@@ -2415,7 +2799,8 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
                   currentUser={user}
                   onApproveSubmission={onApproveNovelSubmission}
                   onRejectSubmission={onRejectNovelSubmission}
-                  onDeleteSubmission={onDeleteNovel}
+                  onHideSubmission={onHideNovelSubmission}
+                  onDeleteSubmission={onDeleteNovelSubmission}
                 />
               ) : (displayedSubmissions?.length || 0) === 0 ? (
                 <div className="text-center py-12 text-slate-400 text-xs bg-white rounded-2xl border border-slate-200 shadow-xs flex flex-col items-center justify-center gap-2">
@@ -2571,26 +2956,25 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
           )}
 
           {/* =========================================================================
-              TAB 3: ĐỐI SOÁT LƯƠNG & DUYỆT RÚT XU NHUẬN BÚT (PAYOUT MANAGEMENT)
+              TAB 3: ĐỐI SOÁT LƯƠNG & DUYỆT RÚT XU NHUẬN BÚT (ĐỒNG BỘ BỘ LỌC & THỐNG KÊ NHƯ TAB 1)
              ========================================================================= */}
           {activeTab === 'payouts' && (
-            <div className="space-y-6">
-              
+            <div className="space-y-5 overflow-x-hidden">
               {/* Configuration Section: Revenue Sharing Rates */}
-              <div className="p-5 rounded-2xl bg-white border border-slate-200 shadow-xs space-y-4">
-                <div className="flex items-center justify-between">
+              <div className="p-4 sm:p-5 rounded-2xl bg-white border border-slate-200 shadow-xs space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <h3 className="font-bold text-sm text-slate-900 flex items-center gap-2">
-                    <Sliders className="w-4 h-4 text-emerald-600" />
-                    Cấu Hình Tỷ Lệ Chia Sẻ Doanh Thu Nhuận Bút
+                    <Sliders className="w-4 h-4 text-emerald-600 shrink-0" />
+                    <span>Cấu Hình Tỷ Lệ Chia Sẻ Doanh Thu Nhuận Bút</span>
                   </h3>
                   {configSaved && (
-                    <span className="text-xs text-emerald-600 font-bold flex items-center gap-1 bg-emerald-50 px-2.5 py-1 rounded-full border border-emerald-200">
+                    <span className="text-xs text-emerald-700 font-bold flex items-center gap-1 bg-emerald-50 px-2.5 py-1 rounded-full border border-emerald-200">
                       <Check className="w-3.5 h-3.5" /> Đã lưu cấu hình tỷ lệ!
                     </span>
                   )}
                 </div>
 
-                <form onSubmit={handleSaveRoyaltyConfig} className="grid grid-cols-1 sm:grid-cols-4 gap-3 items-end">
+                <form onSubmit={handleSaveRoyaltyConfig} className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 items-end">
                   <div>
                     <label className="block text-[11px] font-semibold text-slate-600 mb-1">Tác Giả Sáng Tác:</label>
                     <div className="flex items-center gap-1">
@@ -2600,7 +2984,7 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
                         max="100"
                         value={authorRate}
                         onChange={(e) => setAuthorRate(Number(e.target.value))}
-                        className="w-full px-3 py-1.5 rounded-xl bg-slate-50 border border-slate-300 text-xs font-bold text-slate-900 focus:bg-white focus:border-pink-500 focus:outline-none"
+                        className="w-full min-h-[44px] px-3 py-2 rounded-xl bg-slate-50 border border-slate-300 text-xs font-bold text-slate-900 focus:bg-white focus:border-pink-500 focus:outline-none"
                       />
                       <span className="text-xs font-bold text-slate-500">%</span>
                     </div>
@@ -2615,7 +2999,7 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
                         max="100"
                         value={editorRate}
                         onChange={(e) => setEditorRate(Number(e.target.value))}
-                        className="w-full px-3 py-1.5 rounded-xl bg-slate-50 border border-slate-300 text-xs font-bold text-slate-900 focus:bg-white focus:border-pink-500 focus:outline-none"
+                        className="w-full min-h-[44px] px-3 py-2 rounded-xl bg-slate-50 border border-slate-300 text-xs font-bold text-slate-900 focus:bg-white focus:border-pink-500 focus:outline-none"
                       />
                       <span className="text-xs font-bold text-slate-500">%</span>
                     </div>
@@ -2630,7 +3014,7 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
                         max="100"
                         value={exclusiveRate}
                         onChange={(e) => setExclusiveRate(Number(e.target.value))}
-                        className="w-full px-3 py-1.5 rounded-xl bg-slate-50 border border-slate-300 text-xs font-bold text-slate-900 focus:bg-white focus:border-pink-500 focus:outline-none"
+                        className="w-full min-h-[44px] px-3 py-2 rounded-xl bg-slate-50 border border-slate-300 text-xs font-bold text-slate-900 focus:bg-white focus:border-pink-500 focus:outline-none"
                       />
                       <span className="text-xs font-bold text-slate-500">%</span>
                     </div>
@@ -2638,16 +3022,71 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
 
                   <button
                     type="submit"
-                    className="py-2 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs cursor-pointer shadow-xs transition"
+                    className="w-full min-h-[44px] py-2 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs cursor-pointer shadow-xs transition"
                   >
                     Cập Nhật Tỷ Lệ
                   </button>
                 </form>
               </div>
 
-              {/* Moderation Payout Requests Table */}
-              <div className="space-y-3">
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+              {/* 4 Thẻ thống kê chi trả nhuận bút (useMemo, 0 Reads phát sinh) */}
+              <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 sm:gap-3">
+                <div className="p-3 sm:p-4 rounded-2xl bg-white border border-emerald-200 shadow-xs min-w-0">
+                  <div className="text-slate-500 text-[11px] sm:text-xs font-semibold truncate">
+                    Đã Chi Tháng {selectedPayoutMonthLabel}
+                  </div>
+                  <div className="text-sm sm:text-xl font-black text-emerald-600 mt-1 tabular-nums break-words">
+                    {loadingPayoutMonth === selectedPayoutMonth && monthlyWithdrawalCache[selectedPayoutMonth] === undefined
+                      ? '...'
+                      : `${selectedMonthPayoutStats.vnd.toLocaleString('vi-VN')} VNĐ`}
+                  </div>
+                  <div className="text-[11px] font-semibold text-slate-500 mt-0.5 tabular-nums truncate">
+                    {selectedMonthPayoutStats.xu.toLocaleString('vi-VN')} Xu
+                  </div>
+                </div>
+
+                <div className="p-3 sm:p-4 rounded-2xl bg-white border border-slate-200 shadow-xs min-w-0">
+                  <div className="text-slate-500 text-[11px] sm:text-xs font-semibold truncate">
+                    Đã Chi Hôm Nay
+                  </div>
+                  <div className="text-sm sm:text-xl font-black text-pink-600 mt-1 tabular-nums break-words">
+                    {todayPayoutStats.vnd.toLocaleString('vi-VN')} VNĐ
+                  </div>
+                  <div className="text-[11px] font-semibold text-slate-500 mt-0.5 tabular-nums truncate">
+                    {todayPayoutStats.xu.toLocaleString('vi-VN')} Xu
+                  </div>
+                </div>
+
+                <div className="p-3 sm:p-4 rounded-2xl bg-white border border-slate-200 shadow-xs min-w-0">
+                  <div className="text-slate-500 text-[11px] sm:text-xs font-semibold truncate">
+                    Tổng Chi Trả Tích Lũy
+                  </div>
+                  <div className="text-sm sm:text-xl font-black text-indigo-600 mt-1 tabular-nums break-words">
+                    {isLoadingAllTimePayoutStats && !allTimePayoutStats
+                      ? '...'
+                      : `${allTimePayoutVnd.toLocaleString('vi-VN')} VNĐ`}
+                  </div>
+                  <div className="text-[11px] font-semibold text-slate-500 mt-0.5 tabular-nums truncate">
+                    {allTimePayoutXu.toLocaleString('vi-VN')} Xu
+                  </div>
+                </div>
+
+                <div className="p-3 sm:p-4 rounded-2xl bg-white border border-slate-200 shadow-xs min-w-0">
+                  <div className="text-slate-500 text-[11px] sm:text-xs font-semibold truncate">
+                    Chờ Duyệt Hiện Tại
+                  </div>
+                  <div className="text-sm sm:text-xl font-black text-rose-600 mt-1 tabular-nums">
+                    {payoutTabCounts.pending} lệnh
+                  </div>
+                  <div className="text-[11px] font-semibold text-slate-500 mt-0.5 tabular-nums truncate">
+                    Toàn hệ thống: {pendingWithdrawalCount}
+                  </div>
+                </div>
+              </div>
+
+              {/* Thanh công cụ lọc đồng bộ Tab 1: Tháng/Năm, Ngày cụ thể, Gmail tác giả, Tìm toàn bộ lịch sử & 4 Tab trạng thái */}
+              <div className="bg-white p-3.5 sm:p-4 rounded-2xl border border-slate-200 shadow-xs space-y-3 overflow-x-hidden">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-1">
                   <h3 className="font-bold text-sm text-slate-900 flex items-center gap-2">
                     <Building2 className="w-4 h-4 text-emerald-600 shrink-0" />
                     <span>Danh Sách Yêu Cầu Rút Xu Nhuận Bút (&gt;= 1000 Xu)</span>
@@ -2657,292 +3096,506 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
                   </span>
                 </div>
 
-                {/* Bộ lọc trạng thái rút lương */}
-                <div className="flex items-center gap-2 flex-wrap">
-                  {(
-                    [
-                      { key: 'all', label: `Tất cả (${safeWithdrawalRequests.length})` },
-                      {
-                        key: 'pending',
-                        label: `Chờ duyệt (${safeWithdrawalRequests.filter((r) => r.status === 'pending').length})`,
-                      },
-                      {
-                        key: 'approved',
-                        label: `Đã duyệt (${safeWithdrawalRequests.filter((r) => r.status === 'approved').length})`,
-                      },
-                      {
-                        key: 'rejected',
-                        label: `Từ chối (${safeWithdrawalRequests.filter((r) => r.status === 'rejected').length})`,
-                      },
-                    ] as const
-                  ).map((item) => (
-                    <button
-                      key={item.key}
-                      type="button"
-                      onClick={() => {
-                        setPayoutFilterStatus(item.key);
-                        setPayoutVisibleLimit(20);
-                      }}
-                      className={`min-h-[40px] px-3.5 py-1.5 rounded-xl text-xs font-bold border transition cursor-pointer ${
-                        payoutFilterStatus === item.key
-                          ? 'bg-pink-600 text-white border-pink-600 shadow-xs'
-                          : 'bg-white border-slate-200 text-slate-700 hover:bg-pink-50'
-                      }`}
-                    >
-                      {item.label}
-                    </button>
-                  ))}
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-2.5">
+                  {/* Bộ chọn Tháng/Năm */}
+                  <div className="lg:col-span-3 space-y-1 min-w-0">
+                    <label className="flex items-center gap-1.5 text-[11px] font-bold text-slate-600">
+                      <Calendar className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                      <span>Tháng / Năm</span>
+                    </label>
+                    <input
+                      type="month"
+                      value={selectedPayoutMonth}
+                      onChange={(e) => handleSelectPayoutMonth(e.target.value)}
+                      className="w-full min-h-[44px] px-3 py-2 rounded-xl bg-slate-50 border border-slate-300 text-xs font-semibold text-slate-900 focus:outline-none focus:border-pink-500 focus:bg-white"
+                    />
+                  </div>
+
+                  {/* Bộ chọn Ngày cụ thể + Xóa lọc ngày */}
+                  <div className="lg:col-span-4 space-y-1 min-w-0">
+                    <label className="flex items-center gap-1.5 text-[11px] font-bold text-slate-600">
+                      <Clock className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                      <span>Ngày cụ thể (tùy chọn)</span>
+                    </label>
+                    <div className="flex items-center gap-2 min-w-0">
+                      <input
+                        type="date"
+                        value={selectedPayoutDate}
+                        onChange={(e) => handleSelectPayoutDate(e.target.value)}
+                        className="flex-1 min-w-0 min-h-[44px] px-3 py-2 rounded-xl bg-slate-50 border border-slate-300 text-xs font-semibold text-slate-900 focus:outline-none focus:border-pink-500 focus:bg-white"
+                      />
+                      {selectedPayoutDate && (
+                        <button
+                          type="button"
+                          onClick={() => setSelectedPayoutDate('')}
+                          className="min-h-[44px] px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 text-xs font-bold whitespace-nowrap shrink-0 cursor-pointer transition"
+                        >
+                          Xóa lọc ngày
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Ô tìm kiếm theo Gmail tác giả */}
+                  <form onSubmit={handleSubmitLocalPayoutGmailSearch} className="sm:col-span-2 lg:col-span-5 space-y-1 min-w-0">
+                    <label className="flex items-center gap-1.5 text-[11px] font-bold text-slate-600">
+                      <Mail className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                      <span>Tìm kiếm theo Gmail tác giả</span>
+                    </label>
+                    <div className="flex items-center gap-2 min-w-0">
+                      <div className="relative flex-1 min-w-0">
+                        <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                        <input
+                          type="text"
+                          value={payoutGmailSearchInput}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setPayoutGmailSearchInput(val);
+                            setAppliedPayoutGmailFilter(val.trim());
+                          }}
+                          placeholder="vd: tacgia@gmail.com..."
+                          className="w-full min-h-[44px] pl-9 pr-8 py-2 rounded-xl bg-slate-50 border border-slate-300 text-xs text-slate-900 placeholder-slate-400 focus:outline-none focus:border-pink-500 focus:bg-white"
+                        />
+                        {payoutGmailSearchInput && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setPayoutGmailSearchInput('');
+                              setAppliedPayoutGmailFilter('');
+                              if (globalPayoutGmailEmail) handleExitGlobalPayoutGmailSearch();
+                            }}
+                            aria-label="Xóa tìm Gmail tác giả"
+                            className="absolute right-2 top-1/2 -translate-y-1/2 p-1.5 rounded-lg text-slate-400 hover:text-slate-700 cursor-pointer"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
+                      <button
+                        type="submit"
+                        className="min-h-[44px] px-4 py-2 rounded-xl bg-pink-600 hover:bg-pink-700 text-white text-xs font-bold whitespace-nowrap shrink-0 cursor-pointer transition"
+                      >
+                        Tìm
+                      </button>
+                    </div>
+                  </form>
                 </div>
 
-                {withdrawSuccessMsg && (
-                  <div className="p-3 bg-emerald-50 border border-emerald-200 !text-[#065f46] text-xs font-bold rounded-xl flex items-center gap-2 animate-in fade-in duration-200">
-                    <CheckCircle2 className="w-4 h-4 text-emerald-600 flex-shrink-0" />
-                    <span>{withdrawSuccessMsg}</span>
+                {/* Thanh hành động phụ: Tìm toàn bộ lịch sử Gmail & Làm mới tháng */}
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pt-2 border-t border-slate-100">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <button
+                      type="button"
+                      disabled={!payoutGmailSearchInput.trim() || isSearchingGlobalPayoutGmail}
+                      onClick={handleSearchAllPayoutHistoryByGmail}
+                      className="w-full sm:w-auto min-h-[44px] px-3.5 py-2 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer transition disabled:opacity-45 disabled:cursor-not-allowed"
+                    >
+                      {isSearchingGlobalPayoutGmail ? (
+                        <>
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                          <span>Đang tìm trên Firebase...</span>
+                        </>
+                      ) : (
+                        <>
+                          <Search className="w-3.5 h-3.5" />
+                          <span>Tìm toàn bộ lịch sử Gmail này</span>
+                        </>
+                      )}
+                    </button>
+
+                    {globalPayoutGmailEmail && (
+                      <button
+                        type="button"
+                        onClick={handleExitGlobalPayoutGmailSearch}
+                        className="w-full sm:w-auto min-h-[44px] px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer transition"
+                      >
+                        <ArrowLeft className="w-3.5 h-3.5" />
+                        <span>Quay lại xem tháng {selectedPayoutMonth}</span>
+                      </button>
+                    )}
+                  </div>
+
+                  <button
+                    type="button"
+                    disabled={loadingPayoutMonth === selectedPayoutMonth || isSearchingGlobalPayoutGmail}
+                    onClick={() => {
+                      if (globalPayoutGmailEmail) {
+                        void handleSearchAllPayoutHistoryByGmail();
+                      } else {
+                        void loadMonthWithdrawals(selectedPayoutMonth, true);
+                      }
+                    }}
+                    className="w-full sm:w-auto min-h-[44px] px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer transition disabled:opacity-50 shrink-0"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${loadingPayoutMonth === selectedPayoutMonth ? 'animate-spin' : ''}`} />
+                    <span>{globalPayoutGmailEmail ? 'Tải lại lịch sử Gmail' : `Làm mới tháng ${selectedPayoutMonth}`}</span>
+                  </button>
+                </div>
+
+                {globalPayoutGmailEmail && (
+                  <div className="p-3 rounded-xl bg-indigo-50 border border-indigo-200 text-indigo-950 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                    <span>
+                      Đang hiển thị toàn bộ lịch sử rút lương trên Firebase cho Gmail:{' '}
+                      <strong className="font-bold break-all">{globalPayoutGmailEmail}</strong> ({globalPayoutGmailResults.length} lệnh)
+                    </span>
                   </div>
                 )}
 
-                {(() => {
-                  const filteredWithdrawals = safeWithdrawalRequests.filter((r) =>
-                    payoutFilterStatus === 'all' ? true : r.status === payoutFilterStatus
-                  );
-                  const visibleWithdrawals = filteredWithdrawals.slice(0, payoutVisibleLimit);
-                  const hasMoreWithdrawals = filteredWithdrawals.length > payoutVisibleLimit;
-
-                  if (filteredWithdrawals.length === 0) {
+                {/* 4 Tab trạng thái kèm số lượng (Lưới 2 cột trên điện thoại, 1 hàng trên desktop) */}
+                <div className="grid grid-cols-2 sm:flex sm:flex-wrap gap-2 pt-1">
+                  {(
+                    [
+                      { key: 'pending', label: 'Chờ duyệt', count: payoutTabCounts.pending, activeClass: 'bg-amber-500 text-slate-950 dark:!text-slate-950 border-amber-600' },
+                      { key: 'approved', label: 'Đã duyệt', count: payoutTabCounts.approved, activeClass: 'bg-emerald-600 text-white border-emerald-700' },
+                      { key: 'rejected', label: 'Đã từ chối', count: payoutTabCounts.rejected, activeClass: 'bg-rose-600 text-white border-rose-700' },
+                      { key: 'all', label: 'Tất cả', count: payoutTabCounts.all, activeClass: 'bg-pink-600 text-white border-pink-700' },
+                    ] as const
+                  ).map((tab) => {
+                    const isActive = payoutFilterStatus === tab.key;
                     return (
-                      <div className="p-8 rounded-2xl bg-white border border-slate-200 shadow-xs text-xs text-slate-400 text-center">
-                        Hiện chưa có yêu cầu rút tiền nào phù hợp bộ lọc.
-                      </div>
+                      <button
+                        key={tab.key}
+                        type="button"
+                        onClick={() => {
+                          setPayoutFilterStatus(tab.key);
+                          setPayoutVisibleLimit(20);
+                        }}
+                        className={`min-h-[44px] px-3.5 py-2 rounded-xl text-xs font-bold border transition cursor-pointer flex items-center justify-center gap-1.5 whitespace-nowrap ${
+                          isActive
+                            ? `${tab.activeClass} shadow-xs`
+                            : 'bg-slate-50 hover:bg-slate-100 text-slate-700 border-slate-200'
+                        }`}
+                      >
+                        <span>{tab.label}</span>
+                        <span
+                          className={`px-1.5 py-0.5 rounded-md text-[11px] font-black tabular-nums ${
+                            isActive
+                              ? tab.key === 'pending'
+                                ? 'bg-amber-950/15 text-slate-950'
+                                : 'bg-white/25 text-white'
+                              : 'bg-white text-slate-600 border border-slate-200'
+                          }`}
+                        >
+                          {tab.count}
+                        </span>
+                      </button>
                     );
-                  }
-
-                  return (
-                    <div className="space-y-3">
-                      {visibleWithdrawals.map((req) => {
-                        const isProcessing = processingWithdrawIds.has(req.id);
-                        const orderCode =
-                          req.code ||
-                          'WR' + (req.id ? req.id.replace(/\D/g, '').slice(-8).padStart(8, '0') : '85143792');
-
-                        return (
-                          <div
-                            key={req.id}
-                            className="p-4 sm:p-5 rounded-2xl bg-white border border-slate-200 shadow-xs hover:border-pink-300 transition-all space-y-3"
-                          >
-                            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                              <div className="min-w-0">
-                                <div className="flex items-center gap-2 flex-wrap">
-                                  <span className="font-bold text-slate-900 text-sm break-words">
-                                    {req.authorName}
-                                  </span>
-                                  <span className="text-xs text-slate-500 break-all">
-                                    ({req.authorEmail})
-                                  </span>
-                                  <span className="light-pink-pill font-mono text-[11px] font-bold px-2.5 py-0.5 rounded-md bg-pink-50 dark:bg-pink-100 !text-[#9D174D] border border-pink-200">
-                                    {orderCode}
-                                  </span>
-                                  <span
-                                    className={`text-[10.5px] font-bold px-2.5 py-0.5 rounded-full border ${
-                                      req.status === 'approved'
-                                        ? 'bg-emerald-50 !text-[#065f46] border-emerald-200'
-                                        : req.status === 'rejected'
-                                        ? 'light-pink-pill bg-rose-50 dark:bg-rose-100 !text-[#9D174D] border-rose-200'
-                                        : 'bg-amber-50 !text-[#92400e] border-amber-200'
-                                    }`}
-                                  >
-                                    {req.status === 'approved'
-                                      ? '✓ Đã duyệt'
-                                      : req.status === 'rejected'
-                                      ? '✕ Từ chối'
-                                      : '⏳ Chưa duyệt'}
-                                  </span>
-                                </div>
-
-                                <div className="text-xs text-slate-700 mt-1.5 flex items-center gap-x-4 gap-y-1 flex-wrap">
-                                  <span>
-                                    Số xu rút: <strong className="text-emerald-600 text-sm font-extrabold">{req.amountXu} Xu</strong>
-                                  </span>
-                                  <span>
-                                    Số tiền VNĐ cần chuyển: <strong className="text-pink-600 text-sm font-extrabold">{req.amountVnd.toLocaleString('vi-VN')} VNĐ</strong>
-                                  </span>
-                                  <span>
-                                    Còn lại: <strong className="text-slate-900 font-bold">{req.remainingXu} Xu</strong>
-                                  </span>
-                                </div>
-                              </div>
-
-                              <div className="text-[11px] text-slate-500 shrink-0">
-                                Thời gian: {new Date(req.createdAt).toLocaleString('vi-VN')}
-                              </div>
-                            </div>
-
-                            {/* STK Details Box */}
-                            <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 flex flex-col lg:flex-row lg:items-center justify-between gap-3 text-xs">
-                              <div className="space-y-1 min-w-0">
-                                <div className="text-slate-600">
-                                  Ngân hàng: <strong className="text-slate-900 font-bold">{req.bankName}</strong>
-                                </div>
-                                <div className="text-slate-600 flex items-center gap-2 flex-wrap">
-                                  <span>
-                                    Số tài khoản (STK): <strong className="text-emerald-700 font-mono text-sm font-black">{req.accountNumber}</strong>
-                                  </span>
-                                  <button
-                                    type="button"
-                                    onClick={() => handleCopyStk(req.id, req.accountNumber)}
-                                    className="min-h-[36px] min-w-[36px] p-1.5 rounded-lg hover:bg-slate-200 text-slate-500 hover:text-slate-800 cursor-pointer transition inline-flex items-center justify-center"
-                                    title="Sao chép STK"
-                                  >
-                                    {copiedStkId === req.id ? <Check className="w-4 h-4 text-emerald-600" /> : <Copy className="w-4 h-4" />}
-                                  </button>
-                                </div>
-                                <div className="text-slate-600">
-                                  Chủ tài khoản: <strong className="text-slate-900 uppercase font-bold">{req.accountHolder}</strong>
-                                </div>
-                                {req.note && (
-                                  <div className="text-[11px] text-slate-500 italic">
-                                    Ghi chú: "{req.note}"
-                                  </div>
-                                )}
-                                {req.status === 'rejected' && req.rejectionReason && (
-                                  <div className="text-[11px] text-rose-600 font-medium">
-                                    Lý do từ chối: {req.rejectionReason}
-                                  </div>
-                                )}
-                              </div>
-
-                              {req.status === 'pending' && onApproveWithdrawal && (
-                                <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 flex-shrink-0 w-full lg:w-auto">
-                                  {confirmingWithdrawId === req.id ? (
-                                    <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 p-2 bg-emerald-50 border border-emerald-200 rounded-xl animate-in fade-in duration-150">
-                                      <button
-                                        type="button"
-                                        disabled={isProcessing}
-                                        onClick={async () => {
-                                          if (processingWithdrawUiRef.current.has(req.id)) return;
-                                          processingWithdrawUiRef.current.add(req.id);
-                                          setProcessingWithdrawIds(new Set(processingWithdrawUiRef.current));
-                                          try {
-                                            await onApproveWithdrawal(req.id);
-                                            setConfirmingWithdrawId(null);
-                                            setWithdrawSuccessMsg(`✓ Đã duyệt và gửi thông báo thành công cho ${req.authorName}!`);
-                                            setTimeout(() => setWithdrawSuccessMsg(null), 5000);
-                                          } catch {
-                                            setConfirmingWithdrawId(null);
-                                          } finally {
-                                            processingWithdrawUiRef.current.delete(req.id);
-                                            setProcessingWithdrawIds(new Set(processingWithdrawUiRef.current));
-                                          }
-                                        }}
-                                        className="min-h-[44px] px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white font-bold text-xs flex items-center justify-center gap-1.5 shadow-sm cursor-pointer transition active:scale-95"
-                                      >
-                                        {isProcessing ? <Loader2 className="w-4 h-4 animate-spin" /> : <CheckCircle2 className="w-4 h-4" />}
-                                        <span>Xác Nhận ĐÃ CHUYỂN TIỀN</span>
-                                      </button>
-                                      <button
-                                        type="button"
-                                        disabled={isProcessing}
-                                        onClick={() => setConfirmingWithdrawId(null)}
-                                        className="min-h-[44px] px-3 py-2 rounded-lg bg-slate-200 hover:bg-slate-300 !text-[#111827] font-semibold text-xs cursor-pointer transition"
-                                      >
-                                        Hủy
-                                      </button>
-                                    </div>
-                                  ) : rejectingWithdrawId === req.id ? (
-                                    <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 p-2 bg-rose-50 border border-rose-200 rounded-xl w-full sm:w-auto">
-                                      <input
-                                        type="text"
-                                        value={rejectWithdrawReason}
-                                        onChange={(e) => setRejectWithdrawReason(e.target.value)}
-                                        placeholder="Nhập lý do từ chối (tùy chọn)..."
-                                        className="min-h-[44px] px-3 py-2 rounded-lg bg-white border border-rose-200 text-[16px] sm:text-xs !text-[#111827] focus:outline-none focus:border-rose-500"
-                                      />
-                                      <button
-                                        type="button"
-                                        disabled={isProcessing}
-                                        onClick={async () => {
-                                          if (!onRejectWithdrawal || processingWithdrawUiRef.current.has(req.id)) return;
-                                          processingWithdrawUiRef.current.add(req.id);
-                                          setProcessingWithdrawIds(new Set(processingWithdrawUiRef.current));
-                                          try {
-                                            await onRejectWithdrawal(req.id, rejectWithdrawReason.trim());
-                                            setRejectingWithdrawId(null);
-                                            setRejectWithdrawReason('');
-                                          } finally {
-                                            processingWithdrawUiRef.current.delete(req.id);
-                                            setProcessingWithdrawIds(new Set(processingWithdrawUiRef.current));
-                                          }
-                                        }}
-                                        className="min-h-[44px] px-4 py-2 rounded-lg bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white font-bold text-xs cursor-pointer transition"
-                                      >
-                                        {isProcessing ? 'Đang xử lý...' : 'Xác nhận Từ chối'}
-                                      </button>
-                                      <button
-                                        type="button"
-                                        disabled={isProcessing}
-                                        onClick={() => {
-                                          setRejectingWithdrawId(null);
-                                          setRejectWithdrawReason('');
-                                        }}
-                                        className="min-h-[44px] px-3 py-2 rounded-lg bg-slate-200 hover:bg-slate-300 !text-[#111827] font-semibold text-xs cursor-pointer transition"
-                                      >
-                                        Hủy
-                                      </button>
-                                    </div>
-                                  ) : (
-                                    <>
-                                      <button
-                                        type="button"
-                                        disabled={isProcessing}
-                                        onClick={() => {
-                                          setRejectingWithdrawId(null);
-                                          setConfirmingWithdrawId(req.id);
-                                        }}
-                                        className="min-h-[44px] px-5 py-2.5 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 disabled:opacity-50 text-white font-black text-xs flex items-center justify-center gap-1.5 shadow-md shadow-emerald-600/25 cursor-pointer transition-all"
-                                        title="Bấm Duyệt sau khi Admin đã chuyển tiền thành công"
-                                      >
-                                        <CheckCircle2 className="w-4 h-4 shrink-0" />
-                                        <span>Duyệt (Đã Chuyển Tiền)</span>
-                                      </button>
-
-                                      {onRejectWithdrawal && (
-                                        <button
-                                          type="button"
-                                          disabled={isProcessing}
-                                          onClick={() => {
-                                            setConfirmingWithdrawId(null);
-                                            setRejectWithdrawReason('');
-                                            setRejectingWithdrawId(req.id);
-                                          }}
-                                          className="light-pink-pill min-h-[44px] px-4 py-2.5 rounded-xl bg-rose-50 dark:bg-rose-100 hover:bg-rose-100 !text-[#9D174D] border border-rose-200 text-xs font-bold cursor-pointer transition"
-                                        >
-                                          Từ chối
-                                        </button>
-                                      )}
-                                    </>
-                                  )}
-                                </div>
-                              )}
-                            </div>
-                          </div>
-                        );
-                      })}
-
-                      {hasMoreWithdrawals && (
-                        <div className="pt-2 flex justify-center">
-                          <button
-                            type="button"
-                            onClick={() => setPayoutVisibleLimit((prev) => prev + 20)}
-                            className="min-h-[44px] px-5 py-2.5 rounded-xl bg-pink-50 dark:bg-pink-100 hover:bg-pink-100 !text-[#9D174D] border border-pink-200 text-xs font-bold cursor-pointer transition"
-                          >
-                            Xem thêm 20 đơn ({filteredWithdrawals.length - payoutVisibleLimit} đơn còn lại)
-                          </button>
-                        </div>
-                      )}
-                    </div>
-                  );
-                })()}
+                  })}
+                </div>
               </div>
 
+              {payoutFeedback && (
+                <div
+                  className={`p-3.5 rounded-2xl flex items-start sm:items-center justify-between gap-2 text-xs font-bold ${
+                    payoutFeedback.type === 'success'
+                      ? 'bg-emerald-50 border border-emerald-200 !text-[#065f46]'
+                      : 'light-yellow-notice bg-yellow-100 border border-amber-400 !text-[#78350f]'
+                  }`}
+                >
+                  <span className="break-words">{payoutFeedback.text}</span>
+                  <button
+                    type="button"
+                    onClick={() => setPayoutFeedback(null)}
+                    className="p-1 rounded-lg hover:bg-black/10 cursor-pointer shrink-0"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+              )}
+
+              {withdrawSuccessMsg && (
+                <div className="p-3 bg-emerald-50 border border-emerald-200 !text-[#065f46] text-xs font-bold rounded-xl flex items-center gap-2 animate-in fade-in duration-200">
+                  <CheckCircle2 className="w-4 h-4 text-emerald-600 flex-shrink-0" />
+                  <span>{withdrawSuccessMsg}</span>
+                </div>
+              )}
+
+              {/* Danh sách yêu cầu rút lương */}
+              {loadingPayoutMonth === selectedPayoutMonth &&
+              !globalPayoutGmailEmail &&
+              monthlyWithdrawalCache[selectedPayoutMonth] === undefined ? (
+                <div className="py-12 text-center bg-white rounded-2xl border border-slate-200 shadow-xs flex flex-col items-center justify-center gap-2 text-xs text-emerald-600">
+                  <Loader2 className="w-6 h-6 animate-spin" />
+                  <span className="font-semibold">Đang tải danh sách rút lương tháng {selectedPayoutMonth}...</span>
+                </div>
+              ) : filteredWithdrawals.length === 0 ? (
+                <div className="p-8 rounded-2xl bg-white border border-slate-200 shadow-xs text-xs text-slate-500 text-center space-y-1">
+                  <p className="font-bold text-slate-700 text-sm">Không có yêu cầu rút lương nào khớp bộ lọc</p>
+                  <p>
+                    {globalPayoutGmailEmail
+                      ? `Không tìm thấy lệnh rút nào của Gmail "${globalPayoutGmailEmail}" ở trạng thái này.`
+                      : `Tháng ${selectedPayoutMonth}${selectedPayoutDate ? ` (ngày ${selectedPayoutDate})` : ''} chưa có đơn nào ở mục này.`}
+                  </p>
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  {filteredWithdrawals.slice(0, payoutVisibleLimit).map((req) => {
+                    const isProcessing = processingWithdrawIds.has(req.id);
+                    const orderCode =
+                      req.code ||
+                      'WR' + (req.id ? req.id.replace(/\D/g, '').slice(-8).padStart(8, '0') : '85143792');
+
+                    return (
+                      <div
+                        key={req.id}
+                        className="p-4 sm:p-5 rounded-2xl bg-white border border-slate-200 shadow-xs hover:border-pink-300 transition-all space-y-3 overflow-hidden"
+                      >
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <span className="font-bold text-slate-900 text-sm break-words">
+                                {req.authorName}
+                              </span>
+                              {req.authorEmail && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleCopyEmail(req.id, req.authorEmail!)}
+                                  className="inline-flex items-center gap-1 text-xs text-slate-600 bg-slate-100 hover:bg-slate-200 px-2 py-0.5 rounded-lg break-all cursor-pointer transition"
+                                  title="Bấm để sao chép Gmail"
+                                >
+                                  <span>{req.authorEmail}</span>
+                                  {copiedEmailId === req.id ? (
+                                    <Check className="w-3 h-3 text-emerald-600 shrink-0" />
+                                  ) : (
+                                    <Copy className="w-3 h-3 text-slate-400 shrink-0" />
+                                  )}
+                                </button>
+                              )}
+                              <span className="light-pink-pill font-mono text-[11px] font-bold px-2.5 py-0.5 rounded-md bg-pink-50 dark:bg-pink-100 !text-[#9D174D] border border-pink-200">
+                                {orderCode}
+                              </span>
+                              <span
+                                className={`text-[10.5px] font-bold px-2.5 py-0.5 rounded-full border ${
+                                  req.status === 'approved'
+                                    ? 'bg-emerald-50 !text-[#065f46] border-emerald-200'
+                                    : req.status === 'rejected'
+                                    ? 'light-pink-pill bg-rose-50 dark:bg-rose-100 !text-[#9D174D] border-rose-200'
+                                    : 'light-yellow-notice bg-amber-50 !text-[#78350f] border-amber-300'
+                                }`}
+                              >
+                                {req.status === 'approved'
+                                  ? '✓ Đã duyệt'
+                                  : req.status === 'rejected'
+                                  ? '✕ Từ chối'
+                                  : '⏳ Chờ duyệt'}
+                              </span>
+                            </div>
+
+                            <div className="text-xs text-slate-700 mt-1.5 flex items-center gap-x-4 gap-y-1 flex-wrap">
+                              <span>
+                                Số xu rút: <strong className="text-emerald-600 text-sm font-extrabold">{(Number(req.amountXu) || 0).toLocaleString('vi-VN')} Xu</strong>
+                              </span>
+                              <span>
+                                Số tiền VNĐ cần chuyển: <strong className="text-pink-600 text-sm font-extrabold">{(Number(req.amountVnd) || 0).toLocaleString('vi-VN')} VNĐ</strong>
+                              </span>
+                              <span>
+                                Còn lại: <strong className="text-slate-900 font-bold">{(Number(req.remainingXu) || 0).toLocaleString('vi-VN')} Xu</strong>
+                              </span>
+                            </div>
+                          </div>
+
+                          <div className="text-[11px] text-slate-500 shrink-0 tabular-nums">
+                            Thời gian: {formatDateTimeDdMmYyyyHhMm(req.createdAt)}
+                          </div>
+                        </div>
+
+                        {/* STK Details Box */}
+                        <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 flex flex-col lg:flex-row lg:items-center justify-between gap-3 text-xs">
+                          <div className="space-y-1.5 min-w-0">
+                            <div className="text-slate-600 break-words">
+                              Ngân hàng: <strong className="text-slate-900 font-bold">{req.bankName}</strong>
+                            </div>
+                            <div className="text-slate-600 flex items-center gap-2 flex-wrap">
+                              <span className="break-all">
+                                Số tài khoản (STK): <strong className="text-emerald-700 font-mono text-sm font-black">{req.accountNumber}</strong>
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => handleCopyStk(req.id, req.accountNumber)}
+                                className="min-h-[40px] px-2.5 py-1.5 rounded-lg bg-white hover:bg-slate-200 border border-slate-200 text-slate-700 text-xs font-bold cursor-pointer transition inline-flex items-center gap-1"
+                                title="Sao chép STK"
+                              >
+                                {copiedStkId === req.id ? (
+                                  <>
+                                    <Check className="w-3.5 h-3.5 text-emerald-600" />
+                                    <span className="text-emerald-700">Đã chép</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <Copy className="w-3.5 h-3.5" />
+                                    <span>Copy STK</span>
+                                  </>
+                                )}
+                              </button>
+                            </div>
+                            <div className="text-slate-600 break-words">
+                              Chủ tài khoản: <strong className="text-slate-900 uppercase font-bold">{req.accountHolder}</strong>
+                            </div>
+                            {req.note && (
+                              <div className="text-[11px] text-slate-500 italic break-words">
+                                Ghi chú: &ldquo;{req.note}&rdquo;
+                              </div>
+                            )}
+                            {req.status === 'rejected' && req.rejectionReason && (
+                              <div className="text-[11px] text-rose-600 font-medium break-words">
+                                Lý do từ chối: {req.rejectionReason}
+                              </div>
+                            )}
+                          </div>
+
+                          {req.status === 'pending' && onApproveWithdrawal && (
+                            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 flex-shrink-0 w-full lg:w-auto">
+                              {confirmingWithdrawId === req.id ? (
+                                <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 p-2 bg-emerald-50 border border-emerald-200 rounded-xl animate-in fade-in duration-150 w-full lg:w-auto">
+                                  <button
+                                    type="button"
+                                    disabled={isProcessing}
+                                    onClick={async () => {
+                                      if (processingWithdrawUiRef.current.has(req.id)) return;
+                                      processingWithdrawUiRef.current.add(req.id);
+                                      setProcessingWithdrawIds(new Set(processingWithdrawUiRef.current));
+                                      try {
+                                        const ok = await onApproveWithdrawal(req.id, req);
+                                        if (ok !== false) {
+                                          const now = Date.now();
+                                          applyWithdrawalPatchInMemory(req.id, (prevReq) => ({
+                                            ...prevReq,
+                                            status: 'approved',
+                                            approvedAt: now,
+                                            processedAt: now,
+                                          }));
+                                          setAllTimePayoutStats((prev) => ({
+                                            totalVnd: (prev?.totalVnd || 0) + (Number(req.amountVnd) || 0),
+                                            totalXu: (prev?.totalXu || 0) + (Number(req.amountXu) || 0),
+                                          }));
+                                          setWithdrawSuccessMsg(`✓ Đã duyệt và gửi thông báo thành công cho ${req.authorName}!`);
+                                          setTimeout(() => setWithdrawSuccessMsg(null), 5000);
+                                        }
+                                        setConfirmingWithdrawId(null);
+                                      } catch {
+                                        setConfirmingWithdrawId(null);
+                                      } finally {
+                                        processingWithdrawUiRef.current.delete(req.id);
+                                        setProcessingWithdrawIds(new Set(processingWithdrawUiRef.current));
+                                      }
+                                    }}
+                                    className="min-h-[44px] px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white font-bold text-xs flex items-center justify-center gap-1.5 shadow-sm cursor-pointer transition active:scale-95"
+                                  >
+                                    {isProcessing ? <Loader2 className="w-4 h-4 animate-spin" /> : <CheckCircle2 className="w-4 h-4" />}
+                                    <span>Xác Nhận ĐÃ CHUYỂN TIỀN</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={isProcessing}
+                                    onClick={() => setConfirmingWithdrawId(null)}
+                                    className="min-h-[44px] px-3 py-2 rounded-lg bg-slate-200 hover:bg-slate-300 !text-[#111827] font-semibold text-xs cursor-pointer transition"
+                                  >
+                                    Hủy
+                                  </button>
+                                </div>
+                              ) : rejectingWithdrawId === req.id ? (
+                                <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 p-2 bg-rose-50 border border-rose-200 rounded-xl w-full lg:w-auto">
+                                  <input
+                                    type="text"
+                                    value={rejectWithdrawReason}
+                                    onChange={(e) => setRejectWithdrawReason(e.target.value)}
+                                    placeholder="Nhập lý do từ chối (tùy chọn)..."
+                                    className="min-h-[44px] px-3 py-2 rounded-lg bg-white border border-rose-200 text-[16px] sm:text-xs !text-[#111827] focus:outline-none focus:border-rose-500"
+                                  />
+                                  <button
+                                    type="button"
+                                    disabled={isProcessing}
+                                    onClick={async () => {
+                                      if (!onRejectWithdrawal || processingWithdrawUiRef.current.has(req.id)) return;
+                                      processingWithdrawUiRef.current.add(req.id);
+                                      setProcessingWithdrawIds(new Set(processingWithdrawUiRef.current));
+                                      try {
+                                        const reasonClean = rejectWithdrawReason.trim();
+                                        const ok = await onRejectWithdrawal(req.id, reasonClean, req);
+                                        if (ok !== false) {
+                                          const now = Date.now();
+                                          applyWithdrawalPatchInMemory(req.id, (prevReq) => ({
+                                            ...prevReq,
+                                            status: 'rejected',
+                                            rejectionReason: reasonClean,
+                                            processedAt: now,
+                                          }));
+                                        }
+                                        setRejectingWithdrawId(null);
+                                        setRejectWithdrawReason('');
+                                      } finally {
+                                        processingWithdrawUiRef.current.delete(req.id);
+                                        setProcessingWithdrawIds(new Set(processingWithdrawUiRef.current));
+                                      }
+                                    }}
+                                    className="min-h-[44px] px-4 py-2 rounded-lg bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white font-bold text-xs cursor-pointer transition"
+                                  >
+                                    {isProcessing ? 'Đang xử lý...' : 'Xác nhận Từ chối'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={isProcessing}
+                                    onClick={() => {
+                                      setRejectingWithdrawId(null);
+                                      setRejectWithdrawReason('');
+                                    }}
+                                    className="min-h-[44px] px-3 py-2 rounded-lg bg-slate-200 hover:bg-slate-300 !text-[#111827] font-semibold text-xs cursor-pointer transition"
+                                  >
+                                    Hủy
+                                  </button>
+                                </div>
+                              ) : (
+                                <>
+                                  <button
+                                    type="button"
+                                    disabled={isProcessing}
+                                    onClick={() => {
+                                      setRejectingWithdrawId(null);
+                                      setConfirmingWithdrawId(req.id);
+                                    }}
+                                    className="w-full sm:w-auto min-h-[44px] px-5 py-2.5 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 disabled:opacity-50 text-white font-black text-xs flex items-center justify-center gap-1.5 shadow-md shadow-emerald-600/25 cursor-pointer transition-all"
+                                    title="Bấm Duyệt sau khi Admin đã chuyển tiền thành công"
+                                  >
+                                    <CheckCircle2 className="w-4 h-4 shrink-0" />
+                                    <span>Duyệt (Đã Chuyển Tiền)</span>
+                                  </button>
+
+                                  {onRejectWithdrawal && (
+                                    <button
+                                      type="button"
+                                      disabled={isProcessing}
+                                      onClick={() => {
+                                        setConfirmingWithdrawId(null);
+                                        setRejectWithdrawReason('');
+                                        setRejectingWithdrawId(req.id);
+                                      }}
+                                      className="light-pink-pill w-full sm:w-auto min-h-[44px] px-4 py-2.5 rounded-xl bg-rose-50 dark:bg-rose-100 hover:bg-rose-100 !text-[#9D174D] border border-rose-200 text-xs font-bold cursor-pointer transition"
+                                    >
+                                      Từ chối
+                                    </button>
+                                  )}
+                                </>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+
+                  {filteredWithdrawals.length > payoutVisibleLimit && (
+                    <div className="pt-2 flex justify-center">
+                      <button
+                        type="button"
+                        onClick={() => setPayoutVisibleLimit((prev) => prev + 20)}
+                        className="min-h-[44px] px-5 py-2.5 rounded-xl bg-pink-50 dark:bg-pink-100 hover:bg-pink-100 !text-[#9D174D] border border-pink-200 text-xs font-bold cursor-pointer transition"
+                      >
+                        Xem thêm 20 đơn ({filteredWithdrawals.length - payoutVisibleLimit} đơn còn lại)
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           )}
 
@@ -4375,10 +5028,14 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
             </div>
           )}
 
-          {/* 11. TAB LIVE CHAT HỖ TRỢ ĐỘC GIẢ (REALTIME FIRESTORE) */}
+          {/* 11. TAB LIVE CHAT HỖ TRỢ ĐỘC GIẢ (FIRESTORE) */}
           {activeTab === 'support_chat' && (
-            <div className="h-[calc(100dvh-7.5rem)] md:h-[700px] lg:h-[750px] bg-white dark:bg-slate-900 rounded-2xl border border-pink-200 dark:border-pink-900/60 overflow-hidden shadow-sm flex flex-col">
-              <AdminSupportChat currentUser={user} />
+            <div className="h-[calc(100dvh-10.5rem)] md:h-[700px] lg:h-[750px] bg-white dark:bg-slate-900 rounded-2xl border border-pink-200 dark:border-pink-900/60 overflow-hidden shadow-sm flex flex-col">
+              <AdminSupportChat
+                currentUser={user}
+                onMarkSessionRead={() => onSupportChatRead?.()}
+                onSessionsLoaded={(unreadCount) => onSupportChatsSynced?.(unreadCount)}
+              />
             </div>
           )}
 

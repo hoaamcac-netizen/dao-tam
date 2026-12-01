@@ -110,6 +110,7 @@ import {
   submitNovelSubmissionToFirestore,
   fetchNovelSubmissionsFromFirestore,
   updateNovelSubmissionStatusInFirestore,
+  deleteNovelSubmissionFromFirestore,
   submitApplicationToFirestore,
   fetchCreatorApplicationsFromFirestore,
   createWithdrawalRequestInFirestore,
@@ -191,6 +192,9 @@ import {
   makeChapterCacheTsKey,
   clearNovelsStorageCache,
   consumeReloadCacheReset,
+  clearAdminPendingCountsCache,
+  readFreshAdminPendingCountsCache,
+  writeAdminPendingCountsCache,
 } from './utils/safeStorage';
 import { 
   checkHasActiveBanNotice, 
@@ -343,8 +347,9 @@ function DaoTamApp() {
     submissions: number;
     withdrawals: number;
     reports: number;
+    chats: number;
     total: number;
-  }>({ topups: 0, submissions: 0, withdrawals: 0, reports: 0, total: 0 });
+  }>({ topups: 0, submissions: 0, withdrawals: 0, reports: 0, chats: 0, total: 0 });
   const adminLoadedTabsRef = useRef<Set<string>>(new Set());
   const hasLoadedUserTopUpsRef = useRef<string>('');
   const hasLoadedUserSubmissionsRef = useRef<string>('');
@@ -912,7 +917,53 @@ function DaoTamApp() {
   // ==========================================================================
   // PHÂN QUYỀN TRUY XUẤT DỮ LIỆU THEO NHU CẦU (LAZY LOAD THEO TỪNG TAB ADMIN)
   // ==========================================================================
-  // 1. Reset state khi đổi tài khoản / đăng xuất & chỉ đếm nhẹ số đơn chờ cho Admin (~1 read/collection, cache session 5 phút)
+  // Helper: Cập nhật tức thì số thông báo chưa duyệt trong state thanh Admin và XÓA NGAY cache (0 Reads Firestore)
+  const adjustAdminPendingCount = useCallback(
+    (category: 'topups' | 'submissions' | 'withdrawals' | 'reports' | 'chats', delta: number) => {
+      // Xóa sạch cache ở cả sessionStorage & localStorage để F5 trên điện thoại/PC luôn đọc đúng số mới
+      clearAdminPendingCountsCache(user?.id);
+      setAdminServerPendingCounts((prev) => {
+        const nextVal = Math.max(0, (prev[category] || 0) + delta);
+        const next = {
+          ...prev,
+          [category]: nextVal,
+        };
+        next.total =
+          (next.topups || 0) +
+          (next.submissions || 0) +
+          (next.withdrawals || 0) +
+          (next.reports || 0) +
+          (next.chats || 0);
+        return next;
+      });
+    },
+    [user?.id]
+  );
+
+  const syncAdminPendingCategoryExact = useCallback(
+    (category: 'topups' | 'submissions' | 'withdrawals' | 'reports' | 'chats', exactCount: number) => {
+      const safeCount = Math.max(0, Number(exactCount) || 0);
+      setAdminServerPendingCounts((prev) => {
+        const next = {
+          ...prev,
+          [category]: safeCount,
+        };
+        next.total =
+          (next.topups || 0) +
+          (next.submissions || 0) +
+          (next.withdrawals || 0) +
+          (next.reports || 0) +
+          (next.chats || 0);
+        if (user?.id) {
+          writeAdminPendingCountsCache(user.id, next);
+        }
+        return next;
+      });
+    },
+    [user?.id]
+  );
+
+  // 1. Reset state khi đổi tài khoản / đăng xuất & chỉ đếm nhẹ số đơn chờ cho Admin (~1 read/collection, cache ngắn tối đa 30 giây)
   useEffect(() => {
     if (isAuthLoading) return;
 
@@ -924,54 +975,46 @@ function DaoTamApp() {
     setNovelSubmissions([]);
     setWithdrawalRequests([]);
     setNovelReports([]);
-    setAdminServerPendingCounts({ topups: 0, submissions: 0, withdrawals: 0, reports: 0, total: 0 });
+    setAdminServerPendingCounts({ topups: 0, submissions: 0, withdrawals: 0, reports: 0, chats: 0, total: 0 });
 
     let isMounted = true;
     const currentUser = auth.currentUser;
     const isUserAdmin = (checkIsAdmin(user?.email) || user?.role === 'admin') && Boolean(currentUser);
 
     if (isUserAdmin && user?.id) {
-      const countCacheKey = `daotam_admin_pending_counts_v2_${user.id}`;
-      const cachedRaw = safeSessionGetItem(countCacheKey);
-      if (cachedRaw) {
-        try {
-          const parsed = JSON.parse(cachedRaw) as {
-            topups: number;
-            submissions: number;
-            withdrawals: number;
-            reports: number;
-            total: number;
-            ts: number;
-          };
-          if (parsed && typeof parsed.total === 'number' && Date.now() - parsed.ts < 5 * 60 * 1000) {
-            setAdminServerPendingCounts({
-              topups: parsed.topups || 0,
-              submissions: parsed.submissions || 0,
-              withdrawals: parsed.withdrawals || 0,
-              reports: parsed.reports || 0,
-              total: parsed.total || 0,
-            });
-            return () => {
-              isMounted = false;
-            };
-          }
-        } catch {
-          // fallback
-        }
+      const freshCached = readFreshAdminPendingCountsCache(user.id);
+      if (freshCached) {
+        setAdminServerPendingCounts({
+          topups: freshCached.topups,
+          submissions: freshCached.submissions,
+          withdrawals: freshCached.withdrawals,
+          reports: freshCached.reports,
+          chats: freshCached.chats,
+          total: freshCached.total,
+        });
+        return () => {
+          isMounted = false;
+        };
       }
 
       fetchAdminPendingCountsFromServer()
         .then((counts) => {
           if (isMounted) {
+            const topups = Math.max(0, counts.topUp || 0);
+            const submissions = Math.max(0, counts.submissions || 0);
+            const withdrawals = Math.max(0, counts.withdrawals || 0);
+            const reports = Math.max(0, counts.reports || 0);
+            const chats = Math.max(0, counts.chats || 0);
             const normalized = {
-              topups: counts.topUp || 0,
-              submissions: counts.submissions || 0,
-              withdrawals: counts.withdrawals || 0,
-              reports: counts.reports || 0,
-              total: counts.total || 0,
+              topups,
+              submissions,
+              withdrawals,
+              reports,
+              chats,
+              total: topups + submissions + withdrawals + reports + chats,
             };
             setAdminServerPendingCounts(normalized);
-            safeSessionSetItem(countCacheKey, JSON.stringify({ ...normalized, ts: Date.now() }));
+            writeAdminPendingCountsCache(user.id, normalized);
           }
         })
         .catch(() => {});
@@ -991,32 +1034,38 @@ function DaoTamApp() {
       if (tab === 'submissions') {
         adminLoadedTabsRef.current.add('submissions');
         fetchNovelSubmissionsFromFirestore()
-          .then((subs) => setNovelSubmissions(Array.isArray(subs) ? subs : []))
+          .then((subs) => {
+            const safeList = Array.isArray(subs) ? subs : [];
+            setNovelSubmissions(safeList);
+            syncAdminPendingCategoryExact(
+              'submissions',
+              safeList.filter((s) => s.status === 'pending').length
+            );
+          })
           .catch((err) => {
             adminLoadedTabsRef.current.delete('submissions');
             console.warn('Lỗi tải tab Kiểm Duyệt Tác Giả:', err);
           });
-      } else if (tab === 'payouts') {
-        adminLoadedTabsRef.current.add('payouts');
-        fetchWithdrawalRequestsFromFirestore()
-          .then((withdrawals) => setWithdrawalRequests(Array.isArray(withdrawals) ? withdrawals : []))
-          .catch((err) => {
-            adminLoadedTabsRef.current.delete('payouts');
-            console.warn('Lỗi tải tab Rút Lương:', err);
-          });
       } else if (tab === 'reports') {
         adminLoadedTabsRef.current.add('reports');
         fetchNovelReportsFromFirestore()
-          .then((reports) => setNovelReports(Array.isArray(reports) ? reports : []))
+          .then((reports) => {
+            const safeList = Array.isArray(reports) ? reports : [];
+            setNovelReports(safeList);
+            syncAdminPendingCategoryExact(
+              'reports',
+              safeList.filter((r) => r.status === 'pending').length
+            );
+          })
           .catch((err) => {
             adminLoadedTabsRef.current.delete('reports');
             console.warn('Lỗi tải tab Báo Cáo Vi Phạm:', err);
           });
       }
-      // Lưu ý: Tab 'requests' tự tải đúng 1 tháng trong AdminDashboardModal;
+      // Lưu ý: Tab 'requests' và 'payouts' tự tải đúng 1 tháng đang chọn trong AdminDashboardModal;
       // các tab 'comments', 'users', 'global_banner', 'support_chat' cũng tự lazy-load khi bấm mở tab.
     },
-    [isAuthLoading, user?.email]
+    [isAuthLoading, user?.email, syncAdminPendingCategoryExact]
   );
 
   // 3. Độc giả / Tác giả: chỉ tải lịch sử nạp/đơn đăng ký/rút xu khi THỰC SỰ mở modal tương ứng (0 Reads trên trang chủ)
@@ -1112,15 +1161,18 @@ function DaoTamApp() {
     }
   };
 
-  // Sync theme: Ban Đêm (Dark) và Ban Ngày (Light) lưu vĩnh viễn vào localStorage
+  // Sync theme: Ban Đêm (Dark) và Ban Ngày (Light) đồng bộ trên cả <html> lẫn <body> và lưu vào localStorage
   useEffect(() => {
-    if (theme === 'dark') {
-      document.documentElement.classList.add('dark');
-      document.documentElement.classList.remove('light');
-    } else {
-      document.documentElement.classList.add('light');
-      document.documentElement.classList.remove('dark');
+    const isDark = theme === 'dark';
+    document.documentElement.classList.toggle('dark', isDark);
+    document.documentElement.classList.toggle('light', !isDark);
+    if (document.body) {
+      document.body.classList.toggle('dark', isDark);
+      document.body.classList.toggle('light', !isDark);
     }
+    try {
+      window.localStorage.setItem('daotam_theme', theme);
+    } catch {}
     safeSetItem('daotam_theme', theme);
   }, [theme]);
 
@@ -1543,6 +1595,11 @@ function DaoTamApp() {
       const created = await createTopUpRequestInFirestore(reqData);
       if (created) {
         setTopUpRequests((prev) => [created, ...prev.filter((r) => r.id !== created.id)]);
+        if (checkIsAdmin(user?.email) || user?.role === 'admin') {
+          adjustAdminPendingCount('topups', 1);
+        } else {
+          clearAdminPendingCountsCache();
+        }
       }
 
       // Thông báo cho độc giả đã gửi yêu cầu nạp tiền
@@ -1625,6 +1682,9 @@ function DaoTamApp() {
           ...prev,
         ];
       });
+
+      // Trừ ngay 1 trên thanh quản trị & xóa sạch cache đếm thông báo (F5 không hiện số cũ)
+      adjustAdminPendingCount('topups', -1);
 
       // Nếu chính là tài khoản đang đăng nhập trên máy này
       if (user?.id === result.userId || user?.id === req.userId) {
@@ -1720,6 +1780,9 @@ function DaoTamApp() {
             ]
           : prev;
       });
+
+      // Trừ ngay 1 trên thanh quản trị & xóa sạch cache đếm thông báo (F5 không hiện số cũ)
+      adjustAdminPendingCount('topups', -1);
     } catch (err) {
       console.error('Lỗi từ chối nạp tiền trên Firestore:', err);
       throw err;
@@ -1727,16 +1790,24 @@ function DaoTamApp() {
   };
 
   const handleCancelTopUp = async (requestId: string) => {
+    const targetReq = topUpRequests.find((r) => r.id === requestId);
+    const wasPending = !targetReq || targetReq.status === 'pending';
     try {
       await updateTopUpRequestStatusInFirestore(requestId, 'cancelled');
       setTopUpRequests((prev) =>
         prev.map((r) => (r.id === requestId ? { ...r, status: 'cancelled' } : r))
       );
+      if (wasPending) {
+        adjustAdminPendingCount('topups', -1);
+      }
     } catch (err) {
       console.error('Lỗi hủy nạp tiền trên Firestore:', err);
       setTopUpRequests((prev) =>
         prev.map((r) => (r.id === requestId ? { ...r, status: 'cancelled' } : r))
       );
+      if (wasPending) {
+        adjustAdminPendingCount('topups', -1);
+      }
     }
   };
 
@@ -1817,6 +1888,7 @@ function DaoTamApp() {
 
         // Nếu tài khoản hiện tại là Admin, cập nhật thông báo ngay trong thanh Header
         if (user.role === 'admin' || checkIsAdmin(user.email)) {
+          adjustAdminPendingCount('withdrawals', 1);
           const adminNotice: UserNotification = {
             id: `admin-withdraw-notice-${created.id}-${Date.now()}`,
             title: '🔔 Yêu Cầu Rút Xu Mới Cần Duyệt',
@@ -1855,24 +1927,37 @@ function DaoTamApp() {
 
   const processingWithdrawalRef = useRef<Set<string>>(new Set());
 
-  // Admin approves withdrawal payout and records in Firestore (chống bấm đúp)
-  const handleApproveWithdrawal = async (requestId: string) => {
-    if (processingWithdrawalRef.current.has(requestId)) return;
-    const req = withdrawalRequests.find((r) => r.id === requestId);
-    if (!req || req.status !== 'pending') return;
+  // Admin approves withdrawal payout and records in Firestore (chống bấm đúp, hỗ trợ cả danh sách lọc theo tháng)
+  const handleApproveWithdrawal = async (
+    requestId: string,
+    requestOverride?: WithdrawalRequest
+  ): Promise<boolean> => {
+    if (processingWithdrawalRef.current.has(requestId)) return false;
+    const req = requestOverride || withdrawalRequests.find((r) => r.id === requestId);
+    if (!req || req.status !== 'pending') return false;
 
     processingWithdrawalRef.current.add(requestId);
     try {
       const now = Date.now();
       const sentNotif = await approveWithdrawalAndNotifyAuthor(requestId, req);
 
-      setWithdrawalRequests((prev) =>
-        prev.map((r) =>
-          r.id === requestId
-            ? { ...r, status: 'approved', approvedAt: now, processedAt: now }
-            : r
-        )
-      );
+      setWithdrawalRequests((prev) => {
+        const exists = prev.some((r) => r.id === requestId);
+        if (exists) {
+          return prev.map((r) =>
+            r.id === requestId
+              ? { ...r, status: 'approved', approvedAt: now, processedAt: now }
+              : r
+          );
+        }
+        return [
+          { ...req, status: 'approved', approvedAt: now, processedAt: now },
+          ...prev,
+        ];
+      });
+
+      // Trừ ngay 1 trên thanh quản trị & xóa sạch cache đếm thông báo
+      adjustAdminPendingCount('withdrawals', -1);
 
       if (req.authorId === user?.id || (user?.email && req.authorEmail?.toLowerCase() === user.email.toLowerCase())) {
         setUser((prev) => {
@@ -1893,6 +1978,7 @@ function DaoTamApp() {
         message: `Đã duyệt thành công lệnh rút ${req.amountXu.toLocaleString('vi-VN')} xu (${req.amountVnd.toLocaleString('vi-VN')} VNĐ) cho ${req.authorName}. Thông báo đã được gửi tới người rút!`,
       });
       setTimeout(() => setGlobalBanner(null), 5000);
+      return true;
     } catch (err) {
       console.error('Lỗi duyệt rút tiền:', err);
       setGlobalBanner({
@@ -1901,28 +1987,43 @@ function DaoTamApp() {
         message: 'Không thể duyệt yêu cầu rút tiền do lỗi kết nối. Vui lòng thử lại!',
       });
       setTimeout(() => setGlobalBanner(null), 5000);
+      return false;
     } finally {
       processingWithdrawalRef.current.delete(requestId);
     }
   };
 
-  // Admin rejects withdrawal payout and refunds Xu in Firestore using increment() (chống bấm đúp)
-  const handleRejectWithdrawal = async (requestId: string, reason?: string) => {
-    if (processingWithdrawalRef.current.has(requestId)) return;
-    const req = withdrawalRequests.find((r) => r.id === requestId);
-    if (!req || req.status !== 'pending') return;
+  // Admin rejects withdrawal payout and refunds Xu in Firestore using increment() (chống bấm đúp, hỗ trợ cả danh sách lọc theo tháng)
+  const handleRejectWithdrawal = async (
+    requestId: string,
+    reason?: string,
+    requestOverride?: WithdrawalRequest
+  ): Promise<boolean> => {
+    if (processingWithdrawalRef.current.has(requestId)) return false;
+    const req = requestOverride || withdrawalRequests.find((r) => r.id === requestId);
+    if (!req || req.status !== 'pending') return false;
 
     processingWithdrawalRef.current.add(requestId);
     try {
       const now = Date.now();
       await updateWithdrawalRequestStatusInFirestore(requestId, 'rejected', reason);
-      setWithdrawalRequests((prev) =>
-        prev.map((r) =>
-          r.id === requestId
-            ? { ...r, status: 'rejected', rejectionReason: reason || '', processedAt: now }
-            : r
-        )
-      );
+      setWithdrawalRequests((prev) => {
+        const exists = prev.some((r) => r.id === requestId);
+        if (exists) {
+          return prev.map((r) =>
+            r.id === requestId
+              ? { ...r, status: 'rejected', rejectionReason: reason || '', processedAt: now }
+              : r
+          );
+        }
+        return [
+          { ...req, status: 'rejected', rejectionReason: reason || '', processedAt: now },
+          ...prev,
+        ];
+      });
+
+      // Trừ ngay 1 trên thanh quản trị & xóa sạch cache đếm thông báo
+      adjustAdminPendingCount('withdrawals', -1);
 
       const refundNotif: UserNotification = {
         id: `notif-reject-withdraw-${requestId}-${Date.now()}`,
@@ -1952,8 +2053,10 @@ function DaoTamApp() {
         });
         refreshUserData().catch(() => {});
       }
+      return true;
     } catch (err) {
       console.error('Lỗi từ chối rút tiền:', err);
+      return false;
     } finally {
       processingWithdrawalRef.current.delete(requestId);
     }
@@ -2260,6 +2363,11 @@ function DaoTamApp() {
 
       if (createdSub) {
         setNovelSubmissions((prev) => [createdSub, ...prev.filter((s) => s.id !== createdSub.id)]);
+        if (checkIsAdmin(user?.email) || user?.role === 'admin') {
+          adjustAdminPendingCount('submissions', 1);
+        } else {
+          clearAdminPendingCountsCache();
+        }
       }
 
       // Thông báo chúc mừng gửi bản thảo thành công vào hòm thư
@@ -2385,6 +2493,8 @@ function DaoTamApp() {
       setNovelSubmissions((prev) =>
         prev.map((s) => (s.id === submissionId ? { ...s, status: 'approved' } : s))
       );
+      // Trừ ngay 1 trên thanh quản trị & xóa sạch cache đếm thông báo (cả duyệt truyện & duyệt tác giả)
+      adjustAdminPendingCount('submissions', -1);
 
       const slug = sub.title
         .toLowerCase()
@@ -2575,6 +2685,8 @@ function DaoTamApp() {
       setNovelSubmissions((prev) =>
         prev.map((s) => (s.id === submissionId ? { ...s, status: 'rejected', rejectionReason: reason } : s))
       );
+      // Trừ ngay 1 trên thanh quản trị & xóa sạch cache đếm thông báo (cả từ chối truyện & đơn tác giả)
+      adjustAdminPendingCount('submissions', -1);
 
       // Nếu tài khoản hiện tại chính là người bị từ chối, cập nhật thông báo và giữ nguyên quyền reader
       const isCurrentUser =
@@ -2603,6 +2715,20 @@ function DaoTamApp() {
     } catch (err) {
       console.error('Lỗi từ chối bản thảo:', err);
     }
+  };
+
+  const handleHideNovelSubmission = async (submissionId: string) => {
+    await updateNovelSubmissionStatusInFirestore(submissionId, 'hidden', 'BQT đã ẩn khỏi hàng đợi');
+    setNovelSubmissions((prev) =>
+      prev.map((s) => (s.id === submissionId ? { ...s, status: 'hidden' as any } : s))
+    );
+    adjustAdminPendingCount('submissions', -1);
+  };
+
+  const handleDeleteNovelSubmission = async (submissionId: string) => {
+    await deleteNovelSubmissionFromFirestore(submissionId);
+    setNovelSubmissions((prev) => prev.filter((s) => s.id !== submissionId));
+    adjustAdminPendingCount('submissions', -1);
   };
 
   // Chống bấm đúp khi ẩn/hiện truyện (1 lần bấm = đúng 1 updateDoc, 0 lượt đọc tải lại)
@@ -4098,6 +4224,9 @@ function DaoTamApp() {
             : r
         )
       );
+      if (report.status === 'pending') {
+        adjustAdminPendingCount('reports', -1);
+      }
 
       if (action === 'hide_novel') {
         handleToggleHideNovel(novelId);
@@ -4494,19 +4623,21 @@ function DaoTamApp() {
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
-  const pendingTopUpCount = (topUpRequests || []).filter((r) => r.status === 'pending')?.length || 0;
   const pendingSubmissionsCount = adminLoadedTabsRef.current.has('submissions')
     ? (novelSubmissions || []).filter((s) => s.status === 'pending')?.length || 0
     : adminServerPendingCounts.submissions;
   const pendingReportsCount = adminLoadedTabsRef.current.has('reports')
     ? (novelReports || []).filter((r) => r.status === 'pending')?.length || 0
     : adminServerPendingCounts.reports;
-  const pendingWithdrawalCount = adminLoadedTabsRef.current.has('payouts')
-    ? (withdrawalRequests || []).filter((w) => w.status === 'pending')?.length || 0
-    : adminServerPendingCounts.withdrawals;
-  const effectiveTopUpPendingCount = pendingTopUpCount > 0 ? pendingTopUpCount : adminServerPendingCounts.topups;
+  const pendingWithdrawalCount = Math.max(0, adminServerPendingCounts.withdrawals || 0);
+  const effectiveTopUpPendingCount = Math.max(0, adminServerPendingCounts.topups || 0);
+  const pendingChatsCount = Math.max(0, adminServerPendingCounts.chats || 0);
   const totalPendingAdminCount =
-    effectiveTopUpPendingCount + pendingSubmissionsCount + pendingReportsCount + pendingWithdrawalCount;
+    effectiveTopUpPendingCount +
+    pendingSubmissionsCount +
+    pendingReportsCount +
+    pendingWithdrawalCount +
+    pendingChatsCount;
 
   // Người đăng truyện: Tác giả, Editor, Admin, hoặc đã có truyện sáng tác/đăng tải
   const isStoryPublisher = Boolean(
@@ -5426,6 +5557,8 @@ function DaoTamApp() {
         novelSubmissions={novelSubmissions}
         onApproveNovelSubmission={handleApproveNovelSubmission}
         onRejectNovelSubmission={handleRejectNovelSubmission}
+        onHideNovelSubmission={handleHideNovelSubmission}
+        onDeleteNovelSubmission={handleDeleteNovelSubmission}
         onToggleHideNovel={handleToggleHideNovel}
         togglingHideNovelIds={togglingHideNovelIds}
         onDeleteNovel={handleDeleteNovel}
@@ -5456,6 +5589,8 @@ function DaoTamApp() {
         onUpdateNovelYoutubeSettings={handleUpdateNovelYoutubeSettings}
         onTabChange={handleAdminTabLazyLoad}
         serverPendingCounts={adminServerPendingCounts}
+        onSupportChatRead={() => adjustAdminPendingCount('chats', -1)}
+        onSupportChatsSynced={(unreadCount) => syncAdminPendingCategoryExact('chats', unreadCount)}
       />
 
       {/* Edit Novel & Chapters (Page View is primary in-web flow) */}

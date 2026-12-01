@@ -24,6 +24,8 @@ export const TOP10_DAILY_HOT_TTL_MS = 15 * 60 * 1000; // 15 phút
 export const MAX_CACHED_CHAPTER_KEYS = 60;
 export const CHAPTER_CACHE_PREFIX = 'chapter_full_v4_';
 export const CHAPTER_CACHE_TS_PREFIX = 'chapter_full_ts_v4_';
+export const ADMIN_PENDING_COUNTS_CACHE_PREFIX = 'daotam_admin_pending_counts_v3_';
+export const ADMIN_PENDING_COUNTS_TTL_MS = 30 * 1000; // Tối đa 30 giây, luôn xóa ngay khi Admin duyệt/từ chối
 
 export function makeChapterCacheKey(novelId: string, chapKey: string | number): string {
   return `${CHAPTER_CACHE_PREFIX}${novelId}_${chapKey}`;
@@ -956,3 +958,116 @@ export function isGenresCacheFresh(ttlMs: number = NOVELS_CACHE_TTL_MS): boolean
 export function markGenresCacheFresh(): void {
   safeSetItem(GENRES_CACHE_TS_KEY, String(Date.now()));
 }
+
+export interface AdminPendingCountsCacheData {
+  topups: number;
+  submissions: number;
+  withdrawals: number;
+  reports: number;
+  chats: number;
+  total: number;
+  ts: number;
+}
+
+/**
+ * Xóa sạch cache số đếm thông báo chưa duyệt trên thanh quản trị (Admin)
+ * ở cả sessionStorage lẫn localStorage để F5 trên điện thoại/máy tính không bao giờ đọc lại số cũ.
+ */
+export function clearAdminPendingCountsCache(userId?: string): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if (userId) {
+      const exactKey = `${ADMIN_PENDING_COUNTS_CACHE_PREFIX}${userId}`;
+      safeSessionRemoveItem(exactKey);
+      safeRemoveItem(exactKey);
+    }
+
+    const sessionKeysToRemove: string[] = [];
+    for (let i = 0; i < (window.sessionStorage?.length || 0); i++) {
+      const k = window.sessionStorage.key(i);
+      if (k && k.startsWith('daotam_admin_pending_counts_')) {
+        sessionKeysToRemove.push(k);
+      }
+    }
+    sessionKeysToRemove.forEach((k) => safeSessionRemoveItem(k));
+
+    const localKeysToRemove: string[] = [];
+    for (let i = 0; i < (window.localStorage?.length || 0); i++) {
+      const k = window.localStorage.key(i);
+      if (k && k.startsWith('daotam_admin_pending_counts_')) {
+        localKeysToRemove.push(k);
+      }
+    }
+    localKeysToRemove.forEach((k) => safeRemoveItem(k));
+  } catch {}
+}
+
+/**
+ * Chỉ đọc cache số đếm thông báo Admin nếu còn trong hạn ngắn tối đa 30 giây.
+ * Nếu quá hạn hoặc lỗi dữ liệu thì tự xóa ngay.
+ */
+export function readFreshAdminPendingCountsCache(
+  userId: string,
+  ttlMs: number = ADMIN_PENDING_COUNTS_TTL_MS
+): AdminPendingCountsCacheData | null {
+  if (!userId || typeof window === 'undefined') return null;
+  const key = `${ADMIN_PENDING_COUNTS_CACHE_PREFIX}${userId}`;
+  try {
+    const raw = safeSessionGetItem(key);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<AdminPendingCountsCacheData>;
+    const ts = Number(parsed?.ts);
+    if (
+      !parsed ||
+      typeof parsed.total !== 'number' ||
+      !Number.isFinite(ts) ||
+      Date.now() - ts >= ttlMs
+    ) {
+      safeSessionRemoveItem(key);
+      return null;
+    }
+    const topups = Math.max(0, Number(parsed.topups) || 0);
+    const submissions = Math.max(0, Number(parsed.submissions) || 0);
+    const withdrawals = Math.max(0, Number(parsed.withdrawals) || 0);
+    const reports = Math.max(0, Number(parsed.reports) || 0);
+    const chats = Math.max(0, Number(parsed.chats) || 0);
+    return {
+      topups,
+      submissions,
+      withdrawals,
+      reports,
+      chats,
+      total: topups + submissions + withdrawals + reports + chats,
+      ts,
+    };
+  } catch {
+    safeSessionRemoveItem(key);
+    return null;
+  }
+}
+
+export function writeAdminPendingCountsCache(
+  userId: string,
+  counts: Omit<AdminPendingCountsCacheData, 'ts'>
+): void {
+  if (!userId || typeof window === 'undefined') return;
+  const key = `${ADMIN_PENDING_COUNTS_CACHE_PREFIX}${userId}`;
+  const topups = Math.max(0, Number(counts.topups) || 0);
+  const submissions = Math.max(0, Number(counts.submissions) || 0);
+  const withdrawals = Math.max(0, Number(counts.withdrawals) || 0);
+  const reports = Math.max(0, Number(counts.reports) || 0);
+  const chats = Math.max(0, Number(counts.chats) || 0);
+  const payload: AdminPendingCountsCacheData = {
+    topups,
+    submissions,
+    withdrawals,
+    reports,
+    chats,
+    total: topups + submissions + withdrawals + reports + chats,
+    ts: Date.now(),
+  };
+  safeSessionSetItem(key, JSON.stringify(payload));
+  // Đảm bảo không bao giờ tồn đọng bản sao dài hạn trong localStorage
+  safeRemoveItem(key);
+}
+

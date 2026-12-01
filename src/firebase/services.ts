@@ -19,6 +19,8 @@ import {
   startAt,
   startAfter,
   getCountFromServer,
+  getAggregateFromServer,
+  sum,
   serverTimestamp,
   deleteField,
   type QueryDocumentSnapshot,
@@ -6118,7 +6120,7 @@ export async function fetchAdminPendingCountsFromServer(): Promise<{
       getCountFromServer(query(collection(db, 'novel_reports'), where('status', '==', 'pending')))
         .then((r) => r.data().count)
         .catch(() => 0),
-      getCountFromServer(query(collection(db, 'support_chats'), where('unreadCount', '>', 0)))
+      getCountFromServer(query(collection(db, 'support_chats'), where('hasUnreadAdmin', '==', true)))
         .then((r) => r.data().count)
         .catch(() => 0),
     ]);
@@ -6855,6 +6857,23 @@ export async function rejectNovelSubmissionAndNotify(
       notifications: [notifPayload, ...existingNotifs],
     }, { merge: true }).catch(() => {});
   }
+
+  // Đồng bộ từ chối đơn creator_applications tương ứng nếu đang ở trạng thái pending
+  try {
+    if (userId && userId !== 'guest') {
+      const appsCol = collection(db, 'creator_applications');
+      const snapApps = await getDocs(query(appsCol, where('userId', '==', userId)));
+      for (const d of snapApps.docs) {
+        if (d.data().status === 'pending') {
+          await updateDoc(doc(db, 'creator_applications', d.id), {
+            status: 'rejected',
+            rejectionReason: reason || '',
+            reviewedAt: Date.now(),
+          }).catch(() => {});
+        }
+      }
+    }
+  } catch {}
 }
 
 /* ==========================================================================
@@ -6996,6 +7015,109 @@ export async function fetchWithdrawalRequestsFromFirestore(filterAuthorId?: stri
   } catch (error) {
     console.warn('Lỗi tải withdrawal_requests:', error);
     return [];
+  }
+}
+
+/**
+ * PHÍA ADMIN: Truy vấn các đơn rút lương nhuận bút nằm trong đúng khoảng thời gian của Tháng đang chọn (YYYY-MM),
+ * sắp xếp mới nhất lên đầu. KHÔNG tải toàn bộ collection.
+ */
+export async function fetchWithdrawalRequestsByMonthFromFirestore(
+  yearMonth: string
+): Promise<WithdrawalRequest[]> {
+  const path = 'withdrawal_requests';
+  const { startMs, endMs } = getVietnamMonthRangeMs(yearMonth);
+  try {
+    const colRef = collection(db, path);
+    const q = query(
+      colRef,
+      where('createdAt', '>=', startMs),
+      where('createdAt', '<', endMs),
+      orderBy('createdAt', 'desc'),
+      limit(500)
+    );
+    const snap = await getDocs(q);
+    const list: WithdrawalRequest[] = (snap?.docs || []).map((d) => ({
+      ...(d.data() as WithdrawalRequest),
+      id: d.id,
+    }));
+    list.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+    return list;
+  } catch (error) {
+    console.warn(`Lỗi tải withdrawal_requests tháng ${yearMonth}:`, error);
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+/**
+ * PHÍA ADMIN: Tìm toàn bộ lịch sử rút lương của 1 Gmail tác giả trên Firebase (không giới hạn tháng).
+ * Không dùng orderBy kèm where authorEmail để tránh yêu cầu Composite Index.
+ */
+export async function fetchWithdrawalRequestsByGmailFromFirestore(
+  emailQuery: string
+): Promise<WithdrawalRequest[]> {
+  const path = 'withdrawal_requests';
+  const raw = (emailQuery || '').trim();
+  const lower = raw.toLowerCase();
+  if (!lower) return [];
+
+  try {
+    const colRef = collection(db, path);
+    const mergedById = new Map<string, WithdrawalRequest>();
+
+    if (lower.includes('@')) {
+      const queries = [query(colRef, where('authorEmail', '==', lower), limit(200))];
+      if (raw !== lower) {
+        queries.push(query(colRef, where('authorEmail', '==', raw), limit(200)));
+      }
+      const snaps = await Promise.all(queries.map((q) => getDocs(q)));
+      snaps.forEach((snap) => {
+        (snap?.docs || []).forEach((d) => {
+          mergedById.set(d.id, { ...(d.data() as WithdrawalRequest), id: d.id });
+        });
+      });
+    } else {
+      const q = query(
+        colRef,
+        where('authorEmail', '>=', lower),
+        where('authorEmail', '<=', `${lower}\uf8ff`),
+        limit(200)
+      );
+      const snap = await getDocs(q);
+      (snap?.docs || []).forEach((d) => {
+        mergedById.set(d.id, { ...(d.data() as WithdrawalRequest), id: d.id });
+      });
+    }
+
+    return Array.from(mergedById.values()).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+  } catch (error) {
+    console.warn(`Lỗi tìm kiếm lịch sử rút lương theo Gmail "${raw}":`, error);
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+/**
+ * PHÍA ADMIN: Tính tổng chi trả nhuận bút tích lũy (toàn thời gian) bằng Aggregate Server Query
+ * (chỉ tốn 1 lệnh đọc tổng hợp, không đọc hàng trăm document).
+ */
+export async function fetchTotalApprovedWithdrawalsStatsFromFirestore(): Promise<{
+  totalVnd: number;
+  totalXu: number;
+}> {
+  try {
+    const q = query(collection(db, 'withdrawal_requests'), where('status', '==', 'approved'));
+    const snap = await getAggregateFromServer(q, {
+      totalVnd: sum('amountVnd'),
+      totalXu: sum('amountXu'),
+    });
+    const data = snap.data();
+    return {
+      totalVnd: Math.max(0, Number(data.totalVnd) || 0),
+      totalXu: Math.max(0, Number(data.totalXu) || 0),
+    };
+  } catch (error) {
+    console.warn('Lỗi tổng hợp tổng chi trả nhuận bút tích lũy:', error);
+    return { totalVnd: 0, totalXu: 0 };
   }
 }
 

@@ -32,6 +32,7 @@ export interface AdminPendingNovelsListProps {
   currentUser: UserProfile;
   onApproveSubmission?: (submissionId: string) => Promise<void> | void;
   onRejectSubmission?: (submissionId: string, reason?: string) => Promise<void> | void;
+  onHideSubmission?: (submissionId: string) => Promise<void> | void;
   onDeleteSubmission?: (submissionId: string) => Promise<void> | void;
 }
 
@@ -51,6 +52,7 @@ export const AdminPendingNovelsList: React.FC<AdminPendingNovelsListProps> = ({
   currentUser,
   onApproveSubmission,
   onRejectSubmission,
+  onHideSubmission,
   onDeleteSubmission,
 }) => {
   const [pendingNovels, setPendingNovels] = useState<NovelSubmission[]>([]);
@@ -172,7 +174,11 @@ export const AdminPendingNovelsList: React.FC<AdminPendingNovelsListProps> = ({
     setPendingNovels((prev) => (prev || []).filter((item) => item.id !== subId));
 
     try {
-      await updateNovelSubmissionStatusInFirestore(subId, 'hidden', 'BQT đã ẩn khỏi hàng đợi');
+      if (onHideSubmission) {
+        await onHideSubmission(subId);
+      } else {
+        await updateNovelSubmissionStatusInFirestore(subId, 'hidden', 'BQT đã ẩn khỏi hàng đợi');
+      }
     } catch (err: any) {
       console.error('Lỗi khi ẩn truyện:', err);
       setErrorMessage(`Lỗi ẩn tác phẩm: ${err?.message || 'Không thể cập nhật trạng thái.'}`);

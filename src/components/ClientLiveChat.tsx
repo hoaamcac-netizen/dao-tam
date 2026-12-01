@@ -9,16 +9,14 @@ import {
   orderBy,
   limit,
   startAfter,
-  onSnapshot,
   updateDoc,
   writeBatch,
   increment,
   type QueryDocumentSnapshot,
   type DocumentData,
 } from 'firebase/firestore';
-import { ref, uploadBytes, getDownloadURL } from 'firebase/storage';
 import { onAuthStateChanged, User } from 'firebase/auth';
-import { db, auth, storage, checkIsAdmin } from '../firebase/config';
+import { db, auth, checkIsAdmin } from '../firebase/config';
 import {
   MessageSquare,
   X,
@@ -31,6 +29,7 @@ import {
   ChevronUp,
   ZoomIn,
   ZoomOut,
+  RefreshCw,
 } from 'lucide-react';
 import { UserProfile } from '../types';
 import {
@@ -136,14 +135,6 @@ export const ClientLiveChat: React.FC<ClientLiveChatProps> = ({
   useEffect(() => {
     pendingImageRef.current = pendingImage;
   }, [pendingImage]);
-
-  useEffect(() => {
-    return () => {
-      if (pendingImageRef.current?.previewUrl) {
-        URL.revokeObjectURL(pendingImageRef.current.previewUrl);
-      }
-    };
-  }, []);
 
   useEffect(() => {
     if (openSignal > 0) {
@@ -283,14 +274,41 @@ export const ClientLiveChat: React.FC<ClientLiveChatProps> = ({
     clearUnreadAdminCountIfNeeded,
   ]);
 
-  // 3. TỐI ƯU LƯỢT ĐỌC: Chỉ mở onSnapshot cho 25 tin nhắn gần nhất khi isOpen === true
+  // 3. TỐI ƯU LƯỢT ĐỌC: Chỉ dùng getDocs 1 lần khi mở hộp chat hoặc bấm Làm mới (TUYỆT ĐỐI KHÔNG dùng onSnapshot chạy ngầm)
+  const loadLatestMessagesOnce = useCallback(async () => {
+    if (!isMounted || !loggedInUid || isAdminUser) return;
+    setIsLoadingMessages(true);
+    setUploadError(null);
+    try {
+      const messagesQuery = query(
+        collection(db, 'support_chats', loggedInUid, 'messages'),
+        orderBy('createdAt', 'desc'),
+        limit(CHAT_PAGE_SIZE)
+      );
+      const snapshot = await getDocs(messagesQuery);
+      const docs = snapshot?.docs || [];
+      oldestRealtimeDocRef.current = docs.length > 0 ? docs[docs.length - 1] : null;
+      const fetched = docs.map(mapSnapshotDocToMessage).reverse();
+
+      if (!hasLoadedOlderOnceRef.current) {
+        setHasMoreOlder(docs.length >= CHAT_PAGE_SIZE);
+      }
+      realtimeMessagesRef.current = fetched;
+      setRealtimeMessages(fetched);
+    } catch (error) {
+      console.warn('[ClientLiveChat] Lỗi tải tin nhắn:', error);
+      setUploadError(formatLiveChatSendError(error));
+    } finally {
+      setIsLoadingMessages(false);
+    }
+  }, [isMounted, loggedInUid, isAdminUser]);
+
   useEffect(() => {
     if (!isMounted || !isOpen || !loggedInUid || isAdminUser) {
       setIsLoadingMessages(false);
       return;
     }
 
-    setIsLoadingMessages(true);
     setOlderMessages([]);
     setHasMoreOlder(false);
     setHasLoadedOlderOnce(false);
@@ -301,51 +319,8 @@ export const ClientLiveChat: React.FC<ClientLiveChatProps> = ({
     prevLastMsgIdRef.current = null;
     shouldScrollToBottomOnOpenRef.current = true;
 
-    const messagesQuery = query(
-      collection(db, 'support_chats', loggedInUid, 'messages'),
-      orderBy('createdAt', 'desc'),
-      limit(CHAT_PAGE_SIZE)
-    );
-
-    const unsubscribe = onSnapshot(
-      messagesQuery,
-      (snapshot) => {
-        const docs = snapshot?.docs || [];
-        oldestRealtimeDocRef.current = docs.length > 0 ? docs[docs.length - 1] : null;
-        const fetched = docs.map(mapSnapshotDocToMessage).reverse();
-
-        // Nếu đã tải thêm tin nhắn cũ và có tin nhắn mới đẩy cửa sổ 25 tin tiến lên,
-        // giữ lại các tin cũ vừa trượt khỏi cửa sổ realtime để không bị mất mạch hội thoại.
-        if (hasLoadedOlderOnceRef.current && fetched.length > 0) {
-          const oldestRealtimeTs = fetched[0].createdAt;
-          const fetchedIds = new Set(fetched.map((m) => m.id));
-          const spilledMessages = realtimeMessagesRef.current.filter(
-            (m) => !fetchedIds.has(m.id) && m.createdAt <= oldestRealtimeTs
-          );
-          if (spilledMessages.length > 0) {
-            setOlderMessages((prevOlder) => {
-              const existingIds = new Set(prevOlder.map((m) => m.id));
-              const additions = spilledMessages.filter((m) => !existingIds.has(m.id));
-              if (additions.length === 0) return prevOlder;
-              return [...prevOlder, ...additions].sort((a, b) => a.createdAt - b.createdAt);
-            });
-          }
-        } else {
-          setHasMoreOlder(docs.length >= CHAT_PAGE_SIZE);
-        }
-
-        realtimeMessagesRef.current = fetched;
-        setRealtimeMessages(fetched);
-        setIsLoadingMessages(false);
-      },
-      (error) => {
-        console.warn('[ClientLiveChat] Lỗi lắng nghe tin nhắn:', error);
-        setIsLoadingMessages(false);
-      }
-    );
-
-    return () => unsubscribe();
-  }, [isMounted, isOpen, loggedInUid, isAdminUser]);
+    void loadLatestMessagesOnce();
+  }, [isMounted, isOpen, loggedInUid, isAdminUser, loadLatestMessagesOnce]);
 
   // Hợp nhất olderMessages + realtimeMessages (chống trùng ID, giữ nguyên lịch sử cũ)
   const messages = useMemo(() => {
@@ -370,9 +345,6 @@ export const ClientLiveChat: React.FC<ClientLiveChatProps> = ({
       setUnreadAdminCount(0);
       setUploadError(null);
       resettingUnreadRef.current = false;
-      if (pendingImageRef.current?.previewUrl) {
-        URL.revokeObjectURL(pendingImageRef.current.previewUrl);
-      }
       setPendingImage(null);
     }
   }, [loggedInUid]);
@@ -485,13 +457,10 @@ export const ClientLiveChat: React.FC<ClientLiveChatProps> = ({
 
   const handleClearPendingImage = () => {
     if (isSending || isCompressingImage) return;
-    if (pendingImage?.previewUrl) {
-      URL.revokeObjectURL(pendingImage.previewUrl);
-    }
     setPendingImage(null);
   };
 
-  // Tự động nén ảnh ngay trên trình duyệt (Android & iPhone) trước khi gửi
+  // Tự động nén ảnh sang Base64 JPEG (< 200KB) bằng HTML5 Canvas ngay trên trình duyệt
   const handleImageSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
@@ -514,18 +483,12 @@ export const ClientLiveChat: React.FC<ClientLiveChatProps> = ({
       const compressed = await withChatTimeout(
         compressChatImage(file),
         CHAT_IMAGE_TIMEOUT_MS,
-        'Quá thời gian nén ảnh (10 giây). Vui lòng thử chọn ảnh nhỏ hơn.'
+        'Quá thời gian nén ảnh (12 giây). Vui lòng thử chọn ảnh nhỏ hơn.'
       );
-      const previewUrl = URL.createObjectURL(compressed.blob);
 
-      setPendingImage((prev) => {
-        if (prev?.previewUrl) {
-          URL.revokeObjectURL(prev.previewUrl);
-        }
-        return {
-          ...compressed,
-          previewUrl,
-        };
+      setPendingImage({
+        ...compressed,
+        previewUrl: compressed.dataUrl,
       });
 
       setTimeout(() => {
@@ -540,7 +503,7 @@ export const ClientLiveChat: React.FC<ClientLiveChatProps> = ({
     }
   };
 
-  // Chỉ upload bản nén nhẹ (<120KB) + writeBatch 1 lần khi bấm Gửi, có timeout tối đa 10 giây
+  // Lưu trực tiếp ảnh Base64 đã nén vào Firestore (KHÔNG dùng Firebase Storage) + cập nhật hasUnreadAdmin: true trong cùng 1 batch
   const handleSendMessage = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     const text = inputText.trim();
@@ -561,32 +524,21 @@ export const ClientLiveChat: React.FC<ClientLiveChatProps> = ({
     setIsSending(true);
     setUploadError(null);
     const now = Date.now();
+    let createdMsgId = `usr-${now}`;
+    const base64ImageUrl = imageToSend?.dataUrl || undefined;
 
     try {
       await withChatTimeout(
         (async () => {
-          let uploadedImageUrl: string | undefined;
-
-          if (imageToSend) {
-            const storageRef = ref(
-              storage,
-              `support_chat_images/${loggedInUid}/${now}_${imageToSend.fileName}`
-            );
-            await uploadBytes(storageRef, imageToSend.blob, {
-              contentType: 'image/jpeg',
-              cacheControl: 'public, max-age=31536000',
-            });
-            uploadedImageUrl = await getDownloadURL(storageRef);
-          }
-
           const batch = writeBatch(db);
           const chatDocRef = doc(db, 'support_chats', loggedInUid);
           const newMsgRef = doc(collection(db, 'support_chats', loggedInUid, 'messages'));
+          createdMsgId = newMsgRef.id;
 
           batch.set(newMsgRef, {
             uid: loggedInUid,
             text,
-            ...(uploadedImageUrl ? { imageUrl: uploadedImageUrl } : {}),
+            ...(base64ImageUrl ? { imageUrl: base64ImageUrl } : {}),
             createdAt: now,
             senderType: 'user',
             senderName: userDisplayName,
@@ -599,6 +551,7 @@ export const ClientLiveChat: React.FC<ClientLiveChatProps> = ({
               lastMessageTime: now,
               userName: userDisplayName,
               userEmail,
+              hasUnreadAdmin: true,
               unreadCount: increment(1),
               ...(userAvatar ? { userAvatar } : {}),
             },
@@ -608,12 +561,25 @@ export const ClientLiveChat: React.FC<ClientLiveChatProps> = ({
           await batch.commit();
         })(),
         CHAT_IMAGE_TIMEOUT_MS,
-        'Quá thời gian gửi tin nhắn (10 giây). Vui lòng kiểm tra kết nối mạng và thử gửi lại.'
+        'Quá thời gian gửi tin nhắn (12 giây). Vui lòng kiểm tra kết nối mạng và thử gửi lại.'
       );
 
-      if (imageToSend?.previewUrl) {
-        URL.revokeObjectURL(imageToSend.previewUrl);
-      }
+      // Cập nhật lạc quan ngay vào danh sách tin nhắn đang hiển thị (0 lượt đọc Firestore)
+      const appendedMsg: LiveChatMessage = {
+        id: createdMsgId,
+        text,
+        ...(base64ImageUrl ? { imageUrl: base64ImageUrl } : {}),
+        createdAt: now,
+        senderType: 'user',
+        senderName: userDisplayName,
+        uid: loggedInUid,
+      };
+      setRealtimeMessages((prev) => {
+        const next = [...prev, appendedMsg];
+        realtimeMessagesRef.current = next;
+        return next;
+      });
+
       setPendingImage(null);
       setInputText('');
 
@@ -692,14 +658,28 @@ export const ClientLiveChat: React.FC<ClientLiveChatProps> = ({
               </div>
             </div>
 
-            <button
-              type="button"
-              onClick={() => setIsOpen(false)}
-              aria-label="Đóng khung chat"
-              className="min-w-[44px] min-h-[44px] -mr-1.5 rounded-xl bg-white/20 hover:bg-white/30 active:scale-95 text-white flex items-center justify-center transition cursor-pointer shrink-0"
-            >
-              <X className="w-5 h-5" />
-            </button>
+            <div className="flex items-center gap-1 shrink-0">
+              {isLoggedIn && (
+                <button
+                  type="button"
+                  onClick={() => void loadLatestMessagesOnce()}
+                  disabled={isLoadingMessages}
+                  aria-label="Làm mới tin nhắn"
+                  title="Tải tin nhắn mới nhất"
+                  className="min-w-[40px] min-h-[40px] rounded-xl bg-white/15 hover:bg-white/25 active:scale-95 text-white flex items-center justify-center transition cursor-pointer disabled:opacity-60"
+                >
+                  <RefreshCw className={`w-4 h-4 ${isLoadingMessages ? 'animate-spin' : ''}`} />
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setIsOpen(false)}
+                aria-label="Đóng khung chat"
+                className="min-w-[44px] min-h-[44px] -mr-1.5 rounded-xl bg-white/20 hover:bg-white/30 active:scale-95 text-white flex items-center justify-center transition cursor-pointer shrink-0"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
           </div>
 
           {!isLoggedIn ? (
