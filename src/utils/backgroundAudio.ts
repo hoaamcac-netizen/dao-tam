@@ -51,6 +51,14 @@ class BackgroundAudioManager {
         this.audioCtx.resume().catch(() => {});
       }
 
+      if (!this.audioCtx.onstatechange) {
+        this.audioCtx.onstatechange = () => {
+          if (this.isSessionActive && this.audioCtx && this.audioCtx.state === 'suspended') {
+            this.audioCtx.resume().catch(() => {});
+          }
+        };
+      }
+
       if (startKeepAliveLoop && !this.keepAliveSource) {
         const sampleRate = this.audioCtx.sampleRate || 22050;
         const buffer = this.audioCtx.createBuffer(1, sampleRate, sampleRate);
@@ -99,6 +107,7 @@ class BackgroundAudioManager {
       if (!this.isSessionActive) return;
       this.ensureAudioContextAlive(true);
       this.setPlaybackState('playing');
+      this.registerMediaSessionHandlers();
       if (!document.hidden && !this.wakeLock && typeof navigator !== 'undefined' && (navigator as any).wakeLock?.request) {
         (navigator as any).wakeLock
           .request('screen')
@@ -110,7 +119,7 @@ class BackgroundAudioManager {
     });
   }
 
-  private registerMediaSessionHandlers() {
+  public registerMediaSessionHandlers() {
     if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) {
       return;
     }
@@ -143,6 +152,19 @@ class BackgroundAudioManager {
     safeSetHandler('seekto', null);
     safeSetHandler('stop', null);
     this.handlersRegistered = true;
+  }
+
+  public updateActionCallbacks(callbacks: {
+    onPlay?: () => void;
+    onPause?: () => void;
+    onNext?: () => void;
+    onPrev?: () => void;
+  }) {
+    this.callbacks = {
+      ...this.callbacks,
+      ...callbacks,
+    };
+    this.registerMediaSessionHandlers();
   }
 
   /**
@@ -189,12 +211,42 @@ class BackgroundAudioManager {
   }
 
   /**
-   * Tạm dừng hoặc kết thúc phiên audio nền (chỉ gọi khi người dùng bấm Tạm dừng/Đóng hoặc hết truyện)
+   * Tạm dừng phiên audio nền (vẫn giữ metadata & nút Next/Prev trên màn hình khóa)
    */
   public pauseBackgroundPlayback() {
     this.isSessionActive = false;
     this.stopKeepAliveLoop();
     this.setPlaybackState('paused');
+
+    if (this.wakeLock) {
+      this.wakeLock.release().catch(() => {});
+      this.wakeLock = null;
+    }
+  }
+
+  /**
+   * Chỉ tắt hẳn MediaSession khi độc giả chủ động bấm Đóng trình phát
+   */
+  public stopBackgroundPlayback() {
+    this.isSessionActive = false;
+    this.stopKeepAliveLoop();
+    this.lastMetadataKey = '';
+    this.setPlaybackState('none');
+
+    if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
+      const safeClear = (action: MediaSessionAction) => {
+        try {
+          navigator.mediaSession.setActionHandler(action, null);
+        } catch {}
+      };
+      safeClear('play');
+      safeClear('pause');
+      safeClear('previoustrack');
+      safeClear('nexttrack');
+      try {
+        navigator.mediaSession.metadata = null;
+      } catch {}
+    }
 
     if (this.wakeLock) {
       this.wakeLock.release().catch(() => {});

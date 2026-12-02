@@ -1,12 +1,12 @@
 {
-  "projectId": "perfect-zodiac-jpz3c",
-  "appId": "1:803594383320:web:4c4451e43d84c4ced54cad",
-  "apiKey": "AIzaSyAsQuMH4qeg3ENpj7aNZWzLQhXIDDPcRro",
-  "authDomain": "perfect-zodiac-jpz3c.firebaseapp.com",
-  "firestoreDatabaseId": "ai-studio-otm76-680e72cd-902e-4d51-8a9a-684566244f97",
-  "storageBucket": "perfect-zodiac-jpz3c.firebasestorage.app",
-  "messagingSenderId": "803594383320",
+  "projectId": "gen-lang-client-0244306016",
+  "appId": "1:189875509543:web:b2b44174dd8b94964b3102",
+  "apiKey": "AIzaSyBDFUSj0-h_tbrlI9iAe9HO1TMJn3M7QG4",
+  "authDomain": "gen-lang-client-0244306016.firebaseapp.com",
+  "firestoreDatabaseId": "ai-studio-otm77-4120299b-7861-43d4-8200-d60c89d78585",
+  "storageBucket": "gen-lang-client-0244306016.firebasestorage.app",
+  "messagingSenderId": "189875509543",
   "measurementId": "",
-  "oAuthClientId": "803594383320-kk1n5d2laf9kbd7lqo2gkjb85a4ij1dp.apps.googleusercontent.com",
+  "oAuthClientId": "189875509543-npdu6ul1gnmrqs8q1hovdhf9u3jbg3ci.apps.googleusercontent.com",
   "recaptchaSiteKey": ""
 }

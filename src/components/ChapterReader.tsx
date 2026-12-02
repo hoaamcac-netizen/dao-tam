@@ -395,6 +395,8 @@ export const ChapterReader: React.FC<ChapterReaderProps> = ({
   const DRAWER_CHUNK_SIZE = 50;
   const [extraLoadedChapters, setExtraLoadedChapters] = useState<Chapter[]>([]);
   const [isNavigatingNeighbor, setIsNavigatingNeighbor] = useState(false);
+  const navRequestIdRef = useRef<number>(0);
+  const navUnlockTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [drawerRangeIndex, setDrawerRangeIndex] = useState<number>(() =>
     Math.max(0, Math.floor((Math.max(1, Number(chapter?.number || 1)) - 1) / 50))
   );
@@ -405,6 +407,14 @@ export const ChapterReader: React.FC<ChapterReaderProps> = ({
     setExtraLoadedChapters([]);
     drawerLoadedPagesRef.current = new Set();
   }, [novel?.id]);
+
+  useEffect(() => {
+    if (navUnlockTimerRef.current) {
+      clearTimeout(navUnlockTimerRef.current);
+      navUnlockTimerRef.current = null;
+    }
+    setIsNavigatingNeighbor(false);
+  }, [chapter?.id, novel?.id]);
 
   // Điều hướng chương trước / sau (Sắp xếp theo số chương & ẩn chương chưa tới giờ đăng đối với độc giả)
   const safeChapters = useMemo(() => {
@@ -457,10 +467,15 @@ export const ChapterReader: React.FC<ChapterReaderProps> = ({
 
   const handleNavigateNeighborChapter = useCallback(
     async (direction: 'prev' | 'next', preserveAudio: boolean = false) => {
-      if (isNavigatingNeighbor) return;
+      const reqId = ++navRequestIdRef.current;
+      if (navUnlockTimerRef.current) {
+        clearTimeout(navUnlockTimerRef.current);
+        navUnlockTimerRef.current = null;
+      }
 
       const existingTarget = direction === 'prev' ? prevChapter : nextChapter;
       if (existingTarget) {
+        setIsNavigatingNeighbor(false);
         if (preserveAudio) {
           setIsAudioActive(true);
           setIsTransitioningChapter(true);
@@ -472,12 +487,19 @@ export const ChapterReader: React.FC<ChapterReaderProps> = ({
 
       const targetNum = direction === 'prev' ? currentChapNum - 1 : currentChapNum + 1;
       if (targetNum < 1 || (direction === 'next' && totalExpectedChapters > 0 && targetNum > totalExpectedChapters)) {
+        setIsNavigatingNeighbor(false);
         return;
       }
 
       setIsNavigatingNeighbor(true);
+      navUnlockTimerRef.current = setTimeout(() => {
+        navUnlockTimerRef.current = null;
+        setIsNavigatingNeighbor(false);
+      }, 3000);
+
       try {
         const fetched = await fetchSingleChapterMetadata(novel.id, targetNum);
+        if (reqId !== navRequestIdRef.current) return;
         if (fetched && isChapterVisibleToReader(fetched, isOwnerOrAdmin)) {
           setExtraLoadedChapters((prev) => [...prev, fetched]);
           const updatedPool = [...safeChapters, fetched].sort((a, b) => Number(a.number) - Number(b.number));
@@ -491,11 +513,16 @@ export const ChapterReader: React.FC<ChapterReaderProps> = ({
       } catch (err) {
         console.warn('Lỗi chuyển chương kế tiếp/trước đó:', err);
       } finally {
-        setIsNavigatingNeighbor(false);
+        if (navUnlockTimerRef.current) {
+          clearTimeout(navUnlockTimerRef.current);
+          navUnlockTimerRef.current = null;
+        }
+        if (reqId === navRequestIdRef.current) {
+          setIsNavigatingNeighbor(false);
+        }
       }
     },
     [
-      isNavigatingNeighbor,
       prevChapter,
       nextChapter,
       currentChapNum,
@@ -1936,7 +1963,10 @@ export const ChapterReader: React.FC<ChapterReaderProps> = ({
             {canGoPrev ? (
               <button
                 disabled={isNavigatingNeighbor}
-                onClick={() => handleNavigateNeighborChapter('prev', false)}
+                onClick={() => {
+                  const keepAudio = Boolean(readerSettings.autoNextChapter || isTtsPlaying || isAudioActive);
+                  handleNavigateNeighborChapter('prev', keepAudio);
+                }}
                 className="min-h-[44px] px-3.5 sm:px-4 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-blue-600 hover:text-white disabled:opacity-50 text-xs font-semibold flex items-center gap-1.5 transition-all cursor-pointer"
               >
                 <ChevronLeft className="w-4 h-4" />
@@ -1956,7 +1986,10 @@ export const ChapterReader: React.FC<ChapterReaderProps> = ({
             {canGoNext ? (
               <button
                 disabled={isNavigatingNeighbor}
-                onClick={() => handleNavigateNeighborChapter('next', false)}
+                onClick={() => {
+                  const keepAudio = Boolean(readerSettings.autoNextChapter || isTtsPlaying || isAudioActive);
+                  handleNavigateNeighborChapter('next', keepAudio);
+                }}
                 className="min-h-[44px] px-3.5 sm:px-4 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-blue-600 hover:text-white disabled:opacity-50 text-xs font-semibold flex items-center gap-1.5 transition-all cursor-pointer"
               >
                 <span>{isNavigatingNeighbor ? 'Đang tải...' : 'Chương sau'}</span>

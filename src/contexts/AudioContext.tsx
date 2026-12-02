@@ -27,6 +27,7 @@ import {
 import { safeGetItem, safeSetItem, safeJsonParse } from '../utils/safeStorage';
 import {
   fetchFullChapterContent,
+  fetchSingleChapterMetadata,
   scheduleReadingHistorySyncToFirestore,
 } from '../firebase/services';
 import { useAuth } from './AuthContext';
@@ -295,7 +296,7 @@ export interface AudioContextType {
     autoStart?: boolean,
     chapterList?: Chapter[],
     userExplicitAction?: boolean,
-    options?: { isAutoAdvance?: boolean; startChunkIndex?: number }
+    options?: { isAutoAdvance?: boolean; startChunkIndex?: number; startFromBeginning?: boolean }
   ) => Promise<void>;
   setAudioMode: (enabled: boolean) => void;
   togglePlay: () => void;
@@ -390,12 +391,14 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const autoNextRef = useRef<boolean>(true);
   const activeNovelRef = useRef<Novel | null>(null);
   const activeChapterRef = useRef<Chapter | null>(null);
+  const currentChapterRef = useRef<Chapter | null>(null);
   const chaptersListRef = useRef<Chapter[]>([]);
   const isBarVisibleRef = useRef<boolean>(false);
   const audioErrorRef = useRef<string | null>(null);
   const playbackSessionIdRef = useRef<number>(0);
   const isAdvancingChapterRef = useRef<boolean>(false);
   const isAdvancingRef = useRef<boolean>(false);
+  const advanceLockTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const advanceErrorRetryCountRef = useRef<number>(0);
   const lastAutoAdvancedRef = useRef<{ key: string; at: number } | null>(null);
 
@@ -411,6 +414,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const nextAudioUrlRef = useRef<string>('');
   const prefetchedIdRef = useRef<string>('');
   const directMp3PreloadedForRef = useRef<Set<string>>(new Set());
+  const missingChapterLookupRef = useRef<Set<string>>(new Set());
   const inFlightChapterLoadKeyRef = useRef<string | null>(null);
 
   const activeAudioChapterIdRef = useRef<string | null>(null);
@@ -436,11 +440,21 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       chapter: Chapter,
       mp3Url: string,
       sessionNonce: number,
-      options?: { isAutoAdvance?: boolean; forceReload?: boolean; resumeAtSeconds?: number }
+      options?: {
+        isAutoAdvance?: boolean;
+        forceReload?: boolean;
+        resumeAtSeconds?: number;
+        alreadyStartedSync?: boolean;
+        syncPlayPromise?: Promise<void>;
+        startFromBeginning?: boolean;
+      }
     ) => Promise<void>
   >(async () => {});
   const playNextChapterRef = useRef<() => Promise<void>>(async () => {});
   const playPrevChapterRef = useRef<() => Promise<void>>(async () => {});
+  const autoAdvanceNextChapterRef = useRef<() => Promise<void>>(async () => {});
+  const handleNextRef = useRef<() => Promise<void>>(async () => {});
+  const handlePrevRef = useRef<() => Promise<void>>(async () => {});
   const skipNextRef = useRef<() => Promise<void>>(async () => {});
   const skipPrevRef = useRef<() => Promise<void>>(async () => {});
   const seekToTimeRef = useRef<(seconds: number) => void>(() => {});
@@ -454,9 +468,32 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       autoStart?: boolean,
       chapterList?: Chapter[],
       userExplicitAction?: boolean,
-      options?: { isAutoAdvance?: boolean; startChunkIndex?: number }
+      options?: { isAutoAdvance?: boolean; startChunkIndex?: number; startFromBeginning?: boolean }
     ) => Promise<void>
   >(async () => {});
+
+  const releaseAdvanceLock = useCallback(() => {
+    if (advanceLockTimerRef.current) {
+      clearTimeout(advanceLockTimerRef.current);
+      advanceLockTimerRef.current = null;
+    }
+    isAdvancingRef.current = false;
+    isAdvancingChapterRef.current = false;
+  }, []);
+
+  const acquireAdvanceLock = useCallback(() => {
+    if (advanceLockTimerRef.current) {
+      clearTimeout(advanceLockTimerRef.current);
+    }
+    isAdvancingRef.current = true;
+    isAdvancingChapterRef.current = true;
+    // Cơ chế tự mở khóa sau 3 giây để tuyệt đối không bao giờ bị kẹt nút chuyển chương
+    advanceLockTimerRef.current = setTimeout(() => {
+      advanceLockTimerRef.current = null;
+      isAdvancingRef.current = false;
+      isAdvancingChapterRef.current = false;
+    }, 3000);
+  }, []);
 
   const saveListeningProgressLocal = useCallback(
     (novel: Novel | null, chapter: Chapter | null, chunkIdx: number) => {
@@ -865,6 +902,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   useEffect(() => {
     activeChapterRef.current = activeChapter;
+    currentChapterRef.current = activeChapter;
   }, [activeChapter]);
 
   useEffect(() => {
@@ -961,15 +999,40 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       applyPlaybackRateLock(singleAudio, playbackRateRef.current);
       if (isDirectMp3Ref.current) {
         if (
+          singleAudio.ended &&
+          autoNextRef.current &&
+          !isAdvancingRef.current
+        ) {
+          acquireAdvanceLock();
+          void autoAdvanceNextChapterRef.current().finally(() => {
+            releaseAdvanceLock();
+          });
+          return;
+        }
+        if (
           singleAudio.paused &&
           !singleAudio.ended &&
           singleAudio.readyState >= 2 &&
-          Boolean(singleAudio.src)
+          Boolean(singleAudio.currentSrc || singleAudio.src)
         ) {
           singleAudio.play().catch(() => {});
         }
         backgroundAudioManager.setPlaybackState('playing');
+      } else if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        try {
+          if (window.speechSynthesis.paused) {
+            window.speechSynthesis.resume();
+          } else if (
+            !window.speechSynthesis.speaking &&
+            !window.speechSynthesis.pending &&
+            activeQueueIndexRef.current >= 0
+          ) {
+            playChunkRef.current(activeQueueIndexRef.current);
+          }
+        } catch {}
+        backgroundAudioManager.setPlaybackState('playing');
       }
+      backgroundAudioManager.registerMediaSessionHandlers();
     };
 
     const handleRateChange = () => {
@@ -996,6 +1059,10 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       clearNetworkRecoveryTimer();
       clearSleepTimer();
+      if (advanceLockTimerRef.current) {
+        clearTimeout(advanceLockTimerRef.current);
+        advanceLockTimerRef.current = null;
+      }
       if (rafIdRef.current !== null) {
         cancelAnimationFrame(rafIdRef.current);
         rafIdRef.current = null;
@@ -1226,6 +1293,70 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     [filterPlayableChapters]
   );
 
+  const resolveNeighborChapter = useCallback(
+    async (
+      novel: Novel,
+      chapter: Chapter,
+      direction: 'prev' | 'next'
+    ): Promise<{ target: Chapter | null; updatedList: Chapter[] }> => {
+      const list = filterPlayableChapters(novel, chaptersListRef.current);
+      const curIdx = list.findIndex(
+        (c) => c.id === chapter.id || Number(c.number) === Number(chapter.number)
+      );
+
+      if (direction === 'next' && curIdx >= 0 && curIdx < list.length - 1) {
+        return { target: list[curIdx + 1], updatedList: list };
+      }
+      if (direction === 'prev' && curIdx > 0) {
+        return { target: list[curIdx - 1], updatedList: list };
+      }
+
+      const curNum = Number(chapter.number || 0);
+      const targetNum = direction === 'next' ? curNum + 1 : curNum - 1;
+      if (targetNum < 1) {
+        return { target: null, updatedList: list };
+      }
+
+      const maxExpected = Math.max(
+        Number(novel.totalChapters || 0),
+        Number(novel.latestChapterNumber || 0),
+        list.length > 0 ? Number(list[list.length - 1].number || 0) : 0
+      );
+      if (direction === 'next' && maxExpected > 0 && targetNum > maxExpected) {
+        return { target: null, updatedList: list };
+      }
+
+      const lookupKey = `${novel.id}:::${targetNum}`;
+      if (missingChapterLookupRef.current.has(lookupKey)) {
+        return { target: null, updatedList: list };
+      }
+
+      try {
+        const fetched = await fetchSingleChapterMetadata(novel.id, targetNum);
+        if (fetched && isChapterPlayableNow(novel, fetched)) {
+          const mergedMap = new Map<string, Chapter>();
+          for (const item of [...chaptersListRef.current, fetched]) {
+            if (!item) continue;
+            const k = Number(item.number) > 0 ? `num:${Number(item.number)}` : `id:${item.id}`;
+            const prevItem = mergedMap.get(k);
+            mergedMap.set(k, prevItem ? { ...prevItem, ...item } : item);
+          }
+          const sortedMerged = filterPlayableChapters(
+            novel,
+            Array.from(mergedMap.values()).sort((a, b) => Number(a.number) - Number(b.number))
+          );
+          chaptersListRef.current = sortedMerged;
+          setChaptersList(sortedMerged);
+          return { target: fetched, updatedList: sortedMerged };
+        }
+        missingChapterLookupRef.current.add(lookupKey);
+      } catch {}
+
+      return { target: null, updatedList: list };
+    },
+    [filterPlayableChapters, isChapterPlayableNow]
+  );
+
   const preloadChapterForAudio = useCallback(
     (novel: Novel, chapter: Chapter): Promise<QueuedAudioChunk[]> => {
       if (!isAudioModeRef.current) return Promise.resolve([]);
@@ -1387,14 +1518,18 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     const curChap = activeChapterRef.current;
     if (!curNovel || !curChap) return;
     const nextChap = findNextChapterFor(curChap);
-    if (!nextChap) {
-      nextChapterRef.current = null;
-      nextAudioUrlRef.current = '';
-      prefetchedIdRef.current = '';
+    if (nextChap) {
+      preloadChapterForAudio(curNovel, nextChap).catch(() => {});
       return;
     }
-    preloadChapterForAudio(curNovel, nextChap).catch(() => {});
-  }, [findNextChapterFor, preloadChapterForAudio]);
+    resolveNeighborChapter(curNovel, curChap, 'next')
+      .then(({ target }) => {
+        if (target && autoNextRef.current && isAudioModeRef.current) {
+          preloadChapterForAudio(curNovel, target).catch(() => {});
+        }
+      })
+      .catch(() => {});
+  }, [findNextChapterFor, preloadChapterForAudio, resolveNeighborChapter]);
 
   useEffect(() => {
     preloadNextChapterRef.current = preloadNextChapter;
@@ -1480,8 +1615,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     setMp3CurrentTime(0);
     setMp3Duration(0);
     isPlaybackActiveRef.current = false;
-    isAdvancingChapterRef.current = false;
-    isAdvancingRef.current = false;
+    releaseAdvanceLock();
     advanceErrorRetryCountRef.current = 0;
 
     if (prefetchAbortRef.current) {
@@ -1510,12 +1644,14 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     preparedChaptersRef.current.clear();
     preloadPromisesRef.current.clear();
     directMp3PreloadedForRef.current.clear();
+    missingChapterLookupRef.current.clear();
     nextChapterRef.current = null;
     nextAudioUrlRef.current = '';
     prefetchedIdRef.current = '';
   }, [
     clearNetworkRecoveryTimer,
     clearSleepTimer,
+    releaseAdvanceLock,
     stopAllAudioOutputs,
     syncListeningProgressToDatabase,
     updateProgressBarDomNow,
@@ -1562,8 +1698,11 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         if (autoNextRef.current && isAudioModeRef.current) {
           const curNovelNow = activeNovelRef.current;
           const curChapNow = activeChapterRef.current;
-          const nextChap = curChapNow ? findNextChapterFor(curChapNow) : null;
           const prefetched = nextChapterRef.current;
+          const nextChap = curChapNow
+            ? findNextChapterFor(curChapNow) ||
+              (prefetched && prefetched.novelId === curNovelNow?.id ? prefetched.chapter : null)
+            : null;
 
           // Chuyển chương ĐỒNG BỘ ngay trong luồng kết thúc đoạn cuối (không chờ await gọi mạng)
           if (curNovelNow && nextChap && isChapterPlayableNow(curNovelNow, nextChap)) {
@@ -1574,47 +1713,66 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             );
             const targetChap = hasMatchingPrefetch && prefetched ? prefetched.chapter : nextChap;
             const prefetchedMp3 = (
-              (hasMatchingPrefetch && prefetched ? prefetched.mp3Url : '') ||
-              (hasMatchingPrefetch ? nextAudioUrlRef.current : '') ||
+              (hasMatchingPrefetch && (nextAudioUrlRef.current || prefetched?.mp3Url)) ||
               resolveChapterVoiceAudioUrl(targetChap, preferredVoiceIdRef.current) ||
               ''
             ).trim();
 
             if (prefetchedMp3 && !isUserExplicitDeviceVoiceRef.current) {
-              isAdvancingRef.current = true;
-              isAdvancingChapterRef.current = true;
-              const nextVoice =
-                (hasMatchingPrefetch && prefetched?.resolvedVoice) ||
-                preferredVoiceIdRef.current ||
-                'vi-VN-NamMinhNeural';
-              nextChapterRef.current = null;
-              nextAudioUrlRef.current = '';
-              prefetchedIdRef.current = '';
+              acquireAdvanceLock();
+              try {
+                const singleAudio = audioRef.current;
+                let syncPlayPromise: Promise<void> | undefined;
+                if (singleAudio) {
+                  singleAudio.src = prefetchedMp3;
+                  applyPlaybackRateLock(singleAudio, playbackRateRef.current);
+                  syncPlayPromise = singleAudio.play();
+                  if (syncPlayPromise && typeof syncPlayPromise.catch === 'function') {
+                    syncPlayPromise.catch(() => {});
+                  }
+                  activeAudioChapterIdRef.current = targetChap.id;
+                  activeAudioSrcRef.current = prefetchedMp3;
+                }
 
-              lastAutoAdvancedRef.current = {
-                key: makeChapterCacheKey(curNovelNow.id, targetChap.id),
-                at: Date.now(),
-              };
-              const nextNonce = playbackSessionIdRef.current + 1;
-              playbackSessionIdRef.current = nextNonce;
-              activeNovelRef.current = curNovelNow;
-              activeChapterRef.current = targetChap;
-              voiceIdRef.current = nextVoice;
-              setVoiceIdState(nextVoice);
-              setActiveChapter(targetChap);
-              setAudioError(null);
-              setFallbackNotice(null);
+                const nextVoice =
+                  (hasMatchingPrefetch && prefetched?.resolvedVoice) ||
+                  preferredVoiceIdRef.current ||
+                  'vi-VN-NamMinhNeural';
+                nextChapterRef.current = null;
+                nextAudioUrlRef.current = '';
+                prefetchedIdRef.current = '';
 
-              // Gán src và gọi play() ĐỒNG BỘ ngay trên thẻ <audio> duy nhất
-              void playDirectMp3UrlRef.current(
-                curNovelNow,
-                targetChap,
-                prefetchedMp3,
-                nextNonce,
-                { isAutoAdvance: true }
-              );
-              broadcastAudioChapterChange(curNovelNow, targetChap);
-              syncListeningProgressToDatabase(curNovelNow, targetChap, 0);
+                lastAutoAdvancedRef.current = {
+                  key: makeChapterCacheKey(curNovelNow.id, targetChap.id),
+                  at: Date.now(),
+                };
+                const nextNonce = playbackSessionIdRef.current + 1;
+                playbackSessionIdRef.current = nextNonce;
+                activeNovelRef.current = curNovelNow;
+                activeChapterRef.current = targetChap;
+                currentChapterRef.current = targetChap;
+                voiceIdRef.current = nextVoice;
+
+                // Gắn listener lên thẻ <audio> đã được play() ĐỒNG BỘ trước đó
+                void playDirectMp3UrlRef
+                  .current(curNovelNow, targetChap, prefetchedMp3, nextNonce, {
+                    isAutoAdvance: true,
+                    alreadyStartedSync: Boolean(singleAudio),
+                    syncPlayPromise,
+                  })
+                  .finally(() => {
+                    releaseAdvanceLock();
+                  });
+
+                setVoiceIdState(nextVoice);
+                setActiveChapter(targetChap);
+                setAudioError(null);
+                setFallbackNotice(null);
+                broadcastAudioChapterChange(curNovelNow, targetChap);
+                syncListeningProgressToDatabase(curNovelNow, targetChap, 0);
+              } catch {
+                releaseAdvanceLock();
+              }
               return;
             }
 
@@ -1624,68 +1782,75 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
               !prefetched.mp3Url &&
               prefetched.chunks.length > 0
             ) {
-              isAdvancingRef.current = true;
-              isAdvancingChapterRef.current = true;
-              const nextChunks = [...prefetched.chunks];
-              nextChapterRef.current = null;
-              nextAudioUrlRef.current = '';
-              prefetchedIdRef.current = '';
+              acquireAdvanceLock();
+              try {
+                const nextChunks = [...prefetched.chunks];
+                nextChapterRef.current = null;
+                nextAudioUrlRef.current = '';
+                prefetchedIdRef.current = '';
 
-              lastAutoAdvancedRef.current = {
-                key: makeChapterCacheKey(curNovelNow.id, targetChap.id),
-                at: Date.now(),
-              };
-              playbackSessionIdRef.current += 1;
-              activeNovelRef.current = curNovelNow;
-              activeChapterRef.current = targetChap;
-              isDirectMp3Ref.current = false;
-              voiceIdRef.current = 'device-fallback';
-              queueChunksRef.current = nextChunks;
-              chunksRef.current = nextChunks;
-              currentChunkIndexRef.current = 0;
-              activeQueueIndexRef.current = 0;
-              isPlaybackActiveRef.current = true;
+                lastAutoAdvancedRef.current = {
+                  key: makeChapterCacheKey(curNovelNow.id, targetChap.id),
+                  at: Date.now(),
+                };
+                playbackSessionIdRef.current += 1;
+                activeNovelRef.current = curNovelNow;
+                activeChapterRef.current = targetChap;
+                currentChapterRef.current = targetChap;
+                isDirectMp3Ref.current = false;
+                voiceIdRef.current = 'device-fallback';
+                queueChunksRef.current = nextChunks;
+                chunksRef.current = nextChunks;
+                currentChunkIndexRef.current = 0;
+                activeQueueIndexRef.current = 0;
+                isPlaybackActiveRef.current = true;
 
-              setIsDirectMp3(false);
-              setActiveChapter(targetChap);
-              setVoiceIdState('device-fallback');
-              setChunks(nextChunks);
-              setCurrentChunkIndex(0);
-              setIsPlaying(true);
-              setAudioError(null);
-              setFallbackNotice(null);
+                setIsDirectMp3(false);
+                setActiveChapter(targetChap);
+                setVoiceIdState('device-fallback');
+                setChunks(nextChunks);
+                setCurrentChunkIndex(0);
+                setIsPlaying(true);
+                setAudioError(null);
+                setFallbackNotice(null);
 
-              backgroundAudioManager.startBackgroundPlayback({
-                title: formatChapterTitleForTTS(targetChap),
-                artist: `${curNovelNow.title} • Giọng Máy`,
-                album: 'Đạo Tâm',
-                coverImage: curNovelNow.coverImage,
-                onPlay: () => {
-                  resumeRef.current();
-                },
-                onPause: () => {
-                  pauseRef.current();
-                },
-                onNext: () => {
-                  playNextChapterRef.current();
-                },
-                onPrev: () => {
-                  playPrevChapterRef.current();
-                },
-              });
+                backgroundAudioManager.startBackgroundPlayback({
+                  title: formatChapterTitleForTTS(targetChap),
+                  artist: `${curNovelNow.title} • Giọng Máy`,
+                  album: 'Đạo Tâm',
+                  coverImage: curNovelNow.coverImage,
+                  onPlay: () => {
+                    resumeRef.current();
+                  },
+                  onPause: () => {
+                    pauseRef.current();
+                  },
+                  onNext: () => {
+                    handleNextRef.current();
+                  },
+                  onPrev: () => {
+                    handlePrevRef.current();
+                  },
+                });
 
-              broadcastAudioChapterChange(curNovelNow, targetChap);
-              syncListeningProgressToDatabase(curNovelNow, targetChap, 0);
-              isAdvancingRef.current = false;
-              isAdvancingChapterRef.current = false;
-              playChunkRef.current(0);
+                broadcastAudioChapterChange(curNovelNow, targetChap);
+                syncListeningProgressToDatabase(curNovelNow, targetChap, 0);
+                void playChunkRef.current(0).finally(() => {
+                  releaseAdvanceLock();
+                });
+              } catch {
+                releaseAdvanceLock();
+              }
               return;
             }
           }
 
-          isAdvancingRef.current = true;
-          isAdvancingChapterRef.current = true;
-          await playNextChapterRef.current();
+          acquireAdvanceLock();
+          try {
+            await autoAdvanceNextChapterRef.current();
+          } finally {
+            releaseAdvanceLock();
+          }
         } else {
           playbackSessionIdRef.current += 1;
           stopDeviceSpeechSynthesis();
@@ -1801,10 +1966,10 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             pauseRef.current();
           },
           onNext: () => {
-            playNextChapterRef.current();
+            handleNextRef.current();
           },
           onPrev: () => {
-            playPrevChapterRef.current();
+            handlePrevRef.current();
           },
         });
       }
@@ -1827,12 +1992,20 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         playChunkRef.current(queueIndex + 1);
       };
 
+      let currentSegIdx = 0;
+      let silentWatchdogTicks = 0;
+      let hasCurrentUtteranceStarted = false;
+
       const speakSegmentAt = (segIdx: number) => {
         if (!isCurrentSpeechValid()) return;
         if (segIdx >= speechSegments.length) {
           finishChunkAndAdvance();
           return;
         }
+
+        currentSegIdx = segIdx;
+        silentWatchdogTicks = 0;
+        hasCurrentUtteranceStarted = false;
 
         const segText = speechSegments[segIdx];
         const utterance = new SpeechSynthesisUtterance(segText);
@@ -1852,9 +2025,10 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
         utterance.onstart = () => {
           if (!isCurrentSpeechValid()) return;
+          hasCurrentUtteranceStarted = true;
+          silentWatchdogTicks = 0;
           advanceErrorRetryCountRef.current = 0;
-          isAdvancingRef.current = false;
-          isAdvancingChapterRef.current = false;
+          releaseAdvanceLock();
           backgroundAudioManager.setPlaybackState('playing');
           setIsPlaying(true);
           setIsLoading(false);
@@ -1893,21 +2067,43 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           const isMobileUa =
             typeof navigator !== 'undefined' &&
             /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent || '');
-          if (!isMobileUa) {
-            speechKeepAliveRef.current = setInterval(() => {
-              if (!isCurrentSpeechValid() || !window.speechSynthesis.speaking) {
-                if (speechKeepAliveRef.current) {
-                  clearInterval(speechKeepAliveRef.current);
-                  speechKeepAliveRef.current = null;
-                }
+
+          let tickCounter = 0;
+          speechKeepAliveRef.current = setInterval(() => {
+            if (!isCurrentSpeechValid()) {
+              if (speechKeepAliveRef.current) {
+                clearInterval(speechKeepAliveRef.current);
+                speechKeepAliveRef.current = null;
+              }
+              return;
+            }
+            tickCounter += 1;
+            try {
+              if (window.speechSynthesis.paused) {
+                window.speechSynthesis.resume();
+                silentWatchdogTicks = 0;
                 return;
               }
-              try {
+              if (!isMobileUa && tickCounter % 2 === 0 && window.speechSynthesis.speaking) {
                 window.speechSynthesis.pause();
                 window.speechSynthesis.resume();
-              } catch {}
-            }, 10000);
-          }
+              }
+              if (
+                hasCurrentUtteranceStarted &&
+                !window.speechSynthesis.speaking &&
+                !window.speechSynthesis.pending &&
+                !window.speechSynthesis.paused
+              ) {
+                silentWatchdogTicks += 1;
+                if (silentWatchdogTicks >= 2) {
+                  silentWatchdogTicks = 0;
+                  speakSegmentAt(currentSegIdx + 1);
+                }
+              } else {
+                silentWatchdogTicks = 0;
+              }
+            } catch {}
+          }, 4000);
         };
 
         const loadedVoices = window.speechSynthesis.getVoices() || [];
@@ -1942,17 +2138,21 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         beginPlayback();
       };
 
+      // Chạy trực tiếp (hoặc qua microtask nếu vừa cancel) để tránh setTimeout bị trình duyệt bóp khi tắt màn hình > 5 phút
       if (wasSynthesisBusy) {
-        speechResumeTimerRef.current = setTimeout(startSpeakingSegments, 40);
+        queueMicrotask(startSpeakingSegments);
       } else {
         startSpeakingSegments();
       }
     },
     [
+      acquireAdvanceLock,
+      applyPlaybackRateLock,
       broadcastAudioChapterChange,
       clearSleepTimer,
       findNextChapterFor,
       isChapterPlayableNow,
+      releaseAdvanceLock,
       saveListeningProgressLocal,
       stopDeviceSpeechSynthesis,
       stopSingleAudioElement,
@@ -2005,10 +2205,20 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       chapter: Chapter,
       mp3Url: string,
       sessionNonce: number,
-      options?: { isAutoAdvance?: boolean; forceReload?: boolean; resumeAtSeconds?: number }
+      options?: {
+        isAutoAdvance?: boolean;
+        forceReload?: boolean;
+        resumeAtSeconds?: number;
+        alreadyStartedSync?: boolean;
+        syncPlayPromise?: Promise<void>;
+        startFromBeginning?: boolean;
+      }
     ) => {
       const audio = audioRef.current;
-      if (!audio) return;
+      if (!audio) {
+        releaseAdvanceLock();
+        return;
+      }
 
       if (!isChapterPlayableNow(novel, chapter)) {
         const pubAt = getChapterPublishAt(chapter);
@@ -2018,6 +2228,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             : `Chương ${chapter.number} hiện chưa mở phát hành.`
         );
         stopSingleAudioElement(true);
+        releaseAdvanceLock();
         setIsPlaying(false);
         setIsLoading(false);
         return;
@@ -2085,24 +2296,18 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           setIsLoading(false);
           setIsPlaying(false);
           isPlaybackActiveRef.current = false;
-          isAdvancingRef.current = false;
-          isAdvancingChapterRef.current = false;
+          releaseAdvanceLock();
           if (
             options?.isAutoAdvance &&
             autoNextRef.current &&
             advanceErrorRetryCountRef.current < MAX_AUTO_ADVANCE_RETRIES
           ) {
             advanceErrorRetryCountRef.current += 1;
-            const skipTarget = findNextChapterFor(chapter);
-            if (skipTarget && isChapterPlayableNow(novel, skipTarget)) {
-              isAdvancingRef.current = true;
-              isAdvancingChapterRef.current = true;
-              playNextChapterRef.current().catch(() => {
-                isAdvancingRef.current = false;
-                isAdvancingChapterRef.current = false;
-              });
-              return;
-            }
+            acquireAdvanceLock();
+            void autoAdvanceNextChapterRef.current().finally(() => {
+              releaseAdvanceLock();
+            });
+            return;
           }
           backgroundAudioManager.pauseBackgroundPlayback();
           setIsMinimized(false);
@@ -2119,8 +2324,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         currentChunkIndexRef.current = 0;
         activeQueueIndexRef.current = 0;
         isPlaybackActiveRef.current = true;
-        isAdvancingRef.current = false;
-        isAdvancingChapterRef.current = false;
+        releaseAdvanceLock();
         setIsPlaying(true);
         setIsLoading(false);
 
@@ -2139,15 +2343,21 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         return;
       }
 
+      const currentAudioSrc = audio.currentSrc || audio.src || '';
+      const isMatchingUrl =
+        Boolean(cleanMp3Url) &&
+        (activeAudioSrcRef.current === cleanMp3Url || currentAudioSrc === cleanMp3Url);
       const isSameLoadedSource =
-        !options?.forceReload &&
-        !options?.isAutoAdvance &&
-        activeAudioChapterIdRef.current === chapter.id &&
-        activeAudioSrcRef.current === cleanMp3Url &&
-        Boolean(audio.src) &&
-        audio.readyState >= 1 &&
-        !audio.error &&
-        !audio.ended;
+        Boolean(options?.alreadyStartedSync) ||
+        (!options?.forceReload &&
+          !options?.isAutoAdvance &&
+          !options?.startFromBeginning &&
+          activeAudioChapterIdRef.current === chapter.id &&
+          isMatchingUrl &&
+          Boolean(currentAudioSrc) &&
+          audio.readyState >= 1 &&
+          !audio.error &&
+          !audio.ended);
 
       audio.onended = null;
       audio.onerror = null;
@@ -2157,7 +2367,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       audio.ontimeupdate = null;
       audio.onloadedmetadata = null;
 
-      if (!isSameLoadedSource && !options?.isAutoAdvance) {
+      if (!isSameLoadedSource && !options?.isAutoAdvance && !options?.alreadyStartedSync) {
         try {
           audio.pause();
         } catch {}
@@ -2168,15 +2378,16 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       isAudioModeRef.current = true;
       setIsAudioMode(true);
       isPlaybackActiveRef.current = true;
-      isAdvancingChapterRef.current = false;
-      isAdvancingRef.current = false;
+      if (!options?.alreadyStartedSync && !options?.isAutoAdvance) {
+        releaseAdvanceLock();
+      }
       setAudioError(null);
       setFallbackNotice(null);
       if (!options?.forceReload) {
         networkRetryCountRef.current = 0;
         setNetworkStatusMessage(null);
       }
-      setIsLoading(true);
+      setIsLoading(!options?.alreadyStartedSync);
 
       const token = `${sessionNonce}:::mp3:::${chapter.id}:::${cleanMp3Url}:::${Date.now()}`;
       activeChunkTokenRef.current = token;
@@ -2188,16 +2399,17 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         activeChunkTokenRef.current === token &&
         isAudioModeRef.current;
 
-      const pendingResumeTime =
-        typeof options?.resumeAtSeconds === 'number' && options.resumeAtSeconds > 0
-          ? options.resumeAtSeconds
-          : options?.isAutoAdvance
-          ? 0
-          : readMp3SavedPosition(chapter.id, cleanMp3Url);
-      if (options?.isAutoAdvance && !options?.resumeAtSeconds) {
+      const pendingResumeTime = options?.startFromBeginning
+        ? 0
+        : typeof options?.resumeAtSeconds === 'number' && options.resumeAtSeconds > 0
+        ? options.resumeAtSeconds
+        : options?.isAutoAdvance
+        ? 0
+        : readMp3SavedPosition(chapter.id, cleanMp3Url);
+      if ((options?.isAutoAdvance || options?.startFromBeginning) && !options?.resumeAtSeconds) {
         clearMp3SavedPosition(chapter.id, cleanMp3Url);
       }
-      let hasAppliedResume = isSameLoadedSource;
+      let hasAppliedResume = Boolean(isSameLoadedSource && !options?.alreadyStartedSync);
 
       if (!isSameLoadedSource) {
         setMp3CurrentTime(pendingResumeTime > 1 ? pendingResumeTime : 0);
@@ -2261,8 +2473,11 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       const preloadNextAfterMp3 = async () => {
         if (!autoNextRef.current || !isMp3SessionValid()) return;
         if (directMp3PreloadedForRef.current.has(preloadMarkerKey)) return;
-        directMp3PreloadedForRef.current.add(preloadMarkerKey);
-        const nextChap = findNextChapterFor(chapter);
+        let nextChap = findNextChapterFor(chapter);
+        if (!nextChap) {
+          const resolved = await resolveNeighborChapter(novel, chapter, 'next');
+          nextChap = resolved.target;
+        }
         if (!nextChap) {
           nextChapterRef.current = null;
           nextAudioUrlRef.current = '';
@@ -2271,6 +2486,13 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         }
         try {
           await preloadChapterForAudio(novel, nextChap);
+          if (
+            nextChapterRef.current &&
+            nextChapterRef.current.novelId === novel.id &&
+            nextChapterRef.current.chapter.id === nextChap.id
+          ) {
+            directMp3PreloadedForRef.current.add(preloadMarkerKey);
+          }
         } catch {}
       };
 
@@ -2307,8 +2529,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         }
         networkRetryCountRef.current = 0;
         advanceErrorRetryCountRef.current = 0;
-        isAdvancingRef.current = false;
-        isAdvancingChapterRef.current = false;
+        releaseAdvanceLock();
         waitingForOnlineRef.current = false;
         setNetworkStatusMessage(null);
         setIsLoading(false);
@@ -2391,6 +2612,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           playbackSessionIdRef.current += 1;
           clearSleepTimer();
           stopDeviceSpeechSynthesis();
+          releaseAdvanceLock();
           setIsPlaying(false);
           setIsLoading(false);
           isPlaybackActiveRef.current = false;
@@ -2401,6 +2623,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         if (!autoNextRef.current) {
           playbackSessionIdRef.current += 1;
           stopDeviceSpeechSynthesis();
+          releaseAdvanceLock();
           setIsPlaying(false);
           setIsLoading(false);
           isPlaybackActiveRef.current = false;
@@ -2408,132 +2631,191 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           return;
         }
 
-        const nextChap = findNextChapterFor(chapter);
-        if (!nextChap || !isChapterPlayableNow(novel, nextChap)) {
+        const curNovel = activeNovelRef.current || novel;
+        const curChap = currentChapterRef.current || activeChapterRef.current || chapter;
+        const prefetched = nextChapterRef.current;
+        const nextChapFromList = findNextChapterFor(curChap);
+        const prefetchedMatchesNextNum =
+          prefetched &&
+          prefetched.novelId === curNovel.id &&
+          Number(prefetched.chapter.number) === Number(curChap.number) + 1
+            ? prefetched.chapter
+            : null;
+        const nextChap = nextChapFromList || prefetchedMatchesNextNum;
+
+        if (!nextChap) {
+          const maxExpected = Math.max(
+            Number(curNovel.totalChapters || 0),
+            Number(curNovel.latestChapterNumber || 0),
+            0
+          );
+          if (maxExpected === 0 || Number(curChap.number || 0) < maxExpected) {
+            acquireAdvanceLock();
+            void autoAdvanceNextChapterRef.current().finally(() => {
+              releaseAdvanceLock();
+            });
+            return;
+          }
           playbackSessionIdRef.current += 1;
           stopDeviceSpeechSynthesis();
+          releaseAdvanceLock();
           setIsPlaying(false);
           setIsLoading(false);
           isPlaybackActiveRef.current = false;
-          isAdvancingRef.current = false;
-          isAdvancingChapterRef.current = false;
           backgroundAudioManager.pauseBackgroundPlayback();
           return;
         }
 
-        isAdvancingRef.current = true;
-        isAdvancingChapterRef.current = true;
+        if (!isChapterPlayableNow(curNovel, nextChap)) {
+          playbackSessionIdRef.current += 1;
+          stopDeviceSpeechSynthesis();
+          releaseAdvanceLock();
+          setIsPlaying(false);
+          setIsLoading(false);
+          isPlaybackActiveRef.current = false;
+          backgroundAudioManager.pauseBackgroundPlayback();
+          return;
+        }
 
-        const prefetched = nextChapterRef.current;
         const isPrefetchedMatch = Boolean(
           prefetched &&
-            prefetched.novelId === novel.id &&
+            prefetched.novelId === curNovel.id &&
             prefetched.chapter.id === nextChap.id
         );
         const candidateChap = isPrefetchedMatch && prefetched ? prefetched.chapter : nextChap;
 
         // 1. LUỒNG CHUYỂN CHƯƠNG ĐỒNG BỘ (SYNCHRONOUS) NGAY TRÊN CÙNG THẺ <audio> (GIỮ PHIÊN PHÁT NỀN KHI TẮT MÀN HÌNH)
-        const syncNextMp3Url =
+        const syncNextMp3Url = (
           (isPrefetchedMatch && (nextAudioUrlRef.current || prefetched?.mp3Url)) ||
           resolveChapterVoiceAudioUrl(candidateChap, voiceIdRef.current) ||
           resolveChapterVoiceAudioUrl(candidateChap, 'vi-VN-NamMinhNeural') ||
-          resolveChapterVoiceAudioUrl(candidateChap, 'vi-VN-HoaiMyNeural');
+          resolveChapterVoiceAudioUrl(candidateChap, 'vi-VN-HoaiMyNeural') ||
+          ''
+        ).trim();
 
         if (syncNextMp3Url) {
-          const targetVoice =
-            isPrefetchedMatch && prefetched?.mp3Url
-              ? prefetched.resolvedVoice
-              : resolveChapterVoiceAudioUrl(candidateChap, voiceIdRef.current)
-              ? voiceIdRef.current
-              : resolveChapterVoiceAudioUrl(candidateChap, 'vi-VN-NamMinhNeural')
-              ? 'vi-VN-NamMinhNeural'
-              : 'vi-VN-HoaiMyNeural';
+          acquireAdvanceLock();
+          try {
+            // BẮT BUỘC: Gán audio.src và gọi audio.play() ĐỒNG BỘ NGAY LẬP TỨC trước mọi setState / await để OS không cắt phiên nền
+            audio.src = syncNextMp3Url;
+            applyPlaybackRateLock(audio, playbackRateRef.current);
+            const syncPlayPromise = audio.play();
+            if (syncPlayPromise && typeof syncPlayPromise.catch === 'function') {
+              syncPlayPromise.catch(() => {});
+            }
+            activeAudioChapterIdRef.current = candidateChap.id;
+            activeAudioSrcRef.current = syncNextMp3Url;
 
-          nextChapterRef.current = null;
-          nextAudioUrlRef.current = '';
-          prefetchedIdRef.current = '';
+            const targetVoice =
+              isPrefetchedMatch && prefetched?.mp3Url
+                ? prefetched.resolvedVoice
+                : resolveChapterVoiceAudioUrl(candidateChap, voiceIdRef.current)
+                ? voiceIdRef.current
+                : resolveChapterVoiceAudioUrl(candidateChap, 'vi-VN-NamMinhNeural')
+                ? 'vi-VN-NamMinhNeural'
+                : 'vi-VN-HoaiMyNeural';
 
-          lastAutoAdvancedRef.current = {
-            key: makeChapterCacheKey(novel.id, candidateChap.id),
-            at: Date.now(),
-          };
-          const nextNonce = ++playbackSessionIdRef.current;
-          activeNovelRef.current = novel;
-          activeChapterRef.current = candidateChap;
-          voiceIdRef.current = targetVoice;
+            nextChapterRef.current = null;
+            nextAudioUrlRef.current = '';
+            prefetchedIdRef.current = '';
 
-          // Gọi trực tiếp playDirectMp3Url ĐỒNG BỘ: gán audio.src = syncNextMp3Url & gọi audio.play() ngay trước bất kỳ await nào
-          playDirectMp3Url(novel, candidateChap, syncNextMp3Url, nextNonce, {
-            isAutoAdvance: true,
-          });
+            lastAutoAdvancedRef.current = {
+              key: makeChapterCacheKey(curNovel.id, candidateChap.id),
+              at: Date.now(),
+            };
+            const nextNonce = ++playbackSessionIdRef.current;
+            activeNovelRef.current = curNovel;
+            activeChapterRef.current = candidateChap;
+            currentChapterRef.current = candidateChap;
+            voiceIdRef.current = targetVoice;
 
-          setActiveChapter(candidateChap);
-          setVoiceIdState(targetVoice);
-          broadcastAudioChapterChange(novel, candidateChap);
-          syncListeningProgressToDatabase(novel, candidateChap, 0);
+            void playDirectMp3Url(curNovel, candidateChap, syncNextMp3Url, nextNonce, {
+              isAutoAdvance: true,
+              alreadyStartedSync: true,
+              syncPlayPromise,
+            }).finally(() => {
+              releaseAdvanceLock();
+            });
+
+            setActiveChapter(candidateChap);
+            setVoiceIdState(targetVoice);
+            broadcastAudioChapterChange(curNovel, candidateChap);
+            syncListeningProgressToDatabase(curNovel, candidateChap, 0);
+          } catch {
+            releaseAdvanceLock();
+          }
           return;
         }
 
         // 2. Nếu chương kế tiếp không có MP3 nhưng đã tải sẵn văn bản Giọng Máy trong nextChapterRef -> nối tiếng ngay lập tức
         if (isPrefetchedMatch && prefetched && prefetched.chunks.length > 0) {
-          const nextChunks = [...prefetched.chunks];
-          nextChapterRef.current = null;
-          nextAudioUrlRef.current = '';
-          prefetchedIdRef.current = '';
+          acquireAdvanceLock();
+          try {
+            const nextChunks = [...prefetched.chunks];
+            nextChapterRef.current = null;
+            nextAudioUrlRef.current = '';
+            prefetchedIdRef.current = '';
 
-          lastAutoAdvancedRef.current = {
-            key: makeChapterCacheKey(novel.id, candidateChap.id),
-            at: Date.now(),
-          };
-          playbackSessionIdRef.current += 1;
-          activeNovelRef.current = novel;
-          activeChapterRef.current = candidateChap;
-          isDirectMp3Ref.current = false;
-          voiceIdRef.current = 'device-fallback';
-          queueChunksRef.current = nextChunks;
-          chunksRef.current = nextChunks;
-          currentChunkIndexRef.current = 0;
-          activeQueueIndexRef.current = 0;
-          isPlaybackActiveRef.current = true;
+            lastAutoAdvancedRef.current = {
+              key: makeChapterCacheKey(curNovel.id, candidateChap.id),
+              at: Date.now(),
+            };
+            playbackSessionIdRef.current += 1;
+            activeNovelRef.current = curNovel;
+            activeChapterRef.current = candidateChap;
+            currentChapterRef.current = candidateChap;
+            isDirectMp3Ref.current = false;
+            voiceIdRef.current = 'device-fallback';
+            queueChunksRef.current = nextChunks;
+            chunksRef.current = nextChunks;
+            currentChunkIndexRef.current = 0;
+            activeQueueIndexRef.current = 0;
+            isPlaybackActiveRef.current = true;
 
-          setIsDirectMp3(false);
-          setActiveChapter(candidateChap);
-          setVoiceIdState('device-fallback');
-          setChunks(nextChunks);
-          setCurrentChunkIndex(0);
-          setIsPlaying(true);
-          setAudioError(null);
-          setFallbackNotice(null);
+            setIsDirectMp3(false);
+            setActiveChapter(candidateChap);
+            setVoiceIdState('device-fallback');
+            setChunks(nextChunks);
+            setCurrentChunkIndex(0);
+            setIsPlaying(true);
+            setAudioError(null);
+            setFallbackNotice(null);
 
-          backgroundAudioManager.startBackgroundPlayback({
-            title: formatChapterTitleForTTS(candidateChap),
-            artist: `${novel.title} • Giọng Máy`,
-            album: 'Đạo Tâm',
-            coverImage: novel.coverImage,
-            onPlay: () => {
-              resumeRef.current();
-            },
-            onPause: () => {
-              pauseRef.current();
-            },
-            onNext: () => {
-              playNextChapterRef.current();
-            },
-            onPrev: () => {
-              playPrevChapterRef.current();
-            },
-          });
+            backgroundAudioManager.startBackgroundPlayback({
+              title: formatChapterTitleForTTS(candidateChap),
+              artist: `${curNovel.title} • Giọng Máy`,
+              album: 'Đạo Tâm',
+              coverImage: curNovel.coverImage,
+              onPlay: () => {
+                resumeRef.current();
+              },
+              onPause: () => {
+                pauseRef.current();
+              },
+              onNext: () => {
+                handleNextRef.current();
+              },
+              onPrev: () => {
+                handlePrevRef.current();
+              },
+            });
 
-          broadcastAudioChapterChange(novel, candidateChap);
-          syncListeningProgressToDatabase(novel, candidateChap, 0);
-          isAdvancingRef.current = false;
-          isAdvancingChapterRef.current = false;
-          playChunkRef.current(0);
+            broadcastAudioChapterChange(curNovel, candidateChap);
+            syncListeningProgressToDatabase(curNovel, candidateChap, 0);
+            void playChunkRef.current(0).finally(() => {
+              releaseAdvanceLock();
+            });
+          } catch {
+            releaseAdvanceLock();
+          }
           return;
         }
 
         // 3. Dự phòng nếu người dùng tua sát cuối chương trước khi prefetch xong
-        playNextChapterRef.current();
+        acquireAdvanceLock();
+        void autoAdvanceNextChapterRef.current().finally(() => {
+          releaseAdvanceLock();
+        });
       };
 
       audio.onerror = () => {
@@ -2550,6 +2832,9 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         if (!options?.isAutoAdvance) {
           audio.load();
         }
+      } else {
+        activeAudioChapterIdRef.current = chapter.id;
+        activeAudioSrcRef.current = cleanMp3Url;
       }
       applyPlaybackRateLock(audio, playbackRateRef.current);
 
@@ -2565,22 +2850,25 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           pauseRef.current();
         },
         onNext: () => {
-          playNextChapterRef.current();
+          handleNextRef.current();
         },
         onPrev: () => {
-          playPrevChapterRef.current();
+          handlePrevRef.current();
         },
       });
 
       const attemptPlay = async (allowAbortRetry: boolean): Promise<void> => {
         try {
           applyPlaybackRateLock(audio, playbackRateRef.current);
-          await audio.play();
+          if (allowAbortRetry && options?.alreadyStartedSync && options?.syncPlayPromise) {
+            await options.syncPlayPromise;
+          } else {
+            await audio.play();
+          }
           if (!isMp3SessionValid()) return;
           applyPlaybackRateLock(audio, playbackRateRef.current);
           backgroundAudioManager.setPlaybackState('playing');
-          isAdvancingRef.current = false;
-          isAdvancingChapterRef.current = false;
+          releaseAdvanceLock();
           advanceErrorRetryCountRef.current = 0;
           setIsLoading(false);
           setIsPlaying(true);
@@ -2593,6 +2881,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
               await attemptPlay(false);
               return;
             }
+            releaseAdvanceLock();
             setIsLoading(false);
             return;
           }
@@ -2600,11 +2889,11 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             setIsLoading(false);
             setIsPlaying(false);
             isPlaybackActiveRef.current = false;
-            isAdvancingRef.current = false;
-            isAdvancingChapterRef.current = false;
+            releaseAdvanceLock();
             backgroundAudioManager.pauseBackgroundPlayback();
             return;
           }
+          releaseAdvanceLock();
           scheduleNetworkRecovery('error');
         }
       };
@@ -2612,6 +2901,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       await attemptPlay(true);
     },
     [
+      acquireAdvanceLock,
       applyPlaybackRateLock,
       broadcastAudioChapterChange,
       clearNetworkRecoveryTimer,
@@ -2620,6 +2910,8 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       formatVoiceArtistLabel,
       isChapterPlayableNow,
       preloadChapterForAudio,
+      releaseAdvanceLock,
+      resolveNeighborChapter,
       stopDeviceSpeechSynthesis,
       stopSingleAudioElement,
       syncListeningProgressToDatabase,
@@ -2649,7 +2941,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             audio &&
             activeAudioChapterIdRef.current === activeChapterRef.current.id &&
             activeAudioSrcRef.current === directUrl &&
-            Boolean(audio.src) &&
+            Boolean(audio.currentSrc || audio.src) &&
             audio.readyState >= 1 &&
             !audio.ended &&
             !audio.error
@@ -2670,8 +2962,8 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
                 coverImage: activeNovelRef.current.coverImage,
                 onPlay: () => resumeRef.current(),
                 onPause: () => pauseRef.current(),
-                onNext: () => playNextChapterRef.current(),
-                onPrev: () => playPrevChapterRef.current(),
+                onNext: () => handleNextRef.current(),
+                onPrev: () => handlePrevRef.current(),
               });
               return;
             } catch (err: any) {
@@ -2702,7 +2994,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         prefetchAbortRef.current = new AbortController();
       }
       isPlaybackActiveRef.current = true;
-      isAdvancingChapterRef.current = false;
+      releaseAdvanceLock();
       setIsPlaying(true);
       const targetQueueIdx =
         startIndex !== undefined
@@ -2716,6 +3008,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       applyPlaybackRateLock,
       formatVoiceArtistLabel,
       playDirectMp3Url,
+      releaseAdvanceLock,
       resolveQueueIndexForChapterChunk,
       setIsBarVisible,
     ]
@@ -2760,7 +3053,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         audio &&
         activeAudioChapterIdRef.current === activeChapterRef.current.id &&
         activeAudioSrcRef.current === directUrl &&
-        Boolean(audio.src) &&
+        Boolean(audio.currentSrc || audio.src) &&
         audio.readyState >= 1 &&
         !audio.ended &&
         !audio.error
@@ -2781,8 +3074,8 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             coverImage: activeNovelRef.current.coverImage,
             onPlay: () => resumeRef.current(),
             onPause: () => pauseRef.current(),
-            onNext: () => playNextChapterRef.current(),
-            onPrev: () => playPrevChapterRef.current(),
+            onNext: () => handleNextRef.current(),
+            onPrev: () => handlePrevRef.current(),
           });
           return;
         } catch (err: any) {
@@ -2867,10 +3160,10 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         : Math.max(0, currentChunkIndexRef.current);
 
     isPlaybackActiveRef.current = true;
-    isAdvancingChapterRef.current = false;
+    releaseAdvanceLock();
     setIsPlaying(true);
     await playChunkRef.current(targetQueueIdx);
-  }, [playDirectMp3Url, setIsBarVisible]);
+  }, [playDirectMp3Url, releaseAdvanceLock, setIsBarVisible]);
 
   const togglePlay = useCallback(() => {
     if (isPlaying) {
@@ -2891,11 +3184,11 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         prefetchAbortRef.current = new AbortController();
       }
       isPlaybackActiveRef.current = true;
-      isAdvancingChapterRef.current = false;
+      releaseAdvanceLock();
       const targetQueueIdx = resolveQueueIndexForChapterChunk(index);
       await playChunkRef.current(targetQueueIdx);
     },
-    [resolveQueueIndexForChapterChunk]
+    [releaseAdvanceLock, resolveQueueIndexForChapterChunk]
   );
 
   const handleSkipNext = useCallback(async () => {
@@ -2912,12 +3205,12 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       isAudioModeRef.current = true;
       setIsAudioMode(true);
       isPlaybackActiveRef.current = true;
-      isAdvancingChapterRef.current = false;
+      releaseAdvanceLock();
       await playChunkRef.current(nextQueueIdx);
     } else if (autoNextRef.current) {
-      await playNextChapterRef.current();
+      await handleNextRef.current();
     }
-  }, [seekToTime]);
+  }, [releaseAdvanceLock, seekToTime]);
 
   const handleSkipPrev = useCallback(async () => {
     if (isDirectMp3Ref.current) {
@@ -2932,9 +3225,9 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     isAudioModeRef.current = true;
     setIsAudioMode(true);
     isPlaybackActiveRef.current = true;
-    isAdvancingChapterRef.current = false;
+    releaseAdvanceLock();
     await playChunkRef.current(prevQueueIdx);
-  }, [seekToTime]);
+  }, [releaseAdvanceLock, seekToTime]);
 
   useEffect(() => {
     skipNextRef.current = handleSkipNext;
@@ -2993,8 +3286,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       nextChapterRef.current = null;
       nextAudioUrlRef.current = '';
       prefetchedIdRef.current = '';
-      isAdvancingRef.current = false;
-      isAdvancingChapterRef.current = false;
+      releaseAdvanceLock();
       advanceErrorRetryCountRef.current = 0;
 
       if (wasActive) {
@@ -3007,7 +3299,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         );
       }
     },
-    [stopAllAudioOutputs]
+    [releaseAdvanceLock, stopAllAudioOutputs]
   );
 
   const setPlaybackRate = useCallback(
@@ -3059,12 +3351,13 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       autoStart = true,
       chapterList?: Chapter[],
       userExplicitAction = false,
-      options?: { isAutoAdvance?: boolean; startChunkIndex?: number }
+      options?: { isAutoAdvance?: boolean; startChunkIndex?: number; startFromBeginning?: boolean }
     ) => {
       const chapterRequestKey = makeChapterCacheKey(novel.id, chapter.id);
 
       // Chặn gọi đè (echo) từ ChapterReader useEffect ngay sau khi AudioContext vừa tự chuyển chương thành công
       if (
+        !userExplicitAction &&
         !options?.isAutoAdvance &&
         options?.startChunkIndex === undefined &&
         lastAutoAdvancedRef.current?.key === chapterRequestKey &&
@@ -3076,9 +3369,8 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
       // Chặn tuyệt đối phát MP3 / đọc trước đối với chương chưa đến giờ phát hành (hoặc đang ẩn) với độc giả
       if (!isChapterPlayableNow(novel, chapter)) {
-        inFlightChapterLoadKeyRef.current = '';
-        isAdvancingRef.current = false;
-        isAdvancingChapterRef.current = false;
+        inFlightChapterLoadKeyRef.current = null;
+        releaseAdvanceLock();
         stopAllAudioOutputs(false);
         const pubAt = getChapterPublishAt(chapter);
         setAudioError(
@@ -3091,20 +3383,20 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         return;
       }
 
-      if (
-        !userExplicitAction &&
-        !options?.isAutoAdvance &&
-        inFlightChapterLoadKeyRef.current === chapterRequestKey
-      ) {
+      if (userExplicitAction) {
+        releaseAdvanceLock();
+        inFlightChapterLoadKeyRef.current = null;
+      } else if (!options?.isAutoAdvance && inFlightChapterLoadKeyRef.current === chapterRequestKey) {
         return;
       }
       inFlightChapterLoadKeyRef.current = chapterRequestKey;
 
       const currentNonce = ++playbackSessionIdRef.current;
-      isAdvancingChapterRef.current = false;
-      isAdvancingRef.current = false;
-      directMp3PreloadedForRef.current.clear();
       const isAutoAdvance = Boolean(options?.isAutoAdvance);
+      if (!isAutoAdvance) {
+        releaseAdvanceLock();
+      }
+      directMp3PreloadedForRef.current.clear();
       if (!isAutoAdvance) {
         advanceErrorRetryCountRef.current = 0;
         nextChapterRef.current = null;
@@ -3115,10 +3407,23 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       const isSavedDisabled = safeGetItem('daotam_audio_bar_visible') === 'false';
       const willActivateAudio = autoStart && (!isSavedDisabled || userExplicitAction);
 
+      const existingAudio = audioRef.current;
+      const isAudioAlreadyPlayingTarget = Boolean(
+        !options?.startChunkIndex &&
+          !options?.startFromBeginning &&
+          existingAudio &&
+          activeAudioChapterIdRef.current === chapter.id &&
+          activeAudioSrcRef.current &&
+          (existingAudio.currentSrc === activeAudioSrcRef.current ||
+            existingAudio.src === activeAudioSrcRef.current) &&
+          !existingAudio.error &&
+          !existingAudio.ended
+      );
+
       clearNetworkRecoveryTimer();
       setNetworkStatusMessage(null);
       resetPrefetchAbortController();
-      if (!isAutoAdvance) {
+      if (!isAutoAdvance && !isAudioAlreadyPlayingTarget) {
         stopAllAudioOutputs(false);
       } else {
         stopDeviceSpeechSynthesis();
@@ -3199,6 +3504,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       setActiveChapter(effectiveChapter);
       activeNovelRef.current = novel;
       activeChapterRef.current = effectiveChapter;
+      currentChapterRef.current = effectiveChapter;
 
       if (!isSavedDisabled || userExplicitAction) {
         setIsBarVisible(true);
@@ -3219,7 +3525,9 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       if (!explicitForThisChapter) {
         isUserExplicitDeviceVoiceRef.current = false;
         explicitChapterVoiceRef.current = null;
-        preferredVoiceIdRef.current = 'vi-VN-NamMinhNeural';
+        if (isDeviceFallbackVoice(preferredVoiceIdRef.current)) {
+          preferredVoiceIdRef.current = 'vi-VN-NamMinhNeural';
+        }
       } else {
         isUserExplicitDeviceVoiceRef.current = isExplicitDeviceForThisChapter;
         preferredVoiceIdRef.current = explicitForThisChapter.voiceId;
@@ -3357,6 +3665,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             safeSetItem('daotam_audio_active', 'true');
             await playDirectMp3Url(effectiveNovel, effectiveChapter, directAudioUrl, currentNonce, {
               isAutoAdvance,
+              startFromBeginning: options?.startFromBeginning,
             });
           } else {
             isDirectMp3Ref.current = true;
@@ -3468,7 +3777,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
                           effectiveChapter,
                           resolvedAfterFetch,
                           currentNonce,
-                          { isAutoAdvance }
+                          { isAutoAdvance, startFromBeginning: options?.startFromBeginning }
                         );
                       } else {
                         isDirectMp3Ref.current = true;
@@ -3498,6 +3807,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         const manualStart = options?.startChunkIndex;
         const resumeChunkIdx =
           !isAutoAdvance &&
+          !options?.startFromBeginning &&
           typeof manualStart === 'number' &&
           Number.isInteger(manualStart) &&
           manualStart >= 0 &&
@@ -3530,8 +3840,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           await playChunkRef.current(resumeChunkIdx);
         } else {
           isPlaybackActiveRef.current = false;
-          isAdvancingRef.current = false;
-          isAdvancingChapterRef.current = false;
+          releaseAdvanceLock();
           if (
             isAutoAdvance &&
             willActivateAudio &&
@@ -3539,16 +3848,11 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             advanceErrorRetryCountRef.current < MAX_AUTO_ADVANCE_RETRIES
           ) {
             advanceErrorRetryCountRef.current += 1;
-            const nextFallback = findNextChapterFor(effectiveChapter);
-            if (nextFallback && isChapterPlayableNow(novel, nextFallback)) {
-              isAdvancingRef.current = true;
-              isAdvancingChapterRef.current = true;
-              playNextChapterRef.current().catch(() => {
-                isAdvancingRef.current = false;
-                isAdvancingChapterRef.current = false;
-              });
-              return;
-            }
+            acquireAdvanceLock();
+            void autoAdvanceNextChapterRef.current().finally(() => {
+              releaseAdvanceLock();
+            });
+            return;
           }
           setIsPlaying(false);
           setIsLoading(false);
@@ -3559,20 +3863,27 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           }
         }
       } finally {
+        if (currentNonce === playbackSessionIdRef.current) {
+          releaseAdvanceLock();
+        }
         if (inFlightChapterLoadKeyRef.current === chapterRequestKey) {
           inFlightChapterLoadKeyRef.current = null;
         }
       }
     },
     [
+      acquireAdvanceLock,
       clearNetworkRecoveryTimer,
-      findNextChapterFor,
+      filterPlayableChapters,
       isChapterPlayableNow,
       playDirectMp3Url,
+      releaseAdvanceLock,
       resetPrefetchAbortController,
+      saveListeningProgressLocal,
       setIsBarVisible,
       stopAllAudioOutputs,
       stopDeviceSpeechSynthesis,
+      stopSingleAudioElement,
       syncListeningProgressToDatabase,
     ]
   );
@@ -3581,32 +3892,30 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     playChapterRef.current = playChapter;
   }, [playChapter]);
 
-  const handlePlayNextChapter = useCallback(async () => {
-    if (!isAudioModeRef.current) {
-      isAdvancingRef.current = false;
-      isAdvancingChapterRef.current = false;
+  const handleAutoAdvanceNextChapter = useCallback(async () => {
+    if (!isAudioModeRef.current || !autoNextRef.current) {
+      releaseAdvanceLock();
       pause();
       return;
     }
 
-    const curChapter = activeChapterRef.current;
+    const curChapter = currentChapterRef.current || activeChapterRef.current;
     const curNovel = activeNovelRef.current;
-    const list = filterPlayableChapters(curNovel, chaptersListRef.current);
-    if (!curChapter || !curNovel || (list?.length || 0) === 0) {
-      isAdvancingRef.current = false;
-      isAdvancingChapterRef.current = false;
+    if (!curChapter || !curNovel) {
+      releaseAdvanceLock();
       stop();
       return;
     }
 
-    const curIdx = list.findIndex(
-      (c) => c.id === curChapter.id || Number(c.number) === Number(curChapter.number)
-    );
-    if (curIdx >= 0 && curIdx < (list?.length || 0) - 1) {
-      const rawNextChap = list[curIdx + 1];
-      if (!isChapterPlayableNow(curNovel, rawNextChap)) {
-        isAdvancingRef.current = false;
-        isAdvancingChapterRef.current = false;
+    acquireAdvanceLock();
+    try {
+      const { target: rawNextChap, updatedList } = await resolveNeighborChapter(
+        curNovel,
+        curChapter,
+        'next'
+      );
+      if (!rawNextChap || !isChapterPlayableNow(curNovel, rawNextChap)) {
+        releaseAdvanceLock();
         stop();
         return;
       }
@@ -3622,35 +3931,127 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       nextAudioUrlRef.current = '';
       prefetchedIdRef.current = '';
 
-      // Ghi dấu auto-advance & cập nhật activeChapterRef trước khi phát sự kiện để ChapterReader không gọi đè playChapter
       lastAutoAdvancedRef.current = {
         key: makeChapterCacheKey(curNovel.id, nextChap.id),
         at: Date.now(),
       };
       activeChapterRef.current = nextChap;
+      currentChapterRef.current = nextChap;
       setActiveChapter(nextChap);
       broadcastAudioChapterChange(curNovel, nextChap);
 
-      await playChapter(curNovel, nextChap, true, list, false, { isAutoAdvance: true });
-    } else {
-      isAdvancingRef.current = false;
-      isAdvancingChapterRef.current = false;
-      stop();
+      await playChapter(curNovel, nextChap, true, updatedList, false, {
+        isAutoAdvance: true,
+        startFromBeginning: true,
+      });
+    } catch {
+      // Lỗi đã được xử lý an toàn trong finally
+    } finally {
+      releaseAdvanceLock();
     }
-  }, [broadcastAudioChapterChange, filterPlayableChapters, isChapterPlayableNow, pause, playChapter, stop]);
+  }, [
+    acquireAdvanceLock,
+    broadcastAudioChapterChange,
+    isChapterPlayableNow,
+    pause,
+    playChapter,
+    releaseAdvanceLock,
+    resolveNeighborChapter,
+    stop,
+  ]);
+
+  const handlePlayNextChapter = useCallback(async () => {
+    // Nút bấm Chương sau của người dùng (web & màn hình khóa): chủ động mở khóa & hủy phiên cũ, không bao giờ bị kẹt
+    releaseAdvanceLock();
+    inFlightChapterLoadKeyRef.current = null;
+    advanceErrorRetryCountRef.current = 0;
+
+    const curChapter = currentChapterRef.current || activeChapterRef.current;
+    const curNovel = activeNovelRef.current;
+    if (!curChapter || !curNovel) return;
+
+    const clickNonce = ++playbackSessionIdRef.current;
+    stopDeviceSpeechSynthesis();
+    isAudioModeRef.current = true;
+    setIsAudioMode(true);
+    setIsBarVisible(true);
+    setAudioError(null);
+
+    try {
+      const { target: rawNextChap, updatedList } = await resolveNeighborChapter(
+        curNovel,
+        curChapter,
+        'next'
+      );
+      if (clickNonce !== playbackSessionIdRef.current) return;
+      if (!rawNextChap || !isChapterPlayableNow(curNovel, rawNextChap)) {
+        return;
+      }
+
+      const prefetched = nextChapterRef.current;
+      const isPrefetchedMatch = Boolean(
+        prefetched &&
+          prefetched.novelId === curNovel.id &&
+          prefetched.chapter.id === rawNextChap.id
+      );
+      const nextChap = isPrefetchedMatch && prefetched ? prefetched.chapter : rawNextChap;
+      nextChapterRef.current = null;
+      nextAudioUrlRef.current = '';
+      prefetchedIdRef.current = '';
+
+      lastAutoAdvancedRef.current = {
+        key: makeChapterCacheKey(curNovel.id, nextChap.id),
+        at: Date.now(),
+      };
+      activeChapterRef.current = nextChap;
+      currentChapterRef.current = nextChap;
+      setActiveChapter(nextChap);
+      broadcastAudioChapterChange(curNovel, nextChap);
+
+      await playChapter(curNovel, nextChap, true, updatedList, true, {
+        startFromBeginning: true,
+      });
+    } finally {
+      releaseAdvanceLock();
+    }
+  }, [
+    broadcastAudioChapterChange,
+    isChapterPlayableNow,
+    playChapter,
+    releaseAdvanceLock,
+    resolveNeighborChapter,
+    setIsBarVisible,
+    stopDeviceSpeechSynthesis,
+  ]);
 
   const handlePlayPrevChapter = useCallback(async () => {
-    const curChapter = activeChapterRef.current;
-    const curNovel = activeNovelRef.current;
-    const list = filterPlayableChapters(curNovel, chaptersListRef.current);
-    if (!curChapter || !curNovel || (list?.length || 0) === 0) return;
+    // Nút bấm Chương trước của người dùng (web & màn hình khóa): chủ động mở khóa & hủy phiên cũ, không bao giờ bị kẹt
+    releaseAdvanceLock();
+    inFlightChapterLoadKeyRef.current = null;
+    advanceErrorRetryCountRef.current = 0;
 
-    const curIdx = list.findIndex(
-      (c) => c.id === curChapter.id || Number(c.number) === Number(curChapter.number)
-    );
-    if (curIdx > 0) {
-      const prevChap = list[curIdx - 1];
-      if (!isChapterPlayableNow(curNovel, prevChap)) return;
+    const curChapter = currentChapterRef.current || activeChapterRef.current;
+    const curNovel = activeNovelRef.current;
+    if (!curChapter || !curNovel) return;
+
+    const clickNonce = ++playbackSessionIdRef.current;
+    stopDeviceSpeechSynthesis();
+    isAudioModeRef.current = true;
+    setIsAudioMode(true);
+    setIsBarVisible(true);
+    setAudioError(null);
+
+    try {
+      const { target: prevChap, updatedList } = await resolveNeighborChapter(
+        curNovel,
+        curChapter,
+        'prev'
+      );
+      if (clickNonce !== playbackSessionIdRef.current) return;
+      if (!prevChap || !isChapterPlayableNow(curNovel, prevChap)) {
+        return;
+      }
+
       nextChapterRef.current = null;
       nextAudioUrlRef.current = '';
       prefetchedIdRef.current = '';
@@ -3659,19 +4060,57 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         at: Date.now(),
       };
       activeChapterRef.current = prevChap;
+      currentChapterRef.current = prevChap;
       setActiveChapter(prevChap);
       broadcastAudioChapterChange(curNovel, prevChap);
-      await playChapter(curNovel, prevChap, true, list, true);
+
+      await playChapter(curNovel, prevChap, true, updatedList, true, {
+        startFromBeginning: true,
+      });
+    } finally {
+      releaseAdvanceLock();
     }
-  }, [broadcastAudioChapterChange, filterPlayableChapters, isChapterPlayableNow, playChapter]);
+  }, [
+    broadcastAudioChapterChange,
+    isChapterPlayableNow,
+    playChapter,
+    releaseAdvanceLock,
+    resolveNeighborChapter,
+    setIsBarVisible,
+    stopDeviceSpeechSynthesis,
+  ]);
 
   useEffect(() => {
+    autoAdvanceNextChapterRef.current = handleAutoAdvanceNextChapter;
     playNextChapterRef.current = handlePlayNextChapter;
     playPrevChapterRef.current = handlePlayPrevChapter;
-  }, [handlePlayNextChapter, handlePlayPrevChapter]);
+    handleNextRef.current = handlePlayNextChapter;
+    handlePrevRef.current = handlePlayPrevChapter;
+  }, [handleAutoAdvanceNextChapter, handlePlayNextChapter, handlePlayPrevChapter]);
+
+  // Đồng bộ liên tục các handler màn hình khóa (MediaSession) với hàm chuyển chương & điều khiển mới nhất
+  useEffect(() => {
+    if (!isBarVisible) return;
+    backgroundAudioManager.updateActionCallbacks({
+      onPlay: () => {
+        resumeRef.current();
+      },
+      onPause: () => {
+        pauseRef.current();
+      },
+      onNext: () => {
+        handleNextRef.current();
+      },
+      onPrev: () => {
+        handlePrevRef.current();
+      },
+    });
+    backgroundAudioManager.registerMediaSessionHandlers();
+  }, [isBarVisible, isPlaying, activeChapter?.id]);
 
   const closeBar = useCallback(() => {
     stop();
+    backgroundAudioManager.stopBackgroundPlayback();
     setAudioError(null);
     setFallbackNotice(null);
     setIsBarVisible(false);
