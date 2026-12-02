@@ -3240,15 +3240,31 @@ function DaoTamApp() {
         const isDifferent =
           curChap.id !== detail.chapter.id ||
           Number(curChap.number) !== Number(detail.chapter.number);
-        if (isDifferent) {
+        const curHasContent = Boolean(curChap.content && curChap.content.trim().length > 0);
+        const incomingHasContent = Boolean(
+          detail.chapter.content && detail.chapter.content.trim().length > 0
+        );
+        if (isDifferent || (!curHasContent && incomingHasContent)) {
           const matchedFullChapter =
             (curNovel.chapters || []).find(
               (c) =>
                 c.id === detail.chapter!.id ||
                 Number(c.number) === Number(detail.chapter!.number)
             ) || detail.chapter;
+          const resolvedContent =
+            (detail.chapter.content && detail.chapter.content.trim()
+              ? detail.chapter.content
+              : matchedFullChapter.content && matchedFullChapter.content.trim()
+              ? matchedFullChapter.content
+              : !isDifferent && curChap.content
+              ? curChap.content
+              : '') || '';
           const mergedChapter: Chapter = {
             ...matchedFullChapter,
+            title: detail.chapter.title || matchedFullChapter.title,
+            ...(detail.chapter.wordCount || matchedFullChapter.wordCount
+              ? { wordCount: detail.chapter.wordCount || matchedFullChapter.wordCount }
+              : {}),
             ...(detail.chapter.audioUrl ? { audioUrl: detail.chapter.audioUrl } : {}),
             ...(detail.chapter.audioUrlMale ? { audioUrlMale: detail.chapter.audioUrlMale } : {}),
             ...(detail.chapter.audioUrlFemale ? { audioUrlFemale: detail.chapter.audioUrlFemale } : {}),
@@ -3257,9 +3273,7 @@ function DaoTamApp() {
             ...(detail.chapter.audio ? { audio: detail.chapter.audio } : {}),
             ...(detail.chapter.femaleAudioUrl ? { femaleAudioUrl: detail.chapter.femaleAudioUrl } : {}),
             ...(detail.chapter.mp3Female ? { mp3Female: detail.chapter.mp3Female } : {}),
-            ...(detail.chapter.content && !matchedFullChapter.content
-              ? { content: detail.chapter.content }
-              : {}),
+            ...(resolvedContent ? { content: resolvedContent } : {}),
           };
           const canAccessAudioChapter = isChapterVisibleToReader(
             mergedChapter,
@@ -3268,12 +3282,34 @@ function DaoTamApp() {
           if (!canAccessAudioChapter) return;
           selectedChapterRef.current = mergedChapter;
           setSelectedChapter(mergedChapter);
-          const slugOrId = (curNovel.slug && curNovel.slug.trim()) || normalizeStoryId(curNovel.id) || curNovel.id;
-          const targetPath = `/truyen/${encodeURIComponent(slugOrId)}/chuong-${mergedChapter.number}`;
-          if (window.location.pathname !== targetPath) {
-            navigate(targetPath, { replace: true });
+
+          const existingChapters = Array.isArray(curNovel.chapters) ? curNovel.chapters : [];
+          const existingIdx = existingChapters.findIndex(
+            (c) =>
+              c.id === mergedChapter.id || Number(c.number) === Number(mergedChapter.number)
+          );
+          const nextChapters =
+            existingIdx >= 0
+              ? existingChapters.map((c, idx) => (idx === existingIdx ? { ...c, ...mergedChapter } : c))
+              : [...existingChapters, mergedChapter].sort(
+                  (a, b) => (Number(a.number) || 0) - (Number(b.number) || 0)
+                );
+          const updatedNovel: Novel = {
+            ...curNovel,
+            chapters: nextChapters,
+          };
+          selectedNovelRef.current = updatedNovel;
+          setSelectedNovel(updatedNovel);
+
+          if (isDifferent) {
+            const slugOrId =
+              (curNovel.slug && curNovel.slug.trim()) || normalizeStoryId(curNovel.id) || curNovel.id;
+            const targetPath = `/truyen/${encodeURIComponent(slugOrId)}/chuong-${mergedChapter.number}`;
+            if (window.location.pathname !== targetPath) {
+              navigate(targetPath, { replace: true });
+            }
+            window.scrollTo({ top: 0, behavior: 'smooth' });
           }
-          window.scrollTo({ top: 0, behavior: 'smooth' });
         }
       }
     };
@@ -3487,7 +3523,9 @@ function DaoTamApp() {
           );
         });
 
-      let foundNovel = findInList(novels);
+      let foundNovel =
+        findInList(novels) ||
+        (selectedNovelRef.current ? findInList([selectedNovelRef.current]) : undefined);
 
       const applyResolvedNovel = async (novelItem: Novel) => {
         if (authorChaptersMatch) {
@@ -3592,6 +3630,44 @@ function DaoTamApp() {
           const chapNum = parseInt(rawChapParam.replace(/[^0-9]/g, ''), 10);
           const ownerOrAdmin = isUserOwnerOrAdmin(currentUserRef.current, fullNovel);
 
+          const curSelectedNovel = selectedNovelRef.current;
+          const curSelectedChap = selectedChapterRef.current;
+          const selectedNovelPool =
+            curSelectedNovel &&
+            curSelectedNovel.id === fullNovel.id &&
+            Array.isArray(curSelectedNovel.chapters)
+              ? curSelectedNovel.chapters
+              : [];
+
+          if (selectedNovelPool.length > 0) {
+            const mergedMap = new Map<string, Chapter>();
+            for (const c of fullNovel.chapters) {
+              const k = Number(c.number) > 0 ? `num:${Number(c.number)}` : `id:${c.id}`;
+              mergedMap.set(k, c);
+            }
+            for (const c of selectedNovelPool) {
+              const k = Number(c.number) > 0 ? `num:${Number(c.number)}` : `id:${c.id}`;
+              const existing = mergedMap.get(k);
+              mergedMap.set(
+                k,
+                existing
+                  ? {
+                      ...existing,
+                      ...c,
+                      content:
+                        c.content && c.content.trim() ? c.content : existing.content || '',
+                    }
+                  : c
+              );
+            }
+            fullNovel = {
+              ...fullNovel,
+              chapters: Array.from(mergedMap.values()).sort(
+                (a, b) => (Number(a.number) || 0) - (Number(b.number) || 0)
+              ),
+            };
+          }
+
           let matchedChap =
             fullNovel.chapters.find(
               (c) =>
@@ -3630,6 +3706,48 @@ function DaoTamApp() {
               fullNovel.chapters.find((c) => isChapterVisibleToReader(c, ownerOrAdmin)) ||
               fullNovel.chapters[0] ||
               null;
+          }
+
+          if (
+            matchedChap &&
+            curSelectedNovel?.id === fullNovel.id &&
+            curSelectedChap &&
+            (curSelectedChap.id === matchedChap.id ||
+              Number(curSelectedChap.number) === Number(matchedChap.number))
+          ) {
+            matchedChap = {
+              ...matchedChap,
+              ...(curSelectedChap.content &&
+              curSelectedChap.content.trim() &&
+              !(matchedChap.content && matchedChap.content.trim())
+                ? { content: curSelectedChap.content }
+                : {}),
+              ...(curSelectedChap.wordCount && !matchedChap.wordCount
+                ? { wordCount: curSelectedChap.wordCount }
+                : {}),
+              ...(curSelectedChap.audioUrl && !matchedChap.audioUrl
+                ? { audioUrl: curSelectedChap.audioUrl }
+                : {}),
+              ...(curSelectedChap.audioUrlMale && !matchedChap.audioUrlMale
+                ? { audioUrlMale: curSelectedChap.audioUrlMale }
+                : {}),
+              ...(curSelectedChap.audioUrlFemale && !matchedChap.audioUrlFemale
+                ? { audioUrlFemale: curSelectedChap.audioUrlFemale }
+                : {}),
+              ...(curSelectedChap.mp3Url && !matchedChap.mp3Url
+                ? { mp3Url: curSelectedChap.mp3Url }
+                : {}),
+              ...(curSelectedChap.maleAudioUrl && !matchedChap.maleAudioUrl
+                ? { maleAudioUrl: curSelectedChap.maleAudioUrl }
+                : {}),
+              ...(curSelectedChap.audio && !matchedChap.audio ? { audio: curSelectedChap.audio } : {}),
+              ...(curSelectedChap.femaleAudioUrl && !matchedChap.femaleAudioUrl
+                ? { femaleAudioUrl: curSelectedChap.femaleAudioUrl }
+                : {}),
+              ...(curSelectedChap.mp3Female && !matchedChap.mp3Female
+                ? { mp3Female: curSelectedChap.mp3Female }
+                : {}),
+            };
           }
 
           setSelectedNovel(fullNovel);

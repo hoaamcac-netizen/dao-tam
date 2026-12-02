@@ -218,14 +218,41 @@ export const ChapterReader: React.FC<ChapterReaderProps> = ({
     }
 
     const fetchKey = `${novel?.id || ''}::${chapter?.id || ''}::${chapter?.number ?? ''}`;
+    const ctxActiveChap = audioContextRef.current?.activeChapter;
+    const isSameCtxChap = Boolean(
+      ctxActiveChap &&
+        audioContextRef.current?.activeNovel?.id === novel?.id &&
+        (ctxActiveChap.id === chapter?.id ||
+          Number(ctxActiveChap.number) === Number(chapter?.number))
+    );
+    const ctxRealContent =
+      isSameCtxChap && ctxActiveChap?.content && ctxActiveChap.content.trim().length > 0
+        ? getCleanChapterContent(ctxActiveChap.content)
+        : '';
+    const propRealContent =
+      chapter?.content && chapter.content.trim().length > 0
+        ? getCleanChapterContent(chapter.content)
+        : '';
+    const bestImmediateContent = propRealContent || ctxRealContent;
+
     if (lastFetchedChapterKeyRef.current === fetchKey) {
+      if (bestImmediateContent && !fullContent) {
+        setFullContent(bestImmediateContent);
+        if (!chapter.content && ctxRealContent) {
+          chapter.content = ctxRealContent;
+        }
+        setIsLoadingFullContent(false);
+      }
       return;
     }
     lastFetchedChapterKeyRef.current = fetchKey;
 
-    const initialIsReal = Boolean(chapter?.content && (chapter.content.trim()?.length || 0) > 0);
+    const initialIsReal = Boolean(bestImmediateContent);
     if (initialIsReal) {
-      setFullContent(getCleanChapterContent(chapter.content));
+      setFullContent(bestImmediateContent);
+      if (!chapter.content && ctxRealContent) {
+        chapter.content = ctxRealContent;
+      }
       setIsLoadingFullContent(false);
     } else {
       setFullContent('');
@@ -236,44 +263,55 @@ export const ChapterReader: React.FC<ChapterReaderProps> = ({
     if (novel?.id && (chapter?.id || chapter?.number !== undefined)) {
       fetchFullChapterContent(novel.id, chapter.id, chapter.number, novel.updatedAt)
         .then((res) => {
-          if (!isCancelled && res) {
-            let foundAudioMeta = false;
-            const audioKeys = [
-              'audioUrl',
-              'audioUrlMale',
-              'audioUrlFemale',
-              'mp3Url',
-              'maleAudioUrl',
-              'audio',
-              'femaleAudioUrl',
-              'mp3Female',
-            ] as const;
-            for (const key of audioKeys) {
-              const incoming = typeof res[key] === 'string' ? res[key]!.trim() : '';
-              const existing = typeof chapter[key] === 'string' ? chapter[key]!.trim() : '';
-              if (incoming && incoming !== existing) {
-                chapter[key] = incoming;
-                foundAudioMeta = true;
-              }
+          if (isCancelled) return;
+          if (!res) {
+            if (!initialIsReal) {
+              lastFetchedChapterKeyRef.current = '';
             }
-            if (foundAudioMeta) {
-              setChapterAudioMetaTick((t) => t + 1);
-            }
-            const cleanFetched = getCleanChapterContent(res.content);
-            if (cleanFetched) {
-              setFullContent(cleanFetched);
-              chapter.content = cleanFetched;
-              if (res.wordCount) {
-                chapter.wordCount = res.wordCount;
-              } else {
-                chapter.wordCount = cleanFetched.split(/\s+/).filter(Boolean)?.length || 0;
-              }
-            } else if (!initialIsReal) {
-              setFullContent('');
+            return;
+          }
+          let foundAudioMeta = false;
+          const audioKeys = [
+            'audioUrl',
+            'audioUrlMale',
+            'audioUrlFemale',
+            'mp3Url',
+            'maleAudioUrl',
+            'audio',
+            'femaleAudioUrl',
+            'mp3Female',
+          ] as const;
+          for (const key of audioKeys) {
+            const incoming = typeof res[key] === 'string' ? res[key]!.trim() : '';
+            const existing = typeof chapter[key] === 'string' ? chapter[key]!.trim() : '';
+            if (incoming && incoming !== existing) {
+              chapter[key] = incoming;
+              foundAudioMeta = true;
             }
           }
+          if (foundAudioMeta) {
+            setChapterAudioMetaTick((t) => t + 1);
+          }
+          const cleanFetched = getCleanChapterContent(res.content);
+          if (cleanFetched) {
+            setFullContent(cleanFetched);
+            chapter.content = cleanFetched;
+            if (res.wordCount) {
+              chapter.wordCount = res.wordCount;
+            } else {
+              chapter.wordCount = cleanFetched.split(/\s+/).filter(Boolean)?.length || 0;
+            }
+          } else if (!initialIsReal) {
+            setFullContent('');
+            lastFetchedChapterKeyRef.current = '';
+          }
         })
-        .catch((err) => console.warn('Lỗi fetchFullChapterContent:', err))
+        .catch((err) => {
+          console.warn('Lỗi fetchFullChapterContent:', err);
+          if (!isCancelled && !initialIsReal) {
+            lastFetchedChapterKeyRef.current = '';
+          }
+        })
         .finally(() => {
           if (!isCancelled) setIsLoadingFullContent(false);
         });
@@ -284,7 +322,54 @@ export const ChapterReader: React.FC<ChapterReaderProps> = ({
     return () => {
       isCancelled = true;
     };
-  }, [novel?.id, chapter?.id, chapter?.number, isAccessBlocked]);
+  }, [novel?.id, chapter?.id, chapter?.number, chapter?.content, isAccessBlocked]);
+
+  // Nếu màn hình bị tắt trong lúc chuyển chương khiến lần fetch nền trước bị rớt -> tự tải lại ngay khi bật màn hình
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const handleVisibilityRecovery = () => {
+      if (document.visibilityState !== 'visible') return;
+      if (isAccessBlocked || !novel?.id || (!chapter?.id && chapter?.number === undefined)) return;
+      if (fullContent && fullContent.trim().length > 0) return;
+      if (chapter?.content && chapter.content.trim().length > 0) {
+        setFullContent(getCleanChapterContent(chapter.content));
+        setIsLoadingFullContent(false);
+        return;
+      }
+      const ctxChap = audioContextRef.current?.activeChapter;
+      if (
+        ctxChap &&
+        audioContextRef.current?.activeNovel?.id === novel.id &&
+        (ctxChap.id === chapter.id || Number(ctxChap.number) === Number(chapter.number)) &&
+        ctxChap.content &&
+        ctxChap.content.trim().length > 0
+      ) {
+        const cleanCtx = getCleanChapterContent(ctxChap.content);
+        chapter.content = cleanCtx;
+        setFullContent(cleanCtx);
+        setIsLoadingFullContent(false);
+        return;
+      }
+      setIsLoadingFullContent(true);
+      fetchFullChapterContent(novel.id, chapter.id, chapter.number, novel.updatedAt)
+        .then((res) => {
+          const cleanFetched = getCleanChapterContent(res?.content);
+          if (cleanFetched) {
+            chapter.content = cleanFetched;
+            if (res?.wordCount) chapter.wordCount = res.wordCount;
+            setFullContent(cleanFetched);
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          setIsLoadingFullContent(false);
+        });
+    };
+    document.addEventListener('visibilitychange', handleVisibilityRecovery);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityRecovery);
+    };
+  }, [novel?.id, novel?.updatedAt, chapter?.id, chapter?.number, fullContent, isAccessBlocked]);
 
   useEffect(() => {
     const handleAudioCacheRefresh = (e: Event) => {
@@ -864,6 +949,14 @@ export const ChapterReader: React.FC<ChapterReaderProps> = ({
         ctx.playChapter(novel, chapter, shouldStartPlaying, safeChapters, true).catch((err: any) => {
           console.warn('[ChapterReader] Setup audio for chapter error:', err);
         });
+      }
+    } else {
+      setIsTransitioningChapter(false);
+      if (!fullContent && ctx.activeChapter?.content && ctx.activeChapter.content.trim().length > 0) {
+        const cleanCtx = getCleanChapterContent(ctx.activeChapter.content);
+        chapter.content = cleanCtx;
+        setFullContent(cleanCtx);
+        setIsLoadingFullContent(false);
       }
     }
   }, [novel?.id, chapter?.id, chapter?.number, isChapterUnlocked, isAudioActive, isAccessBlocked]);

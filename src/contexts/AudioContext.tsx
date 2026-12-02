@@ -74,7 +74,9 @@ function writePrefetchedChapterToSession(novelId: string, chapter: Chapter): voi
       id: chapter.id,
       number: chapter.number,
       title: chapter.title,
+      slug: chapter.slug,
       content: chapter.content,
+      wordCount: chapter.wordCount,
       audioUrl: chapter.audioUrl,
       audioUrlMale: chapter.audioUrlMale,
       audioUrlFemale: chapter.audioUrlFemale,
@@ -1373,7 +1375,8 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         prefetchedIdRef.current === prefetchKey &&
         nextChapterRef.current &&
         nextChapterRef.current.novelId === novel.id &&
-        nextChapterRef.current.chapter.id === chapter.id
+        nextChapterRef.current.chapter.id === chapter.id &&
+        Boolean(nextChapterRef.current.chapter.content && nextChapterRef.current.chapter.content.trim())
       ) {
         return Promise.resolve(nextChapterRef.current.chunks);
       }
@@ -1384,7 +1387,11 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       }
 
       prefetchedIdRef.current = prefetchKey;
-      const signal = prefetchAbortRef.current?.signal;
+      // Đảm bảo signal prefetch luôn tươi mới nếu đang ở chế độ Audio (tránh signal aborted cũ chặn N+2)
+      if (!prefetchAbortRef.current || prefetchAbortRef.current.signal.aborted) {
+        prefetchAbortRef.current = new AbortController();
+      }
+      const signal = prefetchAbortRef.current.signal;
 
       const task = (async () => {
         try {
@@ -1392,7 +1399,10 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           const sessionCached = readPrefetchedChapterFromSession(novel.id, chapter.id);
           const mergedChapter: Chapter = {
             ...chapter,
-            content: chapter.content || sessionCached?.content || '',
+            title: chapter.title || sessionCached?.title || `Chương ${chapter.number}`,
+            slug: chapter.slug || sessionCached?.slug || `chuong-${chapter.number}`,
+            wordCount: chapter.wordCount || sessionCached?.wordCount,
+            content: (chapter.content && chapter.content.trim() ? chapter.content : sessionCached?.content) || '',
             audioUrl: (chapter.audioUrl || sessionCached?.audioUrl || '').trim() || undefined,
             audioUrlMale:
               (chapter.audioUrlMale || sessionCached?.audioUrlMale || '').trim() || undefined,
@@ -1424,13 +1434,13 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           let textContent = mergedChapter.content || '';
           const cachedChunks = preparedChaptersRef.current.get(key);
 
-          // 2. Nếu chưa có link MP3 phù hợp (hoặc đang chế độ Giọng máy mà chưa có nội dung text) -> gọi fetchFullChapterContent 1 lần duy nhất
-          //    (bản thân fetchFullChapterContent đã kiểm tra RAM + localStorage trước khi gọi 1 lệnh getDoc)
+          // 2. Luôn đảm bảo bản ghi tải trước (Prefetch) có ĐỦ CẢ Văn bản (content) LẪN link MP3
+          //    (fetchFullChapterContent tự đọc RAM + localStorage trước nên không tốn thêm getDoc nếu đã cache)
           const needsFetch =
-            (!resolved.url && (!textContent.trim() && !(cachedChunks && cachedChunks.length > 0))) ||
+            !textContent.trim() ||
+            (!resolved.url && !(cachedChunks && cachedChunks.length > 0)) ||
             (!isDeviceFallbackVoice(targetVoicePref) &&
-              !resolveChapterVoiceAudioUrl(mergedChapter, targetVoicePref) &&
-              !textContent.trim());
+              !resolveChapterVoiceAudioUrl(mergedChapter, targetVoicePref));
 
           if (needsFetch) {
             const fetched = await fetchFullChapterContent(
@@ -1441,6 +1451,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             );
             if (!isAudioModeRef.current || signal?.aborted) return [];
             if (fetched) {
+              if (fetched.wordCount && !mergedChapter.wordCount) mergedChapter.wordCount = fetched.wordCount;
               if (fetched.audioUrl && !mergedChapter.audioUrl) mergedChapter.audioUrl = fetched.audioUrl;
               if (fetched.audioUrlMale && !mergedChapter.audioUrlMale) mergedChapter.audioUrlMale = fetched.audioUrlMale;
               if (fetched.audioUrlFemale && !mergedChapter.audioUrlFemale) mergedChapter.audioUrlFemale = fetched.audioUrlFemale;
@@ -1459,7 +1470,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
           if (!isAudioModeRef.current || signal?.aborted) return [];
 
-          // Cập nhật nhẹ lại cache sessionStorage & chapter metadata trong danh sách
+          // Cập nhật đầy đủ vào cache sessionStorage & chapter metadata trong danh sách
           writePrefetchedChapterToSession(novel.id, mergedChapter);
           if (mergedChapter.audioUrl && !chapter.audioUrl) chapter.audioUrl = mergedChapter.audioUrl;
           if (mergedChapter.audioUrlMale && !chapter.audioUrlMale) chapter.audioUrlMale = mergedChapter.audioUrlMale;
@@ -1469,7 +1480,20 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           if (mergedChapter.audio && !chapter.audio) chapter.audio = mergedChapter.audio;
           if (mergedChapter.femaleAudioUrl && !chapter.femaleAudioUrl) chapter.femaleAudioUrl = mergedChapter.femaleAudioUrl;
           if (mergedChapter.mp3Female && !chapter.mp3Female) chapter.mp3Female = mergedChapter.mp3Female;
+          if (mergedChapter.wordCount && !chapter.wordCount) chapter.wordCount = mergedChapter.wordCount;
           if (textContent && !chapter.content) chapter.content = textContent;
+
+          if (Array.isArray(chaptersListRef.current) && chaptersListRef.current.length > 0) {
+            const idxInList = chaptersListRef.current.findIndex(
+              (c) => c.id === mergedChapter.id || Number(c.number) === Number(mergedChapter.number)
+            );
+            if (idxInList >= 0) {
+              chaptersListRef.current[idxInList] = {
+                ...chaptersListRef.current[idxInList],
+                ...mergedChapter,
+              };
+            }
+          }
 
           let parsed: QueuedAudioChunk[] = cachedChunks || [];
           if (!resolved.url && parsed.length === 0 && textContent.trim()) {
@@ -1738,6 +1762,8 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
                   (hasMatchingPrefetch && prefetched?.resolvedVoice) ||
                   preferredVoiceIdRef.current ||
                   'vi-VN-NamMinhNeural';
+                resetPrefetchAbortController();
+                directMp3PreloadedForRef.current.clear();
                 nextChapterRef.current = null;
                 nextAudioUrlRef.current = '';
                 prefetchedIdRef.current = '';
@@ -1785,6 +1811,8 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
               acquireAdvanceLock();
               try {
                 const nextChunks = [...prefetched.chunks];
+                resetPrefetchAbortController();
+                directMp3PreloadedForRef.current.clear();
                 nextChapterRef.current = null;
                 nextAudioUrlRef.current = '';
                 prefetchedIdRef.current = '';
@@ -2472,7 +2500,15 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
       const preloadNextAfterMp3 = async () => {
         if (!autoNextRef.current || !isMp3SessionValid()) return;
-        if (directMp3PreloadedForRef.current.has(preloadMarkerKey)) return;
+        const alreadyHasNext =
+          nextChapterRef.current &&
+          nextChapterRef.current.novelId === novel.id &&
+          nextChapterRef.current.chapter.id !== chapter.id &&
+          Boolean(
+            nextChapterRef.current.chapter.content &&
+              nextChapterRef.current.chapter.content.trim()
+          );
+        if (directMp3PreloadedForRef.current.has(preloadMarkerKey) && alreadyHasNext) return;
         let nextChap = findNextChapterFor(chapter);
         if (!nextChap) {
           const resolved = await resolveNeighborChapter(novel, chapter, 'next');
@@ -2495,6 +2531,38 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           }
         } catch {}
       };
+
+      // Bổ sung nạp văn bản chương hiện tại nếu thiếu (từ RAM/cache/1 getDoc) để màn hình đọc không bị trắng chữ khi tự chuyển chương
+      if (!(chapter.content && chapter.content.trim())) {
+        fetchFullChapterContent(novel.id, chapter.id, chapter.number, novel.updatedAt)
+          .then((fetched) => {
+            if (!fetched?.content || !isMp3SessionValid()) return;
+            const hydratedChap: Chapter = {
+              ...(activeChapterRef.current?.id === chapter.id ? activeChapterRef.current : chapter),
+              content: fetched.content,
+              wordCount:
+                fetched.wordCount ||
+                chapter.wordCount ||
+                fetched.content.split(/\s+/).filter(Boolean).length,
+            };
+            chapter.content = fetched.content;
+            if (hydratedChap.wordCount) chapter.wordCount = hydratedChap.wordCount;
+            activeChapterRef.current = hydratedChap;
+            currentChapterRef.current = hydratedChap;
+            setActiveChapter(hydratedChap);
+            writePrefetchedChapterToSession(novel.id, hydratedChap);
+            if (Array.isArray(chaptersListRef.current)) {
+              const idx = chaptersListRef.current.findIndex(
+                (c) => c.id === hydratedChap.id || Number(c.number) === Number(hydratedChap.number)
+              );
+              if (idx >= 0) {
+                chaptersListRef.current[idx] = { ...chaptersListRef.current[idx], ...hydratedChap };
+              }
+            }
+            broadcastAudioChapterChange(novel, hydratedChap);
+          })
+          .catch(() => {});
+      }
 
       audio.onloadedmetadata = () => {
         if (!isMp3SessionValid()) return;
@@ -2715,6 +2783,8 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
                 ? 'vi-VN-NamMinhNeural'
                 : 'vi-VN-HoaiMyNeural';
 
+            resetPrefetchAbortController();
+            directMp3PreloadedForRef.current.clear();
             nextChapterRef.current = null;
             nextAudioUrlRef.current = '';
             prefetchedIdRef.current = '';
@@ -2752,6 +2822,8 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           acquireAdvanceLock();
           try {
             const nextChunks = [...prefetched.chunks];
+            resetPrefetchAbortController();
+            directMp3PreloadedForRef.current.clear();
             nextChapterRef.current = null;
             nextAudioUrlRef.current = '';
             prefetchedIdRef.current = '';
@@ -2872,6 +2944,10 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           advanceErrorRetryCountRef.current = 0;
           setIsLoading(false);
           setIsPlaying(true);
+          // Chủ động kích hoạt lại Prefetch cho Chương N+2 ngay khi Chương N+1 bắt đầu chạy
+          if (autoNextRef.current) {
+            preloadNextAfterMp3().catch(() => {});
+          }
         } catch (err: any) {
           if (!isMp3SessionValid()) return;
           if (isAbortLikeError(err)) {
@@ -2911,6 +2987,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       isChapterPlayableNow,
       preloadChapterForAudio,
       releaseAdvanceLock,
+      resetPrefetchAbortController,
       resolveNeighborChapter,
       stopDeviceSpeechSynthesis,
       stopSingleAudioElement,
@@ -3355,7 +3432,8 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     ) => {
       const chapterRequestKey = makeChapterCacheKey(novel.id, chapter.id);
 
-      // Chặn gọi đè (echo) từ ChapterReader useEffect ngay sau khi AudioContext vừa tự chuyển chương thành công
+      // Chặn gọi đè phát lại <audio> từ ChapterReader useEffect ngay sau khi AudioContext vừa tự chuyển chương thành công,
+      // nhưng VẪN đảm bảo kích hoạt prefetch N+2 và bổ sung văn bản nếu thiếu (tuyệt đối không chạm vào <audio>).
       if (
         !userExplicitAction &&
         !options?.isAutoAdvance &&
@@ -3364,6 +3442,35 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         Date.now() - lastAutoAdvancedRef.current.at < 3000 &&
         (isPlaybackActiveRef.current || isAdvancingRef.current)
       ) {
+        const curActive = activeChapterRef.current;
+        if (curActive && curActive.id === chapter.id && !(curActive.content && curActive.content.trim())) {
+          if (chapter.content && chapter.content.trim()) {
+            const hydrated = { ...curActive, content: chapter.content };
+            activeChapterRef.current = hydrated;
+            currentChapterRef.current = hydrated;
+            setActiveChapter(hydrated);
+            broadcastAudioChapterChange(novel, hydrated);
+          } else {
+            fetchFullChapterContent(novel.id, chapter.id, chapter.number, novel.updatedAt)
+              .then((fetched) => {
+                if (!fetched?.content || activeChapterRef.current?.id !== chapter.id) return;
+                const hydrated: Chapter = {
+                  ...activeChapterRef.current,
+                  content: fetched.content,
+                  wordCount: fetched.wordCount || activeChapterRef.current.wordCount,
+                };
+                activeChapterRef.current = hydrated;
+                currentChapterRef.current = hydrated;
+                setActiveChapter(hydrated);
+                writePrefetchedChapterToSession(novel.id, hydrated);
+                broadcastAudioChapterChange(novel, hydrated);
+              })
+              .catch(() => {});
+          }
+        }
+        if (autoNextRef.current && !nextChapterRef.current) {
+          preloadNextChapterRef.current();
+        }
         return;
       }
 
@@ -3482,20 +3589,57 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       const matchedListChapter = chaptersListRef.current.find(
         (c) => c.id === chapter.id || Number(c.number) === Number(chapter.number)
       );
+      const sessionCachedChap = readPrefetchedChapterFromSession(novel.id, chapter.id);
       const effectiveChapter: Chapter = {
         ...chapter,
-        audioUrl: (chapter.audioUrl || matchedListChapter?.audioUrl || '').trim() || undefined,
+        title: chapter.title || matchedListChapter?.title || sessionCachedChap?.title || `Chương ${chapter.number}`,
+        wordCount: chapter.wordCount || matchedListChapter?.wordCount || sessionCachedChap?.wordCount,
+        content:
+          (chapter.content && chapter.content.trim()
+            ? chapter.content
+            : matchedListChapter?.content && matchedListChapter.content.trim()
+            ? matchedListChapter.content
+            : sessionCachedChap?.content) || '',
+        audioUrl:
+          (chapter.audioUrl || matchedListChapter?.audioUrl || sessionCachedChap?.audioUrl || '').trim() ||
+          undefined,
         audioUrlMale:
-          (chapter.audioUrlMale || matchedListChapter?.audioUrlMale || '').trim() || undefined,
+          (
+            chapter.audioUrlMale ||
+            matchedListChapter?.audioUrlMale ||
+            sessionCachedChap?.audioUrlMale ||
+            ''
+          ).trim() || undefined,
         audioUrlFemale:
-          (chapter.audioUrlFemale || matchedListChapter?.audioUrlFemale || '').trim() || undefined,
-        mp3Url: (chapter.mp3Url || matchedListChapter?.mp3Url || '').trim() || undefined,
+          (
+            chapter.audioUrlFemale ||
+            matchedListChapter?.audioUrlFemale ||
+            sessionCachedChap?.audioUrlFemale ||
+            ''
+          ).trim() || undefined,
+        mp3Url:
+          (chapter.mp3Url || matchedListChapter?.mp3Url || sessionCachedChap?.mp3Url || '').trim() ||
+          undefined,
         maleAudioUrl:
-          (chapter.maleAudioUrl || matchedListChapter?.maleAudioUrl || '').trim() || undefined,
-        audio: (chapter.audio || matchedListChapter?.audio || '').trim() || undefined,
+          (
+            chapter.maleAudioUrl ||
+            matchedListChapter?.maleAudioUrl ||
+            sessionCachedChap?.maleAudioUrl ||
+            ''
+          ).trim() || undefined,
+        audio:
+          (chapter.audio || matchedListChapter?.audio || sessionCachedChap?.audio || '').trim() ||
+          undefined,
         femaleAudioUrl:
-          (chapter.femaleAudioUrl || matchedListChapter?.femaleAudioUrl || '').trim() || undefined,
-        mp3Female: (chapter.mp3Female || matchedListChapter?.mp3Female || '').trim() || undefined,
+          (
+            chapter.femaleAudioUrl ||
+            matchedListChapter?.femaleAudioUrl ||
+            sessionCachedChap?.femaleAudioUrl ||
+            ''
+          ).trim() || undefined,
+        mp3Female:
+          (chapter.mp3Female || matchedListChapter?.mp3Female || sessionCachedChap?.mp3Female || '').trim() ||
+          undefined,
       };
 
       setAudioError(null);
@@ -3570,7 +3714,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       let effectiveNovel: Novel = novel;
 
       try {
-        if (!directAudioUrl || preferredMissingOnChapter) {
+        if (!directAudioUrl || preferredMissingOnChapter || !(effectiveChapter.content && effectiveChapter.content.trim())) {
           try {
             const fetched = await fetchFullChapterContent(
               novel.id,
@@ -3580,8 +3724,13 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             );
             if (currentNonce !== playbackSessionIdRef.current) return;
             if (fetched) {
-              if (fetched.content && !effectiveChapter.content) {
+              let updatedContent = false;
+              if (fetched.content && !(effectiveChapter.content && effectiveChapter.content.trim())) {
                 effectiveChapter.content = fetched.content;
+                updatedContent = true;
+              }
+              if (fetched.wordCount && !effectiveChapter.wordCount) {
+                effectiveChapter.wordCount = fetched.wordCount;
               }
               let updatedLinks = false;
               const audioKeys: Array<keyof Pick<
@@ -3628,10 +3777,11 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
               }
               directAudioUrl = resolveChapterVoiceAudioUrl(effectiveChapter, resolvedVoice);
 
-              if (updatedLinks) {
+              if (updatedLinks || updatedContent) {
                 if (
-                  (refreshedAvailability.hasMaleMp3 && !novel.hasMaleAudio) ||
-                  (refreshedAvailability.hasFemaleMp3 && !novel.hasFemaleAudio)
+                  updatedLinks &&
+                  ((refreshedAvailability.hasMaleMp3 && !novel.hasMaleAudio) ||
+                    (refreshedAvailability.hasFemaleMp3 && !novel.hasFemaleAudio))
                 ) {
                   effectiveNovel = {
                     ...novel,
@@ -3649,8 +3799,14 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
                   setActiveNovel(effectiveNovel);
                 }
 
-                setActiveChapter({ ...effectiveChapter });
-                activeChapterRef.current = effectiveChapter;
+                const clonedChap = { ...effectiveChapter };
+                setActiveChapter(clonedChap);
+                activeChapterRef.current = clonedChap;
+                currentChapterRef.current = clonedChap;
+                writePrefetchedChapterToSession(effectiveNovel.id, clonedChap);
+                if (updatedContent) {
+                  broadcastAudioChapterChange(effectiveNovel, clonedChap);
+                }
               }
             }
           } catch {}
@@ -3873,6 +4029,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     },
     [
       acquireAdvanceLock,
+      broadcastAudioChapterChange,
       clearNetworkRecoveryTimer,
       filterPlayableChapters,
       isChapterPlayableNow,
