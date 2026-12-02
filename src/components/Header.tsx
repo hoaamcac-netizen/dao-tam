@@ -83,6 +83,7 @@ interface HeaderProps {
   selectedGenre?: string | null;
   onSelectGenre?: (genre: string | null) => void;
   onMarkNotificationsRead?: () => void;
+  onRefreshNotifications?: () => void;
   isStoryPublisher?: boolean;
   onOpenChat?: () => void;
   unreadChatCount?: number;
@@ -134,6 +135,7 @@ export const Header: React.FC<HeaderProps> = ({
   selectedGenre = null,
   onSelectGenre,
   onMarkNotificationsRead,
+  onRefreshNotifications,
   isStoryPublisher = false,
   onOpenChat,
   unreadChatCount = 0,
@@ -436,7 +438,13 @@ export const Header: React.FC<HeaderProps> = ({
           {/* Biểu Tượng Thông Báo (Hiển thị trên mọi kích thước màn hình kể cả Mobile) */}
           <div className="relative flex-shrink-0" ref={notifDropdownRef}>
             <button
-              onClick={() => setIsNotifDropdownOpen(!isNotifDropdownOpen)}
+              onClick={() => {
+                const nextOpen = !isNotifDropdownOpen;
+                setIsNotifDropdownOpen(nextOpen);
+                if (nextOpen && onRefreshNotifications) {
+                  onRefreshNotifications();
+                }
+              }}
               className="relative w-9 h-9 sm:w-auto sm:h-auto p-2 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:text-pink-600 dark:hover:text-pink-400 transition-all cursor-pointer shadow-2xs flex items-center justify-center"
               title="Thông báo hệ thống"
             >
@@ -500,7 +508,7 @@ export const Header: React.FC<HeaderProps> = ({
                           <div className="p-2 rounded-xl bg-slate-100 dark:bg-slate-800 flex-shrink-0 mt-0.5">
                             {n.type === 'topup' ? (
                               <Coins className="w-4 h-4 text-emerald-500" />
-                            ) : n.type === 'withdrawal_approved' || n.type === 'payout' ? (
+                            ) : n.type === 'withdrawal_approved' || n.type === 'payout' || n.type === 'purchase' ? (
                               <Coins className="w-4 h-4 text-pink-500" />
                             ) : (
                               <BookOpen className="w-4 h-4 text-pink-500" />

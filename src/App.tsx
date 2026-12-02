@@ -625,7 +625,7 @@ function DaoTamApp() {
   const [topUpRequests, setTopUpRequests] = useState<TopUpRequest[]>([]);
 
   // User Profile từ AuthContext (Mặc định user = null, không dùng dữ liệu giả)
-  const { user, setUser, loading: isAuthLoading, refreshUserData } = useAuth();
+  const { user, setUser, loading: isAuthLoading, refreshUserData, refreshNotifications } = useAuth();
   const activeUser = user || GUEST_USER;
   const [localSavedIds, setLocalSavedIds] = useState<string[]>(() =>
     readLocalSavedNovelsFromStorage().map((e) => e.storyId)
@@ -2464,10 +2464,11 @@ function DaoTamApp() {
     if (!user || !user.id || user.id === 'guest') return;
     const updated = (user.notifications || []).map((n) => ({ ...n, isRead: true }));
     setUser((prev) => (prev ? { ...prev, notifications: updated } : null));
+    const targetUid = auth.currentUser?.uid || user.id;
     try {
       await Promise.all([
         updateUserState(user.id, { notifications: updated }),
-        markNotificationsCollectionAsRead(user.id),
+        markNotificationsCollectionAsRead(targetUid),
       ]);
     } catch (err) {
       console.error('Lỗi cập nhật đã đọc thông báo lên Firestore:', err);
@@ -4511,18 +4512,39 @@ function DaoTamApp() {
       royaltyRate = novel.isExclusive ? 0.90 : 0.70;
     }
     const earnedXu = Math.max(0.01, parseFloat((price * royaltyRate).toFixed(2)));
-    const authorTargetIdOrName = (novel as any).authorId || novel.submittedBy?.userId || novel.author || novel.editor || 'creator';
-    const authorTargetEmail = (novel as any).authorEmail || novel.submittedBy?.userEmail;
+    const rawNovel = novel as any;
+    const uploaderUid = String(
+      rawNovel?.uploaderId ||
+        rawNovel?.authorId ||
+        rawNovel?.userId ||
+        rawNovel?.createdBy ||
+        rawNovel?.creatorId ||
+        novel.submittedBy?.userId ||
+        ''
+    ).trim();
+    const authorTargetIdOrName = uploaderUid || novel.author || novel.editor || 'creator';
+    const authorTargetEmail = rawNovel?.uploaderEmail || rawNovel?.authorEmail || novel.submittedBy?.userEmail;
 
     creditAuthorRoyaltyAndNotify({
       authorIdOrName: authorTargetIdOrName,
+      uploaderUid,
       authorEmail: authorTargetEmail,
+      novelId: novel.id,
       novelTitle: novel.title,
       type,
       chapterNumber: chapter?.number,
+      pricePaid: price,
       earnedXu,
-      buyerName: targetUser.displayName || 'Độc giả',
-    }).catch((err) => console.warn('Lỗi ghi nhận nhuận bút tác giả:', err));
+      buyerName: targetUser.displayName || targetUser.email || 'Độc giả',
+      buyerEmail: targetUser.email || '',
+    })
+      .then((res) => {
+        const currentUid = auth.currentUser?.uid;
+        if (res?.recipientUid && currentUid && res.recipientUid === currentUid) {
+          refreshNotifications().catch(() => {});
+        }
+      })
+      .catch((err) => console.error('Lỗi ghi nhận nhuận bút và thông báo tác giả:', err));
 
     // Đồng bộ server background
     unlockVipItemOnServer({
@@ -4819,6 +4841,7 @@ function DaoTamApp() {
         selectedGenre={selectedGenre}
         onSelectGenre={setSelectedGenre}
         onMarkNotificationsRead={handleMarkAllNotificationsRead}
+        onRefreshNotifications={refreshNotifications}
         onOpenAccount={() => setIsAccountModalOpen(true)}
         onOpenXmlModal={() => setIsXmlModalOpen(true)}
         onOpenTopUp={() => setIsTopUpOpen(true)}

@@ -10,9 +10,10 @@ import {
   mergePurchasedChaptersMaps,
   recoverLegacyUserDataByEmail,
   mergeNotificationsLists,
+  fetchUserNotificationsFromCollection,
   parseNumericValue,
 } from '../firebase/services';
-import { UserProfile } from '../types';
+import { UserProfile, UserNotification } from '../types';
 import { DaoTamLogo } from '../components/DaoTamLogo';
 import {
   safeRemoveItem,
@@ -109,6 +110,7 @@ interface AuthContextType {
   setUserData: React.Dispatch<React.SetStateAction<UserProfile | null>>;
   refreshUserData: () => Promise<UserProfile | null>;
   refreshProfile: () => Promise<UserProfile | null>;
+  refreshNotifications: () => Promise<UserNotification[]>;
 }
 
 const AuthContext = createContext<AuthContextType>({
@@ -120,6 +122,7 @@ const AuthContext = createContext<AuthContextType>({
   setUserData: () => {},
   refreshUserData: async () => null,
   refreshProfile: async () => null,
+  refreshNotifications: async () => [],
 });
 
 function mergeDocDataIntoProfile(
@@ -270,7 +273,30 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     []
   );
 
-  // Đồng bộ dữ liệu mới nhất bằng ĐÚNG 1 lượt getDoc (chỉ gọi khi người dùng nạp xu / mua chương / tặng xu / cập nhật hồ sơ)
+  // Tải lại danh sách thông báo mới nhất từ collection 'notifications' bằng getDocs (không cache cũ, không onSnapshot)
+  const refreshNotifications = useCallback(async (): Promise<UserNotification[]> => {
+    const currentUser = auth.currentUser;
+    const targetUid = currentUser?.uid || (userRef.current?.id && userRef.current.id !== 'guest' ? userRef.current.id : '');
+    if (!targetUid) return [];
+    try {
+      const freshCollectionNotifs = await fetchUserNotificationsFromCollection(targetUid);
+      let mergedResult: UserNotification[] = freshCollectionNotifs;
+      setUser((prev) => {
+        if (!prev || !prev.isLoggedIn) return prev;
+        mergedResult = mergeNotificationsLists(prev.notifications || [], freshCollectionNotifs);
+        return {
+          ...prev,
+          notifications: mergedResult,
+        };
+      });
+      return mergedResult;
+    } catch (err) {
+      console.error('Lỗi refreshNotifications từ Firestore:', err);
+      return userRef.current?.notifications || [];
+    }
+  }, [setUser]);
+
+  // Đồng bộ dữ liệu mới nhất bằng ĐÚNG 1 lượt getDoc + 1 lượt getDocs notifications
   const refreshUserData = useCallback(async (): Promise<UserProfile | null> => {
     const currentUser = auth.currentUser;
     if (!currentUser) return null;
@@ -281,13 +307,20 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         : currentUser.uid;
 
       if (knownProfile && knownProfile.isLoggedIn && targetDocId) {
-        const snap = await getDoc(doc(db, 'users', targetDocId));
+        const [snap, freshCollectionNotifs] = await Promise.all([
+          getDoc(doc(db, 'users', targetDocId)),
+          fetchUserNotificationsFromCollection(currentUser.uid),
+        ]);
         if (snap.exists()) {
           const updated = mergeDocDataIntoProfile(
             knownProfile,
             currentUser,
             snap.id,
             (snap.data() || {}) as Record<string, any>
+          );
+          updated.notifications = mergeNotificationsLists(
+            updated.notifications || [],
+            freshCollectionNotifs
           );
           setUser(updated);
           return updated;
@@ -328,7 +361,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         return;
       }
 
-      // Ưu tiên dùng cache trong sessionStorage nếu còn hạn 10 phút (tốn 0 lượt đọc Firestore khi F5)
+      // Ưu tiên dùng cache trong sessionStorage nếu còn hạn 10 phút, NHƯNG luôn gọi getDocs tải thông báo mới nhất khi tải lại trang
       const sessionCached = readSessionCachedProfile(effectiveFbUser.uid);
       if (sessionCached) {
         const isAdmin = checkIsAdmin(sessionCached.email || effectiveFbUser.email);
@@ -346,6 +379,22 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         userRef.current = normalizedCached;
         setUserState(normalizedCached);
         setLoading(false);
+
+        fetchUserNotificationsFromCollection(effectiveFbUser.uid)
+          .then((freshNotifs) => {
+            if (!isActive) return;
+            setUser((prev) => {
+              if (!prev || !prev.isLoggedIn) return prev;
+              const merged = mergeNotificationsLists(prev.notifications || [], freshNotifs);
+              return {
+                ...prev,
+                notifications: merged,
+              };
+            });
+          })
+          .catch((err) => {
+            console.error('Lỗi làm mới thông báo khi tải lại trang:', err);
+          });
         return;
       }
 
@@ -431,6 +480,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         setUserData: setUser,
         refreshUserData,
         refreshProfile: refreshUserData,
+        refreshNotifications,
       }}
     >
       {children}

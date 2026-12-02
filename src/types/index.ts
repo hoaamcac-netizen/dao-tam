@@ -308,9 +308,10 @@ export interface NovelReport {
 
 export interface UserNotification {
   id: string;
+  userId?: string;
   title: string;
   message: string;
-  type: 'creator_approved' | 'withdrawal_approved' | 'withdrawal_rejected' | 'novel_approved' | 'system' | 'topup' | 'payout' | 'report_action';
+  type: 'creator_approved' | 'withdrawal_approved' | 'withdrawal_rejected' | 'novel_approved' | 'system' | 'topup' | 'payout' | 'report_action' | 'purchase';
   createdAt: number;
   isRead: boolean;
   novelId?: string;

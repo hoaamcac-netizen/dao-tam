@@ -213,12 +213,13 @@
     },
     "Notification": {
       "title": "Notification",
-      "description": "Lưu các thông báo hệ thống và nạp tiền cho độc giả",
+      "description": "Lưu các thông báo hệ thống, mua truyện và nạp tiền cho người dùng",
       "type": "object",
       "properties": {
         "userId": { "type": "string", "description": "ID người nhận" },
         "title": { "type": "string", "description": "Tiêu đề thông báo" },
         "message": { "type": "string", "description": "Nội dung chi tiết thông báo" },
+        "novelId": { "type": "string", "description": "ID truyện liên quan" },
         "type": { "type": "string", "description": "Loại thông báo" },
         "createdAt": { "type": "number", "description": "Thời gian tạo" },
         "isRead": { "type": "boolean", "description": "Trạng thái đã đọc" },
