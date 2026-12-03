@@ -98,10 +98,12 @@ import {
   Mail,
   ZoomIn,
   ZoomOut,
-  Download
+  Download,
+  FileAudio
 } from 'lucide-react';
 import { DaoTamLogo } from './DaoTamLogo';
 import { AdminNovelMp3DrawerModal } from './AdminGitHubAudioManager';
+import { AdminMp3DownloadModal, invalidateMp3DownloadChaptersCache } from './AdminMp3DownloadModal';
 
 interface AdminDashboardModalProps {
   isOpen: boolean;
@@ -232,6 +234,7 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
     }
   }, [isOpen, activeTab, onTabChange]);
   const [mp3ManagingNovel, setMp3ManagingNovel] = useState<Novel | null>(null);
+  const [mp3DownloadingNovel, setMp3DownloadingNovel] = useState<Novel | null>(null);
   const [youtubeManagingNovel, setYoutubeManagingNovel] = useState<Novel | null>(null);
   const [youtubeEpisodesDraft, setYoutubeEpisodesDraft] = useState<YouTubeEpisodeDraft[]>([]);
   const [youtubeVipLockedInput, setYoutubeVipLockedInput] = useState<boolean>(false);
@@ -4033,6 +4036,16 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
 
                       <button
                         type="button"
+                        onClick={() => setMp3DownloadingNovel(novel)}
+                        className="min-h-[38px] px-3 py-1.5 rounded-xl bg-violet-50 hover:bg-violet-100 text-violet-700 border border-violet-200 text-xs font-bold flex items-center gap-1 cursor-pointer transition"
+                        title="Chọn chương đã có MP3 để tải về máy dưới dạng file .zip"
+                      >
+                        <FileAudio className="w-3.5 h-3.5 text-violet-600" />
+                        <span>Tải MP3</span>
+                      </button>
+
+                      <button
+                        type="button"
                         onClick={() => setMp3ManagingNovel(novel)}
                         className="min-h-[38px] px-3 py-1.5 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 text-xs font-bold flex items-center gap-1 cursor-pointer transition"
                         title="Quản lý và dán link MP3 cho từng chương (Nam Minh & Hằng Nga)"
@@ -6146,6 +6159,7 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
                 : prev.chapters;
               return { ...prev, chapters: nextChaps };
             });
+            invalidateMp3DownloadChaptersCache(novelId);
             onChapterAudioUpdated?.(novelId, updatedChapter);
           }}
           onBatchChaptersAudioUpdated={(novelId, updatedChapters) => {
@@ -6171,6 +6185,7 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
                 : prev.chapters;
               return { ...prev, chapters: nextChaps };
             });
+            invalidateMp3DownloadChaptersCache(novelId);
             onBatchChaptersAudioUpdated?.(novelId, updatedChapters);
           }}
           onNovelMp3CountsSynced={(novelId, counts) => {
@@ -6187,6 +6202,13 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
             });
             onNovelMp3CountsSynced?.(novelId, counts);
           }}
+        />
+      )}
+
+      {mp3DownloadingNovel && (
+        <AdminMp3DownloadModal
+          novel={mp3DownloadingNovel}
+          onClose={() => setMp3DownloadingNovel(null)}
         />
       )}
 

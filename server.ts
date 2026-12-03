@@ -791,6 +791,116 @@ app.get('/api/novels', (_req: Request, res: Response) => {
   });
 });
 /**
+ * GET /api/mp3-proxy
+ * Proxy tải file MP3 từ github.com, githubusercontent.com và files.catbox.moe tránh lỗi CORS trình duyệt
+ */
+function isAllowedProxyMp3Host(rawHostname: string): boolean {
+  const host = rawHostname.trim().toLowerCase().replace(/\.$/, '');
+  if (!host) return false;
+  if (host === 'localhost' || /^\d{1,3}(\.\d{1,3}){3}$/.test(host) || host.includes(':')) {
+    return false;
+  }
+  if (host === 'github.com' || host === 'www.github.com') return true;
+  if (host === 'githubusercontent.com' || host.endsWith('.githubusercontent.com')) return true;
+  if (host === 'files.catbox.moe') return true;
+  return false;
+}
+
+function parseAllowedProxyMp3Url(rawUrl: string): URL | null {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+    if (parsed.username || parsed.password) return null;
+    if (parsed.port && parsed.port !== '443' && parsed.port !== '80') return null;
+    if (!isAllowedProxyMp3Host(parsed.hostname)) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+app.get('/api/mp3-proxy', async (req: Request, res: Response) => {
+  const targetParam = typeof req.query.url === 'string' ? req.query.url.trim() : '';
+  if (!targetParam) {
+    return res.status(400).json({ success: false, error: 'Thiếu tham số url.' });
+  }
+
+  let currentUrl = parseAllowedProxyMp3Url(targetParam);
+  if (!currentUrl) {
+    return res.status(403).json({
+      success: false,
+      error: 'URL không hợp lệ hoặc tên miền không nằm trong danh sách cho phép (github.com, githubusercontent.com, files.catbox.moe).',
+    });
+  }
+
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 25000);
+  const onClose = () => controller.abort();
+  req.on('close', onClose);
+
+  try {
+    let upstreamRes: globalThis.Response | null = null;
+    for (let hop = 0; hop <= 5; hop++) {
+      upstreamRes = await fetch(currentUrl.toString(), {
+        method: 'GET',
+        redirect: 'manual',
+        signal: controller.signal,
+        headers: {
+          'User-Agent': 'DaoTam-Audio-Fetcher/1.0',
+          Accept: 'audio/mpeg, audio/*, application/octet-stream, */*',
+        },
+      });
+
+      if ([301, 302, 303, 307, 308].includes(upstreamRes.status)) {
+        const loc = upstreamRes.headers.get('location');
+        if (!loc || hop === 5) {
+          return res.status(502).json({ success: false, error: 'Quá số lần chuyển hướng hoặc thiếu Location.' });
+        }
+        const nextParsed = parseAllowedProxyMp3Url(new URL(loc, currentUrl).toString());
+        if (!nextParsed) {
+          return res.status(403).json({ success: false, error: 'Chuyển hướng tới tên miền không được phép.' });
+        }
+        currentUrl = nextParsed;
+        continue;
+      }
+      break;
+    }
+
+    if (!upstreamRes || !upstreamRes.ok) {
+      return res.status(upstreamRes?.status && upstreamRes.status >= 400 ? upstreamRes.status : 502).json({
+        success: false,
+        error: `Không thể tải file MP3 từ nguồn gốc (HTTP ${upstreamRes?.status || 502}).`,
+      });
+    }
+
+    const upstreamType = (upstreamRes.headers.get('content-type') || '').toLowerCase();
+    if (upstreamType.includes('text/html')) {
+      return res.status(502).json({ success: false, error: 'Nguồn trả về HTML thay vì file MP3.' });
+    }
+
+    const arrBuf = await upstreamRes.arrayBuffer();
+    res.set({
+      'Content-Type': upstreamType && !upstreamType.includes('text/plain') ? upstreamType : 'audio/mpeg',
+      'Cache-Control': 'public, max-age=3600',
+      'Access-Control-Allow-Origin': '*',
+      'X-Content-Type-Options': 'nosniff',
+    });
+    return res.send(Buffer.from(arrBuf));
+  } catch (err: any) {
+    const isAbort = err?.name === 'AbortError';
+    if (!res.headersSent) {
+      return res.status(isAbort ? 504 : 502).json({
+        success: false,
+        error: isAbort ? 'Quá thời gian hoặc đã hủy tải file MP3.' : 'Lỗi kết nối khi tải file MP3 qua proxy.',
+      });
+    }
+  } finally {
+    clearTimeout(timeoutId);
+    req.off('close', onClose);
+  }
+});
+
+/**
  * POST /api/batch-chapters
  * Lưu trực tiếp hàng loạt chương truyện vào Cloud Firestore từ máy chủ Node.js
  * Tốc độ ghi siêu tốc (<1.5s), không phụ thuộc vào WebSocket/gRPC trình duyệt, chống treo và chống lỗi mạng.
