@@ -6,12 +6,16 @@ service cloud.firestore {
     }
 
     function isVerified() {
-      return isSignedIn() && request.auth.token.email_verified == true;
+      return isSignedIn() &&
+        ('email_verified' in request.auth.token) &&
+        request.auth.token.email_verified == true;
     }
 
     function isAdmin() {
       return (
-        isVerified() && request.auth.token.email in [
+        isVerified() &&
+        ('email' in request.auth.token) &&
+        request.auth.token.email in [
           'hoaamcac@gmail.com',
           'meoyeutien22@gmail.com'
         ]
@@ -38,9 +42,9 @@ service cloud.firestore {
         (
           (
             request.auth.uid == userId ||
-            (resource != null && resource.data.uid == request.auth.uid) ||
-            (isVerified() && resource != null && resource.data.email == request.auth.token.email && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['uid', 'authProvider', 'lastLogin', 'email'])) ||
-            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['followers', 'notifications', 'authorEarnedXu', 'xuBalance', 'balance', 'xu', 'coins', 'unreadNotifCount', 'updatedAt'])
+            (resource != null && 'uid' in resource.data && resource.data.uid == request.auth.uid) ||
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['followers', 'notifications', 'authorEarnedXu', 'xuBalance', 'balance', 'xu', 'coins', 'unreadNotifCount', 'updatedAt']) ||
+            (isVerified() && resource != null && 'email' in resource.data && ('email' in request.auth.token) && resource.data.email == request.auth.token.email && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['uid', 'authProvider', 'lastLogin', 'email']))
           ) &&
           (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['unreadNotifCount']) || request.resource.data.unreadNotifCount is int || request.resource.data.unreadNotifCount is float) &&
           (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['role']) || request.resource.data.role != 'admin')
@@ -152,13 +156,13 @@ service cloud.firestore {
     match /notifications/{notificationId} {
       allow read: if isSignedIn() && (
         isAdmin() ||
-        resource.data.userId == request.auth.uid ||
+        ('userId' in resource.data && resource.data.userId == request.auth.uid) ||
         ('targetDocId' in resource.data && resource.data.targetDocId == request.auth.uid)
       );
       allow create: if isSignedIn();
       allow update: if isSignedIn() && (
         isAdmin() ||
-        resource.data.userId == request.auth.uid ||
+        ('userId' in resource.data && resource.data.userId == request.auth.uid) ||
         ('targetDocId' in resource.data && resource.data.targetDocId == request.auth.uid)
       );
       allow delete: if isAdmin();

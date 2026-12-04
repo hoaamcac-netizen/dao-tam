@@ -8945,7 +8945,10 @@ export async function creditAuthorRoyaltyAndNotify(params: {
   buyerAuthUid?: string;
 }): Promise<{ authorNextXu: number; notif: UserNotification; recipientUid?: string } | null> {
   const currentUser = auth.currentUser;
-  if (!currentUser) return null;
+  if (!currentUser) {
+    console.error('Lỗi cộng Xu/chuông cho người đăng:', new Error('Chưa có phiên đăng nhập Firebase Auth hiện tại.'));
+    return null;
+  }
   const {
     authorIdOrName,
     uploaderUid,
@@ -8991,7 +8994,8 @@ export async function creditAuthorRoyaltyAndNotify(params: {
 
     addCandidateUid(uploaderUid);
 
-    let resolvedAuthorEmail = String(authorEmail || '').trim().toLowerCase();
+    let rawAuthorEmail = String(authorEmail || '').trim();
+    let resolvedAuthorEmail = rawAuthorEmail.toLowerCase();
     const candidateNames: string[] = [];
     const addCandidateName = (val?: string | null) => {
       const clean = String(val || '')
@@ -9006,9 +9010,10 @@ export async function creditAuthorRoyaltyAndNotify(params: {
     addCandidateName(uploaderName);
     addCandidateName(editorName);
 
-    // Luôn kiểm tra trực tiếp document truyện trên Firestore nếu thiếu UID hoặc Email người đăng
-    // (KHÔNG bao giờ nhầm tên bút danh với UID để bỏ qua bước tra cứu truyện!)
-    if (novelId && (candidateUids.length === 0 || !resolvedAuthorEmail)) {
+    let fetchedNovelDoc = false;
+    const loadOwnerFieldsFromNovelDoc = async () => {
+      if (!novelId || fetchedNovelDoc) return;
+      fetchedNovelDoc = true;
       try {
         let novelSnap = await getDoc(doc(db, 'novels', novelId));
         if (!novelSnap.exists()) {
@@ -9016,35 +9021,42 @@ export async function creditAuthorRoyaltyAndNotify(params: {
         }
         if (novelSnap.exists()) {
           const nd = novelSnap.data() as Record<string, any>;
-          addCandidateUid(nd.uploaderId);
           addCandidateUid(nd.authorId);
+          addCandidateUid(nd.uploaderId);
           addCandidateUid(nd.userId);
           addCandidateUid(nd.createdBy);
           addCandidateUid(nd.creatorId);
           addCandidateUid(nd.submittedBy?.userId);
 
           if (!resolvedAuthorEmail) {
-            resolvedAuthorEmail = String(
-              nd.uploaderEmail ||
-                nd.authorEmail ||
+            rawAuthorEmail = String(
+              nd.authorEmail ||
+                nd.uploaderEmail ||
                 nd.creatorEmail ||
                 nd.submittedBy?.userEmail ||
+                nd.email ||
                 ''
-            )
-              .trim()
-              .toLowerCase();
+            ).trim();
+            resolvedAuthorEmail = rawAuthorEmail.toLowerCase();
           }
 
           addCandidateName(nd.uploaderName);
           addCandidateName(nd.creatorName);
           addCandidateName(nd.submittedBy?.userName);
+          addCandidateName(nd.posterName);
+          addCandidateName(nd.teamName);
           addCandidateName(nd.editor);
           addCandidateName(nd.translator);
           addCandidateName(nd.author);
         }
       } catch (novelLookupErr) {
-        console.error('Lỗi tra cứu UID/email người đăng từ document truyện:', novelLookupErr);
+        console.error('Lỗi cộng Xu/chuông cho người đăng (tra cứu document truyện):', novelLookupErr);
       }
+    };
+
+    // Luôn kiểm tra trực tiếp document truyện trên Firestore nếu thiếu UID hoặc Email người đăng
+    if (novelId && (candidateUids.length === 0 || !resolvedAuthorEmail)) {
+      await loadOwnerFieldsFromNovelDoc();
     }
 
     addCandidateName(authorIdOrName);
@@ -9058,39 +9070,68 @@ export async function creditAuthorRoyaltyAndNotify(params: {
       }
     };
 
-    for (const uidCandidate of candidateUids) {
-      const directSnap = await getDoc(doc(db, 'users', uidCandidate)).catch(() => null);
-      if (directSnap?.exists()) {
-        addMatchedDoc(directSnap.ref, directSnap.id, directSnap.data());
-      }
-      const uidQuerySnap = await getDocs(
-        query(collection(db, 'users'), where('uid', '==', uidCandidate))
-      ).catch(() => null);
-      if (uidQuerySnap && !uidQuerySnap.empty) {
-        for (const d of uidQuerySnap.docs) {
-          addMatchedDoc(d.ref, d.id, d.data());
+    const queryUsersByUids = async (uids: string[]) => {
+      for (const uidCandidate of uids) {
+        const directSnap = await getDoc(doc(db, 'users', uidCandidate)).catch((err) => {
+          console.error('Lỗi cộng Xu/chuông cho người đăng (getDoc users theo UID):', err);
+          return null;
+        });
+        if (directSnap?.exists()) {
+          addMatchedDoc(directSnap.ref, directSnap.id, directSnap.data());
         }
+        const uidQuerySnap = await getDocs(
+          query(collection(db, 'users'), where('uid', '==', uidCandidate))
+        ).catch((err) => {
+          console.error('Lỗi cộng Xu/chuông cho người đăng (query users theo field uid):', err);
+          return null;
+        });
+        if (uidQuerySnap && !uidQuerySnap.empty) {
+          for (const d of uidQuerySnap.docs) {
+            addMatchedDoc(d.ref, d.id, d.data());
+          }
+        }
+      }
+    };
+
+    const queriedUids = new Set<string>(candidateUids);
+    await queryUsersByUids(candidateUids);
+
+    // Nếu UID truyền từ state chưa khớp doc nào trên Firestore -> bắt buộc đọc lại document truyện gốc trên Firestore
+    if (matchedDocsMap.size === 0 && novelId && !fetchedNovelDoc) {
+      await loadOwnerFieldsFromNovelDoc();
+      const newUids = candidateUids.filter((u) => !queriedUids.has(u));
+      if (newUids.length > 0) {
+        await queryUsersByUids(newUids);
       }
     }
 
     // Nếu đã tìm thấy doc theo UID và có email -> bổ sung email để quét đủ các mirror doc cùng tài khoản
     if (!resolvedAuthorEmail && matchedDocsMap.size > 0) {
       for (const item of matchedDocsMap.values()) {
-        const em = String(item.data?.email || '').trim().toLowerCase();
+        const em = String(item.data?.email || '').trim();
         if (em) {
-          resolvedAuthorEmail = em;
+          rawAuthorEmail = em;
+          resolvedAuthorEmail = em.toLowerCase();
           break;
         }
       }
     }
 
     if (resolvedAuthorEmail) {
-      const emailSnap = await getDocs(
-        query(collection(db, 'users'), where('email', '==', resolvedAuthorEmail))
-      ).catch(() => null);
-      if (emailSnap && !emailSnap.empty) {
-        for (const d of emailSnap.docs) {
-          addMatchedDoc(d.ref, d.id, d.data());
+      const emailVariants = Array.from(
+        new Set([resolvedAuthorEmail, rawAuthorEmail].filter(Boolean))
+      );
+      for (const emailVal of emailVariants) {
+        const emailSnap = await getDocs(
+          query(collection(db, 'users'), where('email', '==', emailVal))
+        ).catch((err) => {
+          console.error('Lỗi cộng Xu/chuông cho người đăng (query users theo email):', err);
+          return null;
+        });
+        if (emailSnap && !emailSnap.empty) {
+          for (const d of emailSnap.docs) {
+            addMatchedDoc(d.ref, d.id, d.data());
+          }
         }
       }
       const legacyId = `usr-${resolvedAuthorEmail.replace(/[^a-zA-Z0-9]/g, '_')}`;
@@ -9098,6 +9139,22 @@ export async function creditAuthorRoyaltyAndNotify(params: {
         const legacySnap = await getDoc(doc(db, 'users', legacyId)).catch(() => null);
         if (legacySnap?.exists()) {
           addMatchedDoc(legacySnap.ref, legacySnap.id, legacySnap.data());
+        }
+      }
+      // Fallback case-insensitive cho email nếu Firestore lưu chữ hoa/thường lẫn lộn
+      if (matchedDocsMap.size === 0) {
+        const allUsersForEmail = await getDocs(collection(db, 'users')).catch((err) => {
+          console.error('Lỗi cộng Xu/chuông cho người đăng (quét email không phân biệt hoa thường):', err);
+          return null;
+        });
+        if (allUsersForEmail) {
+          for (const d of allUsersForEmail.docs) {
+            const u = d.data() as UserProfile & { uid?: string };
+            const uEmail = String(u.email || '').trim().toLowerCase();
+            if (uEmail && uEmail === resolvedAuthorEmail) {
+              addMatchedDoc(d.ref, d.id, u);
+            }
+          }
         }
       }
     }
@@ -9118,7 +9175,10 @@ export async function creditAuthorRoyaltyAndNotify(params: {
 
       if (matchedDocsMap.size === 0) {
         const lowerTargets = new Set(candidateNames.map((n) => n.toLowerCase()));
-        const allUsers = await getDocs(collection(db, 'users')).catch(() => null);
+        const allUsers = await getDocs(collection(db, 'users')).catch((err) => {
+          console.error('Lỗi cộng Xu/chuông cho người đăng (quét users theo tên hiển thị):', err);
+          return null;
+        });
         if (allUsers) {
           for (const d of allUsers.docs) {
             const u = d.data() as UserProfile & { uid?: string };
@@ -9132,16 +9192,33 @@ export async function creditAuthorRoyaltyAndNotify(params: {
     }
 
     const matchedDocs = Array.from(matchedDocsMap.values());
-    // Chọn doc chính của tác giả (ưu tiên doc không bị khóa/gộp và khớp UID hoặc có số dư cao hơn)
+    // Chọn đúng doc chính mà AuthContext (pickPrimaryUserDoc) đang lắng nghe realtime onSnapshot
     matchedDocs.sort((a, b) => {
-      const aMerged = (a.data as any)?.mergedInto ? 1 : 0;
-      const bMerged = (b.data as any)?.mergedInto ? 1 : 0;
+      const da = (a.data || {}) as Record<string, any>;
+      const dbData = (b.data || {}) as Record<string, any>;
+
+      const aMerged = da.mergedInto ? 1 : 0;
+      const bMerged = dbData.mergedInto ? 1 : 0;
       if (aMerged !== bMerged) return aMerged - bMerged;
-      const aExactUid = candidateUids.includes(a.id) ? 0 : 1;
-      const bExactUid = candidateUids.includes(b.id) ? 0 : 1;
-      if (aExactUid !== bExactUid) return aExactUid - bExactUid;
-      const aBal = extractXuBalances(a.data).authorEarnedXu + extractXuBalances(a.data).xuBalance;
-      const bBal = extractXuBalances(b.data).authorEarnedXu + extractXuBalances(b.data).xuBalance;
+
+      const aLocked = Boolean(da.isLocked === true || da.isBanned === true || da.status === 'banned' || da.status === 'Bị khóa');
+      const bLocked = Boolean(dbData.isLocked === true || dbData.isBanned === true || dbData.status === 'banned' || dbData.status === 'Bị khóa');
+      if (aLocked !== bLocked) return aLocked ? 1 : -1;
+
+      const aTx = getLatestTransactionTimestamp(da);
+      const bTx = getLatestTransactionTimestamp(dbData);
+      if (aTx !== bTx) return bTx - aTx;
+
+      const aIsFirebaseUid = !a.id.startsWith('usr-') && !a.id.startsWith('g-');
+      const bIsFirebaseUid = !b.id.startsWith('usr-') && !b.id.startsWith('g-');
+      if (aIsFirebaseUid !== bIsFirebaseUid) return aIsFirebaseUid ? -1 : 1;
+
+      const aLast = parseNumericValue(da.lastLogin) || parseNumericValue(da.updatedAt) || 0;
+      const bLast = parseNumericValue(dbData.lastLogin) || parseNumericValue(dbData.updatedAt) || 0;
+      if (aLast !== bLast) return bLast - aLast;
+
+      const aBal = extractXuBalances(da).authorEarnedXu + extractXuBalances(da).xuBalance;
+      const bBal = extractXuBalances(dbData).authorEarnedXu + extractXuBalances(dbData).xuBalance;
       return bBal - aBal;
     });
 
@@ -9162,24 +9239,31 @@ export async function creditAuthorRoyaltyAndNotify(params: {
       '';
 
     if (!recipientUid) {
-      console.warn('Không xác định được authorUid hợp lệ để cộng nhuận bút & thông báo:', {
+      console.error('Lỗi cộng Xu/chuông cho người đăng:', {
+        reason: 'Không tìm thấy authorUid hợp lệ trong collection users',
         novelId,
         novelTitle,
         uploaderUid,
-        authorEmail,
+        authorEmail: resolvedAuthorEmail || authorEmail,
         authorIdOrName,
       });
       return null;
     }
 
-    // Kiểm tra chống tự thông báo (nếu người mua chính là người đăng truyện -> bỏ qua thông báo bên tác giả)
+    // Kiểm tra chống tự thông báo (nếu người mua chính là người đăng truyện -> bỏ qua cộng Xu & thông báo bên tác giả)
     const buyerIdSet = new Set(
       [buyerUid, buyerAuthUid, currentUser.uid]
         .map((v) => String(v || '').trim())
         .filter(Boolean)
     );
     const authorIdSet = new Set(
-      [recipientUid, authorAuthUid, primaryDoc?.id, ...matchedDocs.map((d) => d.id), ...matchedDocs.map((d) => String(d.data?.uid || '').trim())]
+      [
+        recipientUid,
+        authorAuthUid,
+        primaryDoc?.id,
+        ...matchedDocs.map((d) => d.id),
+        ...matchedDocs.map((d) => String(d.data?.uid || '').trim()),
+      ]
         .map((v) => String(v || '').trim())
         .filter(Boolean)
     );
@@ -9222,10 +9306,10 @@ export async function creditAuthorRoyaltyAndNotify(params: {
         createdAt: now,
       });
     } catch (notifErr) {
-      console.error('Lỗi ghi document thông báo mua truyện vào collection notifications:', notifErr);
+      console.error('Lỗi cộng Xu/chuông cho người đăng:', notifErr);
     }
 
-    // 2. Gộp chung lệnh cộng nhuận bút + unreadNotifCount: increment(1) + notifications trên hồ sơ tác giả
+    // 2. Gộp chung lệnh cộng nhuận bút (authorEarnedXu) + unreadNotifCount: increment(1) + notifications trên hồ sơ tác giả
     // Toàn bộ các trường ghi đều nằm trong affectedKeys().hasOnly(...) của firestore.rules
     const updatedDocIds = new Set<string>();
     const authorEmailFinal = String(authorData?.email || resolvedAuthorEmail || '').trim().toLowerCase();
@@ -9245,18 +9329,24 @@ export async function creditAuthorRoyaltyAndNotify(params: {
         await updateDoc(authorDocRef, authorUpdate);
         updatedDocIds.add(authorDocRef.id);
       } catch (authorUpdateErr) {
-        console.error('Lỗi cập nhật nhuận bút và unreadNotifCount trên user doc tác giả:', authorUpdateErr);
+        console.error('Lỗi cộng Xu/chuông cho người đăng:', authorUpdateErr);
       }
 
       // Đồng bộ unreadNotifCount (+1) cho các mirror doc khác của cùng tác giả (KHÔNG cộng đúp authorEarnedXu)
       for (const extraDoc of matchedDocs) {
         if (updatedDocIds.has(extraDoc.id)) continue;
-        await updateDoc(extraDoc.ref, {
-          notifications: arrayUnion(notif),
-          unreadNotifCount: increment(1),
-          updatedAt: now,
-        }).catch(() => {});
-        updatedDocIds.add(extraDoc.id);
+        try {
+          await updateDoc(extraDoc.ref, {
+            notifications: arrayUnion(notif),
+            unreadNotifCount: increment(1),
+            updatedAt: now,
+          });
+          updatedDocIds.add(extraDoc.id);
+        } catch (mirrorErr: any) {
+          if (mirrorErr?.code !== 'not-found') {
+            console.error('Lỗi cộng Xu/chuông cho người đăng:', mirrorErr);
+          }
+        }
       }
 
       if (authorAuthUid && !updatedDocIds.has(authorAuthUid)) {
@@ -9283,13 +9373,13 @@ export async function creditAuthorRoyaltyAndNotify(params: {
         await updateDoc(targetUserRef, updatePayload);
         await syncAlternateUnreadNotifCount(recipientUid, null, 1, authorEmailFinal);
       } catch (fallbackUpdateErr) {
-        console.error('Lỗi cập nhật nhuận bút fallback trên users/{recipientUid}:', fallbackUpdateErr);
+        console.error('Lỗi cộng Xu/chuông cho người đăng:', fallbackUpdateErr);
       }
     }
 
     return { authorNextXu: Math.max(0, earnedXu), notif, recipientUid };
   } catch (err) {
-    console.error('Lỗi creditAuthorRoyaltyAndNotify:', err);
+    console.error('Lỗi cộng Xu/chuông cho người đăng:', err);
   }
   return null;
 }

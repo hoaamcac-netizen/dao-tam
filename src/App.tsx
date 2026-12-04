@@ -4528,8 +4528,8 @@ function DaoTamApp() {
     const earnedXu = Math.max(0.01, parseFloat((price * royaltyRate).toFixed(2)));
     const rawNovel = novel as any;
     const uploaderUid = String(
-      rawNovel?.uploaderId ||
-        rawNovel?.authorId ||
+      rawNovel?.authorId ||
+        rawNovel?.uploaderId ||
         rawNovel?.userId ||
         rawNovel?.createdBy ||
         rawNovel?.creatorId ||
@@ -4537,35 +4537,44 @@ function DaoTamApp() {
         ''
     ).trim();
     const authorTargetIdOrName = uploaderUid || novel.editor || novel.author || 'creator';
-    const authorTargetEmail =
-      rawNovel?.uploaderEmail ||
+    const authorTargetEmail = String(
       rawNovel?.authorEmail ||
-      rawNovel?.creatorEmail ||
-      novel.submittedBy?.userEmail ||
-      '';
-    const uploaderDisplayName =
+        rawNovel?.uploaderEmail ||
+        rawNovel?.creatorEmail ||
+        novel.submittedBy?.userEmail ||
+        rawNovel?.email ||
+        ''
+    ).trim();
+    const uploaderDisplayName = String(
       rawNovel?.uploaderName ||
-      rawNovel?.creatorName ||
-      novel.submittedBy?.userName ||
-      '';
+        rawNovel?.creatorName ||
+        novel.submittedBy?.userName ||
+        rawNovel?.posterName ||
+        rawNovel?.teamName ||
+        ''
+    ).trim();
 
-    creditAuthorRoyaltyAndNotify({
-      authorIdOrName: authorTargetIdOrName,
-      uploaderUid,
-      authorEmail: authorTargetEmail,
-      editorName: novel.editor,
-      uploaderName: uploaderDisplayName,
-      novelId: novel.id,
-      novelTitle: novel.title,
-      type,
-      chapterNumber: chapter?.number,
-      pricePaid: price,
-      earnedXu,
-      buyerName: targetUser.displayName || targetUser.email || 'Độc giả',
-      buyerEmail: targetUser.email || '',
-      buyerUid: targetUser.id,
-      buyerAuthUid: auth.currentUser?.uid || '',
-    }).catch((err) => console.error('Lỗi ghi nhận nhuận bút và thông báo tác giả:', err));
+    try {
+      await creditAuthorRoyaltyAndNotify({
+        authorIdOrName: authorTargetIdOrName,
+        uploaderUid,
+        authorEmail: authorTargetEmail,
+        editorName: novel.editor,
+        uploaderName: uploaderDisplayName,
+        novelId: novel.id,
+        novelTitle: novel.title,
+        type,
+        chapterNumber: chapter?.number,
+        pricePaid: price,
+        earnedXu,
+        buyerName: targetUser.displayName || targetUser.email || 'Độc giả',
+        buyerEmail: targetUser.email || '',
+        buyerUid: targetUser.id,
+        buyerAuthUid: auth.currentUser?.uid || '',
+      });
+    } catch (err) {
+      console.error('Lỗi cộng Xu/chuông cho người đăng:', err);
+    }
 
     // Đồng bộ server background
     unlockVipItemOnServer({
