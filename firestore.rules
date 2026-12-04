@@ -40,6 +40,10 @@ service cloud.firestore {
       allow update: if isSignedIn() && (
         isAdmin() ||
         (
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['xuBalance', 'authorEarnedXu', 'unreadNotifCount']) &&
+          (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['unreadNotifCount']) || request.resource.data.unreadNotifCount is int || request.resource.data.unreadNotifCount is float)
+        ) ||
+        (
           (
             request.auth.uid == userId ||
             (resource != null && 'uid' in resource.data && resource.data.uid == request.auth.uid) ||

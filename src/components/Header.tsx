@@ -230,10 +230,13 @@ export const Header: React.FC<HeaderProps> = ({
   }, []);
 
   const activeGenreList = Array.isArray(genres) && (genres?.length || 0) > 0 ? genres : (INITIAL_HOT_GENRES || []);
-  const liveUser = authCurrentUser?.isLoggedIn ? authCurrentUser : user;
-  const notifications: AppNotification[] = Array.isArray(liveUser?.notifications) ? liveUser.notifications : [];
+  const currentUser = authCurrentUser && authCurrentUser.id !== 'guest' ? authCurrentUser : user;
+  const notifications: AppNotification[] = Array.isArray(currentUser?.notifications) ? currentUser.notifications : [];
   // Số đỏ trên biểu tượng chuông đọc trực tiếp từ currentUser.unreadNotifCount (AuthContext realtime), KHÔNG đếm mảng notifications cục bộ
-  const unreadNotifCount = liveUser?.isLoggedIn ? Math.max(0, Number(liveUser.unreadNotifCount ?? 0)) : 0;
+  const unreadNotifCount =
+    currentUser && currentUser.id !== 'guest'
+      ? Math.max(0, Number(currentUser.unreadNotifCount ?? 0))
+      : 0;
   const hasUnreadItemsInList = (notifications || []).some((n) => !n?.isRead);
 
   const activeCategoryId: CategoryFilterId = isShortStoryActive
@@ -466,7 +469,7 @@ export const Header: React.FC<HeaderProps> = ({
             >
               <Bell className="w-4 h-4" />
               {unreadNotifCount > 0 && (
-                <span className="absolute -top-1 -right-1 min-w-[16px] h-4 px-1 rounded-full bg-rose-500 text-white text-[9px] font-black leading-none flex items-center justify-center shadow-sm">
+                <span className="absolute -top-1 -right-1 min-w-[16px] h-4 px-1 rounded-full bg-red-600 text-white text-[9px] font-black leading-none flex items-center justify-center shadow-sm ring-2 ring-white dark:ring-slate-900">
                   {unreadNotifCount > 99 ? '99+' : unreadNotifCount}
                 </span>
               )}

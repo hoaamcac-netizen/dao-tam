@@ -694,6 +694,7 @@ function DaoTamApp() {
 
   // Lắng nghe biến động số dư Xu Realtime từ đúng 1 User Doc trong AuthContext
   const prevXuBalanceRef = useRef<number | null>(null);
+  const prevAuthorEarnedXuRef = useRef<number | null>(null);
   const prevBalanceUserIdRef = useRef<string | null>(null);
   const [topUpSuccessToast, setTopUpSuccessToast] = useState<{
     text: string;
@@ -702,14 +703,20 @@ function DaoTamApp() {
 
   useEffect(() => {
     if (!activeUser) return;
+    const currentEarned = typeof activeUser.authorEarnedXu === 'number' ? activeUser.authorEarnedXu : 0;
     if (prevBalanceUserIdRef.current !== activeUser.id) {
       prevBalanceUserIdRef.current = activeUser.id;
       prevXuBalanceRef.current = typeof activeUser.xuBalance === 'number' ? activeUser.xuBalance : null;
+      prevAuthorEarnedXuRef.current = currentEarned;
       return;
     }
 
+    const earnedIncreased =
+      prevAuthorEarnedXuRef.current !== null && currentEarned > prevAuthorEarnedXuRef.current;
+
     if (typeof activeUser.xuBalance === 'number') {
       if (
+        !earnedIncreased &&
         prevXuBalanceRef.current !== null &&
         activeUser.xuBalance > prevXuBalanceRef.current &&
         activeUser.id !== 'guest'
@@ -723,7 +730,8 @@ function DaoTamApp() {
       }
       prevXuBalanceRef.current = activeUser.xuBalance;
     }
-  }, [activeUser?.xuBalance, activeUser?.id]);
+    prevAuthorEarnedXuRef.current = currentEarned;
+  }, [activeUser?.xuBalance, activeUser?.authorEarnedXu, activeUser?.id]);
 
   // Kiểm tra 1 lần (getDocs + cache sessionStorage 5 phút) số lượng tin nhắn chưa đọc, không gọi lặp khi reload trang
   useEffect(() => {
@@ -4573,7 +4581,7 @@ function DaoTamApp() {
         buyerAuthUid: auth.currentUser?.uid || '',
       });
     } catch (err) {
-      console.error('Lỗi cộng Xu/chuông cho người đăng:', err);
+      console.error('LOI_CONG_XU_TAC_GIA:', err);
     }
 
     // Đồng bộ server background

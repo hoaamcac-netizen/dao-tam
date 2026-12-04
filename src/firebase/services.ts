@@ -9309,77 +9309,101 @@ export async function creditAuthorRoyaltyAndNotify(params: {
       console.error('Lỗi cộng Xu/chuông cho người đăng:', notifErr);
     }
 
-    // 2. Gộp chung lệnh cộng nhuận bút (authorEarnedXu) + unreadNotifCount: increment(1) + notifications trên hồ sơ tác giả
-    // Toàn bộ các trường ghi đều nằm trong affectedKeys().hasOnly(...) của firestore.rules
+    // 2. Xác định chính xác Document ID thật trong collection 'users' trước khi updateDoc
     const updatedDocIds = new Set<string>();
     const authorEmailFinal = String(authorData?.email || resolvedAuthorEmail || '').trim().toLowerCase();
+    let realAuthorDocId = String(authorDocRef?.id || '').trim();
 
-    if (authorDocRef && authorData) {
-      const currentEarned = extractXuBalances(authorData as Record<string, any>).authorEarnedXu;
-      const nextEarned = parseFloat((currentEarned + Math.max(0, earnedXu)).toFixed(2));
-      try {
-        const authorUpdate: Record<string, any> = {
-          notifications: arrayUnion(notif),
-          unreadNotifCount: increment(1),
-          updatedAt: now,
-        };
-        if (earnedXu > 0) {
-          authorUpdate.authorEarnedXu = increment(earnedXu);
+    if (!realAuthorDocId && isPlausibleUid(recipientUid)) {
+      const directCheck = await getDoc(doc(db, 'users', recipientUid)).catch((err) => {
+        console.error('LOI_CONG_XU_TAC_GIA:', err);
+        return null;
+      });
+      if (directCheck?.exists()) {
+        realAuthorDocId = directCheck.id;
+      } else {
+        const byUidSnap = await getDocs(
+          query(collection(db, 'users'), where('uid', '==', recipientUid))
+        ).catch((err) => {
+          console.error('LOI_CONG_XU_TAC_GIA:', err);
+          return null;
+        });
+        if (byUidSnap && !byUidSnap.empty) {
+          realAuthorDocId = byUidSnap.docs[0].id;
         }
-        await updateDoc(authorDocRef, authorUpdate);
-        updatedDocIds.add(authorDocRef.id);
-      } catch (authorUpdateErr) {
-        console.error('Lỗi cộng Xu/chuông cho người đăng:', authorUpdateErr);
+      }
+    }
+
+    if (!realAuthorDocId && authorEmailFinal) {
+      const emailVariants = Array.from(new Set([authorEmailFinal, rawAuthorEmail].filter(Boolean)));
+      for (const emailVal of emailVariants) {
+        const byEmailSnap = await getDocs(
+          query(collection(db, 'users'), where('email', '==', emailVal))
+        ).catch((err) => {
+          console.error('LOI_CONG_XU_TAC_GIA:', err);
+          return null;
+        });
+        if (byEmailSnap && !byEmailSnap.empty) {
+          realAuthorDocId = byEmailSnap.docs[0].id;
+          break;
+        }
+      }
+    }
+
+    // 3. CHỈ ghi đúng 3 trường xuBalance, authorEarnedXu, unreadNotifCount để khớp 100% với firestore.rules
+    if (realAuthorDocId) {
+      const currentEarned = authorData
+        ? extractXuBalances(authorData as Record<string, any>).authorEarnedXu
+        : 0;
+      const nextEarned = parseFloat((currentEarned + Math.max(0, earnedXu)).toFixed(2));
+      const safeEarnedXu = Math.max(0, Number(earnedXu) || 0);
+
+      try {
+        await updateDoc(doc(db, 'users', realAuthorDocId), {
+          xuBalance: increment(safeEarnedXu),
+          authorEarnedXu: increment(safeEarnedXu),
+          unreadNotifCount: increment(1),
+        });
+        updatedDocIds.add(realAuthorDocId);
+      } catch (err) {
+        console.error('LOI_CONG_XU_TAC_GIA:', err);
       }
 
-      // Đồng bộ unreadNotifCount (+1) cho các mirror doc khác của cùng tác giả (KHÔNG cộng đúp authorEarnedXu)
+      // Đồng bộ chỉ trường unreadNotifCount (+1) cho các mirror doc khác của cùng tác giả (KHÔNG cộng đúp Xu)
       for (const extraDoc of matchedDocs) {
         if (updatedDocIds.has(extraDoc.id)) continue;
         try {
-          await updateDoc(extraDoc.ref, {
-            notifications: arrayUnion(notif),
+          await updateDoc(doc(db, 'users', extraDoc.id), {
             unreadNotifCount: increment(1),
-            updatedAt: now,
           });
           updatedDocIds.add(extraDoc.id);
         } catch (mirrorErr: any) {
           if (mirrorErr?.code !== 'not-found') {
-            console.error('Lỗi cộng Xu/chuông cho người đăng:', mirrorErr);
+            console.error('LOI_CONG_XU_TAC_GIA:', mirrorErr);
           }
         }
       }
 
       if (authorAuthUid && !updatedDocIds.has(authorAuthUid)) {
-        await syncAlternateUnreadNotifCount(authorDocRef.id, authorAuthUid, 1, authorEmailFinal);
+        await syncAlternateUnreadNotifCount(realAuthorDocId, authorAuthUid, 1, authorEmailFinal);
       } else if (authorEmailFinal) {
         const legacyEmailDocId = `usr-${authorEmailFinal.replace(/[^a-zA-Z0-9]/g, '_')}`;
         if (!updatedDocIds.has(legacyEmailDocId)) {
-          await syncAlternateUnreadNotifCount(authorDocRef.id, null, 1, authorEmailFinal);
+          await syncAlternateUnreadNotifCount(realAuthorDocId, null, 1, authorEmailFinal);
         }
       }
 
       return { authorNextXu: nextEarned, notif, recipientUid };
-    } else if (isPlausibleUid(recipientUid)) {
-      const targetUserRef = doc(db, 'users', recipientUid);
-      try {
-        const updatePayload: Record<string, any> = {
-          notifications: arrayUnion(notif),
-          unreadNotifCount: increment(1),
-          updatedAt: now,
-        };
-        if (earnedXu > 0) {
-          updatePayload.authorEarnedXu = increment(earnedXu);
-        }
-        await updateDoc(targetUserRef, updatePayload);
-        await syncAlternateUnreadNotifCount(recipientUid, null, 1, authorEmailFinal);
-      } catch (fallbackUpdateErr) {
-        console.error('Lỗi cộng Xu/chuông cho người đăng:', fallbackUpdateErr);
-      }
+    } else {
+      console.error(
+        'LOI_CONG_XU_TAC_GIA:',
+        new Error(`Không tìm thấy document users thật cho tác giả (recipientUid=${recipientUid}, email=${authorEmailFinal})`)
+      );
     }
 
     return { authorNextXu: Math.max(0, earnedXu), notif, recipientUid };
   } catch (err) {
-    console.error('Lỗi cộng Xu/chuông cho người đăng:', err);
+    console.error('LOI_CONG_XU_TAC_GIA:', err);
   }
   return null;
 }
