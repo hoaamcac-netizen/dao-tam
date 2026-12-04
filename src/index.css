@@ -940,6 +940,13 @@ html.dark .reader-container[data-reader-theme="sepia"] :is(article, article h1, 
   -webkit-text-fill-color: #1F1F1F !important;
 }
 
+.reader-container[data-reader-theme="light"] .locked-vip-card,
+.reader-container[data-reader-theme="light"] .locked-vip-card *,
+.reader-container[data-reader-theme="sepia"] .locked-vip-card,
+.reader-container[data-reader-theme="sepia"] .locked-vip-card * {
+  -webkit-text-fill-color: currentColor !important;
+}
+
 html.light .reader-container[data-reader-theme="dark"].min-h-screen,
 html.dark .reader-container[data-reader-theme="dark"].min-h-screen,
 .reader-container[data-reader-theme="dark"] {

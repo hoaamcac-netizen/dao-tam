@@ -1748,7 +1748,7 @@ export const ChapterReader: React.FC<ChapterReaderProps> = ({
       {/* Xóa bỏ thanh audio trùng lặp: Toàn bộ điều khiển audio tập trung vào AudioPlayerBar duy nhất */}
 
       {/* Main Chapter Content Body (Sans-serif flat layout) */}
-      <article className="max-w-3xl mx-auto px-4 sm:px-8 py-4 sm:py-8 relative select-none">
+      <article className="max-w-3xl mx-auto px-4 sm:px-8 pt-4 sm:pt-8 pb-24 relative select-none">
         {isOwnerOrAdmin && isScheduledPending && chapterPublishAt && (
           <div className="light-yellow-notice mb-4 px-4 py-3 rounded-2xl bg-amber-100 dark:bg-amber-100 border border-amber-300 text-amber-900 dark:text-amber-900 text-xs font-bold flex items-center justify-center gap-2 text-center">
             <Clock className="w-4 h-4 text-amber-900 shrink-0" />
@@ -1950,14 +1950,18 @@ export const ChapterReader: React.FC<ChapterReaderProps> = ({
               </div>
 
               {/* KHỐI TRÌNH BÀY CHƯƠNG VIP: Thoáng đãng, rõ ràng, không dính chùm, chuẩn Dark & Light mode */}
-              <div className="p-6 sm:p-8 rounded-3xl bg-white dark:bg-slate-800/90 border-2 border-pink-200 dark:border-pink-900/50 shadow-xl text-center space-y-6 text-slate-900 dark:text-white">
+              {(() => {
+                const isLightOrSepiaReader =
+                  resolvedReaderTheme === 'light' || resolvedReaderTheme === 'sepia';
+                return (
+              <div className="locked-vip-card p-6 sm:p-8 rounded-3xl bg-white dark:bg-slate-800/90 border-2 border-pink-200 dark:border-pink-900/50 shadow-xl text-center space-y-6 text-slate-900 dark:text-white">
                 
                 {/* Huy hiệu khóa VIP nổi bật */}
                 <div className="flex flex-col items-center">
                   <div className="w-16 h-16 rounded-3xl bg-gradient-to-tr from-pink-500 via-rose-500 to-pink-600 text-white flex items-center justify-center shadow-lg shadow-pink-500/25 mb-3 ring-4 ring-pink-100 dark:ring-pink-950/50">
                     <Lock className="w-8 h-8 text-white" />
                   </div>
-                  <div className="inline-flex items-center gap-1.5 px-3.5 py-1 rounded-full bg-pink-100 dark:bg-pink-950/70 text-pink-700 dark:text-pink-300 text-xs font-black uppercase tracking-wider">
+                  <div className={`inline-flex items-center gap-1.5 px-3.5 py-1 rounded-full bg-pink-100 dark:bg-pink-950/70 text-xs font-black uppercase tracking-wider ${isLightOrSepiaReader ? 'text-pink-700 dark:!text-pink-200' : 'text-pink-700 dark:text-pink-300'}`}>
                     <Sparkles className="w-3.5 h-3.5" />
                     Chương VIP • Bản Quyền Đạo Tâm
                   </div>
@@ -1965,10 +1969,10 @@ export const ChapterReader: React.FC<ChapterReaderProps> = ({
 
                 {/* Tiêu đề chương & Lời giới thiệu */}
                 <div className="space-y-2">
-                  <h3 className="text-xl sm:text-2xl font-bold font-serif text-slate-900 dark:text-white" style={{ color: undefined }}>
+                  <h3 className={`text-xl sm:text-2xl font-bold font-serif ${isLightOrSepiaReader ? 'text-slate-900 dark:!text-white' : 'text-slate-900 dark:text-white'}`} style={{ color: undefined }}>
                     Chương {chapter.number}: {chapter.title.replace(/^Chương\s*\d+[:.]*\s*/i, '')}
                   </h3>
-                  <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-400 max-w-md mx-auto leading-relaxed">
+                  <p className={`text-xs sm:text-sm max-w-md mx-auto leading-relaxed ${isLightOrSepiaReader ? 'text-slate-600 dark:!text-slate-300' : 'text-slate-600 dark:text-slate-400'}`}>
                     Nội dung chương này đã được bảo hộ bản quyền. Mở khóa để đọc toàn bộ tác phẩm và trải nghiệm giọng đọc Audio mượt mà.
                   </p>
                 </div>
@@ -1976,15 +1980,15 @@ export const ChapterReader: React.FC<ChapterReaderProps> = ({
                 {/* Hộp thông tin giá chương & số dư ví khả dụng rõ ràng */}
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5 max-w-md mx-auto text-left">
                   <div className="p-4 rounded-2xl bg-pink-50/80 dark:bg-slate-700/60 border border-pink-200 dark:border-slate-600">
-                    <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">Giá mở khóa chương:</div>
-                    <div className="text-lg font-black text-pink-600 dark:text-pink-400 flex items-center gap-1 mt-0.5">
+                    <div className={`text-[11px] font-semibold ${isLightOrSepiaReader ? 'text-slate-500 dark:!text-slate-300' : 'text-slate-500 dark:text-slate-400'}`}>Giá mở khóa chương:</div>
+                    <div className={`text-lg font-black flex items-center gap-1 mt-0.5 ${isLightOrSepiaReader ? 'text-pink-600 dark:!text-white' : 'text-pink-600 dark:text-pink-400'}`}>
                       <Coins className="w-5 h-5 text-pink-500" />
                       {formatXu(chapterPrice)} Xu
                     </div>
                   </div>
                   <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-700/60 border border-slate-200 dark:border-slate-600">
-                    <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">Số dư ví khả dụng:</div>
-                    <div className="text-lg font-black text-slate-900 dark:text-white flex items-center gap-1 mt-0.5">
+                    <div className={`text-[11px] font-semibold ${isLightOrSepiaReader ? 'text-slate-500 dark:!text-slate-300' : 'text-slate-500 dark:text-slate-400'}`}>Số dư ví khả dụng:</div>
+                    <div className={`text-lg font-black flex items-center gap-1 mt-0.5 ${isLightOrSepiaReader ? 'text-slate-900 dark:!text-white' : 'text-slate-900 dark:text-white'}`}>
                       <Coins className="w-5 h-5 text-amber-500" />
                       {formatXu(totalSpendableXu)} Xu
                     </div>
@@ -1993,14 +1997,14 @@ export const ChapterReader: React.FC<ChapterReaderProps> = ({
 
                 {/* Banner trạng thái số dư ví */}
                 {totalSpendableXu >= chapterPrice ? (
-                  <div className="p-3 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300 text-xs font-bold flex items-center justify-center gap-2 max-w-md mx-auto">
-                    <CheckCircle2 className="w-4 h-4 text-emerald-600 flex-shrink-0" />
-                    <span>Số dư ví của bạn đủ để mở khóa chương này ngay lập tức.</span>
+                  <div className={`p-3 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-xs font-bold flex items-center justify-center gap-2 max-w-md mx-auto ${isLightOrSepiaReader ? 'text-emerald-700 dark:!text-emerald-300' : 'text-emerald-700 dark:text-emerald-300'}`}>
+                    <CheckCircle2 className={`w-4 h-4 flex-shrink-0 ${isLightOrSepiaReader ? 'text-emerald-600 dark:!text-emerald-300' : 'text-emerald-600'}`} />
+                    <span className={isLightOrSepiaReader ? 'text-emerald-700 dark:!text-emerald-300' : undefined}>Số dư ví của bạn đủ để mở khóa chương này ngay lập tức.</span>
                   </div>
                 ) : (
-                  <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300 text-xs font-bold flex items-center justify-center gap-2 max-w-md mx-auto">
-                    <AlertCircle className="w-4 h-4 text-rose-600 flex-shrink-0" />
-                    <span>Số dư ví chưa đủ (Cần thêm {formatXu(chapterPrice - totalSpendableXu)} Xu để mở khóa).</span>
+                  <div className={`p-3 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-xs font-bold flex items-center justify-center gap-2 max-w-md mx-auto ${isLightOrSepiaReader ? 'text-rose-700 dark:!text-rose-300' : 'text-rose-700 dark:text-rose-300'}`}>
+                    <AlertCircle className={`w-4 h-4 flex-shrink-0 ${isLightOrSepiaReader ? 'text-rose-600 dark:!text-rose-300' : 'text-rose-600'}`} />
+                    <span className={isLightOrSepiaReader ? 'text-rose-700 dark:!text-rose-300' : undefined}>Số dư ví chưa đủ (Cần thêm {formatXu(chapterPrice - totalSpendableXu)} Xu để mở khóa).</span>
                   </div>
                 )}
 
@@ -2010,7 +2014,7 @@ export const ChapterReader: React.FC<ChapterReaderProps> = ({
                     <button
                       onClick={handleQuickUnlockChapter}
                       disabled={isUnlockingDirectly}
-                      className="w-full sm:flex-1 min-h-[44px] py-3.5 px-5 rounded-2xl bg-gradient-to-r from-pink-500 via-rose-500 to-pink-600 hover:from-pink-600 hover:to-rose-700 text-white font-black text-xs sm:text-sm shadow-lg shadow-pink-500/25 flex items-center justify-center gap-2 transition-all hover:scale-[1.02] cursor-pointer disabled:opacity-50"
+                      className={`w-full sm:flex-1 min-h-[44px] py-3.5 px-5 rounded-2xl bg-gradient-to-r from-pink-500 via-rose-500 to-pink-600 hover:from-pink-600 hover:to-rose-700 font-black text-xs sm:text-sm shadow-lg shadow-pink-500/25 flex items-center justify-center gap-2 transition-all hover:scale-[1.02] cursor-pointer disabled:opacity-50 ${isLightOrSepiaReader ? '!text-white' : 'text-white'}`}
                     >
                       <Coins className="w-4 h-4 text-pink-100" />
                       <span>
@@ -2020,7 +2024,7 @@ export const ChapterReader: React.FC<ChapterReaderProps> = ({
                   ) : (
                     <button
                       onClick={onOpenTopUp}
-                      className="w-full sm:flex-1 min-h-[44px] py-3.5 px-5 rounded-2xl bg-gradient-to-r from-rose-600 via-pink-600 to-rose-700 hover:from-rose-500 hover:to-pink-500 text-white font-black text-xs sm:text-sm shadow-lg shadow-rose-600/25 flex items-center justify-center gap-2 transition-all hover:scale-[1.02] cursor-pointer"
+                      className={`w-full sm:flex-1 min-h-[44px] py-3.5 px-5 rounded-2xl bg-gradient-to-r from-rose-600 via-pink-600 to-rose-700 hover:from-rose-500 hover:to-pink-500 font-black text-xs sm:text-sm shadow-lg shadow-rose-600/25 flex items-center justify-center gap-2 transition-all hover:scale-[1.02] cursor-pointer ${isLightOrSepiaReader ? '!text-white' : 'text-white'}`}
                     >
                       <Coins className="w-4 h-4 text-amber-200" />
                       <span>Nạp Thêm Xu Vào Ví Ngay</span>
@@ -2029,23 +2033,25 @@ export const ChapterReader: React.FC<ChapterReaderProps> = ({
 
                   <button
                     onClick={() => onOpenVipPurchase(novel, chapter, 'full_book_only')}
-                    className="w-full sm:w-auto min-h-[44px] py-3.5 px-5 rounded-2xl bg-white dark:bg-slate-800 hover:bg-pink-50 dark:hover:bg-slate-700 border-2 border-pink-400 dark:border-pink-500 text-pink-600 dark:text-pink-400 font-extrabold text-xs sm:text-sm transition-all cursor-pointer whitespace-nowrap shadow-xs hover:scale-[1.02]"
+                    className={`w-full sm:w-auto min-h-[44px] py-3.5 px-5 rounded-2xl bg-white dark:bg-slate-800 hover:bg-pink-50 dark:hover:bg-slate-700 border-2 border-pink-400 dark:border-pink-500 font-extrabold text-xs sm:text-sm transition-all cursor-pointer whitespace-nowrap shadow-xs hover:scale-[1.02] ${isLightOrSepiaReader ? 'text-pink-600 dark:!text-white' : 'text-pink-600 dark:text-pink-400'}`}
                   >
                     Chốt Đơn Trọn Bộ &rarr;
                   </button>
                 </div>
 
                 {/* Hướng dẫn nạp xu phụ */}
-                <div className="pt-1 text-xs text-slate-500 dark:text-slate-400 flex items-center justify-center gap-2">
-                  <span>Cần nạp thêm xu vào ví?</span>
+                <div className={`pt-1 text-xs flex items-center justify-center gap-2 ${isLightOrSepiaReader ? 'text-slate-500 dark:!text-slate-300' : 'text-slate-500 dark:text-slate-400'}`}>
+                  <span className={isLightOrSepiaReader ? 'text-slate-500 dark:!text-slate-300' : undefined}>Cần nạp thêm xu vào ví?</span>
                   <button
                     onClick={onOpenTopUp}
-                    className="text-pink-600 dark:text-pink-400 hover:underline font-bold cursor-pointer"
+                    className={`hover:underline font-bold cursor-pointer ${isLightOrSepiaReader ? 'text-pink-600 dark:!text-white' : 'text-pink-600 dark:text-pink-400'}`}
                   >
                     Nạp Xu Ngay
                   </button>
                 </div>
               </div>
+                );
+              })()}
             </div>
           )}
         </div>
