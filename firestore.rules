@@ -42,7 +42,7 @@ service cloud.firestore {
             (isVerified() && resource != null && resource.data.email == request.auth.token.email && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['uid', 'authProvider', 'lastLogin', 'email'])) ||
             request.resource.data.diff(resource.data).affectedKeys().hasOnly(['followers', 'notifications', 'authorEarnedXu', 'xuBalance', 'balance', 'xu', 'coins', 'unreadNotifCount', 'updatedAt'])
           ) &&
-          (!('unreadNotifCount' in request.resource.data) || request.resource.data.unreadNotifCount is int || request.resource.data.unreadNotifCount is float) &&
+          (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['unreadNotifCount']) || request.resource.data.unreadNotifCount is int || request.resource.data.unreadNotifCount is float) &&
           (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['role']) || request.resource.data.role != 'admin')
         )
       );

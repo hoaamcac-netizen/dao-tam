@@ -2479,7 +2479,7 @@ function DaoTamApp() {
       await Promise.all([
         updateUserState(user.id, { notifications: updated, unreadNotifCount: 0 }),
         markNotificationsCollectionAsRead(targetUid, alternateDocId),
-        resetUserUnreadNotifCount(user.id, auth.currentUser?.uid),
+        resetUserUnreadNotifCount(user.id, auth.currentUser?.uid, user.email),
       ]);
     } catch (err) {
       console.error('Lỗi cập nhật đã đọc thông báo lên Firestore:', err);
@@ -4536,13 +4536,25 @@ function DaoTamApp() {
         novel.submittedBy?.userId ||
         ''
     ).trim();
-    const authorTargetIdOrName = uploaderUid || novel.author || novel.editor || 'creator';
-    const authorTargetEmail = rawNovel?.uploaderEmail || rawNovel?.authorEmail || novel.submittedBy?.userEmail;
+    const authorTargetIdOrName = uploaderUid || novel.editor || novel.author || 'creator';
+    const authorTargetEmail =
+      rawNovel?.uploaderEmail ||
+      rawNovel?.authorEmail ||
+      rawNovel?.creatorEmail ||
+      novel.submittedBy?.userEmail ||
+      '';
+    const uploaderDisplayName =
+      rawNovel?.uploaderName ||
+      rawNovel?.creatorName ||
+      novel.submittedBy?.userName ||
+      '';
 
     creditAuthorRoyaltyAndNotify({
       authorIdOrName: authorTargetIdOrName,
       uploaderUid,
       authorEmail: authorTargetEmail,
+      editorName: novel.editor,
+      uploaderName: uploaderDisplayName,
       novelId: novel.id,
       novelTitle: novel.title,
       type,
@@ -4551,6 +4563,8 @@ function DaoTamApp() {
       earnedXu,
       buyerName: targetUser.displayName || targetUser.email || 'Độc giả',
       buyerEmail: targetUser.email || '',
+      buyerUid: targetUser.id,
+      buyerAuthUid: auth.currentUser?.uid || '',
     }).catch((err) => console.error('Lỗi ghi nhận nhuận bút và thông báo tác giả:', err));
 
     // Đồng bộ server background

@@ -319,7 +319,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       };
     });
 
-    resetUserUnreadNotifCount(docId, currentUser.uid).catch(() => {});
+    resetUserUnreadNotifCount(docId, currentUser.uid, userRef.current?.email || currentUser.email).catch(() => {});
 
     try {
       const freshCollectionNotifs = await fetchUserNotificationsFromCollection(targetUid, alternateDocId);
