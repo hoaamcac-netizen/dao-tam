@@ -80,6 +80,7 @@ import { WithdrawModal } from './components/WithdrawModal';
 import { BatchUploadChaptersPage } from './components/BatchUploadChaptersPage';
 import { PublishChapterPage } from './components/PublishChapterPage';
 import { PWAInstallPrompt } from './components/PWAInstallPrompt';
+import { InAppBrowserBanner } from './components/InAppBrowserBanner';
 import { SearchBar } from './components/SearchBar';
 import { ContinueReadingBanner } from './components/ContinueReadingBanner';
 import { EdgeTTSFloatingAudioBar } from './components/EdgeTTSFloatingAudioBar';
@@ -6088,6 +6089,7 @@ function DaoTamApp() {
 
       {/* PWA Mobile Install Prompt & Yellow Alert Banner */}
       <PWAInstallPrompt />
+      <InAppBrowserBanner />
 
       {/* THANH NỔI AUDIO MICROSOFT EDGE TTS (CHUẨN HÌNH 1, HỖ TRỢ NGHE KHI TẮT MÀN HÌNH & MEDIA SESSION LOCKSCREEN) */}
       <EdgeTTSFloatingAudioBar
