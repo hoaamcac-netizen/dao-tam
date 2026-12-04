@@ -567,6 +567,7 @@ function DaoTamApp() {
           xuBalance: nextBalance,
           authorEarnedXu: nextEarned,
           notifications: newNotifs,
+          unreadNotifCount: Math.max(0, Number(prev.unreadNotifCount ?? 0)) + (isSelf ? 2 : 1),
         };
       });
 
@@ -1709,6 +1710,7 @@ function DaoTamApp() {
               },
               ...(u.notifications || []),
             ],
+            unreadNotifCount: Math.max(0, Number(u.unreadNotifCount ?? 0)) + 1,
           };
         });
         await refreshUserData().catch(() => {});
@@ -1973,6 +1975,7 @@ function DaoTamApp() {
               sentNotif,
               ...(prev.notifications || []).filter((n) => n.id !== sentNotif.id),
             ],
+            unreadNotifCount: Math.max(0, Number(prev.unreadNotifCount ?? 0)) + 1,
           };
         });
       }
@@ -2054,6 +2057,7 @@ function DaoTamApp() {
             ...prev,
             authorEarnedXu: (prev.authorEarnedXu || 0) + req.amountXu,
             notifications: [refundNotif, ...(prev.notifications || [])],
+            unreadNotifCount: Math.max(0, Number(prev.unreadNotifCount ?? 0)) + 1,
           };
         });
         refreshUserData().catch(() => {});
@@ -2470,10 +2474,11 @@ function DaoTamApp() {
     const updated = (user.notifications || []).map((n) => ({ ...n, isRead: true }));
     setUser((prev) => (prev ? { ...prev, notifications: updated, unreadNotifCount: 0 } : null));
     const targetUid = auth.currentUser?.uid || user.id;
+    const alternateDocId = user.id !== targetUid ? user.id : undefined;
     try {
       await Promise.all([
         updateUserState(user.id, { notifications: updated, unreadNotifCount: 0 }),
-        markNotificationsCollectionAsRead(targetUid),
+        markNotificationsCollectionAsRead(targetUid, alternateDocId),
         resetUserUnreadNotifCount(user.id, auth.currentUser?.uid),
       ]);
     } catch (err) {
@@ -2666,6 +2671,7 @@ function DaoTamApp() {
               },
               ...(prev.notifications || []),
             ],
+            unreadNotifCount: Math.max(0, Number(prev.unreadNotifCount ?? 0)) + 1,
           };
           return updated;
         });
@@ -2716,6 +2722,7 @@ function DaoTamApp() {
               },
               ...(prev.notifications || []),
             ],
+            unreadNotifCount: Math.max(0, Number(prev.unreadNotifCount ?? 0)) + 1,
           };
         });
       }
@@ -4497,6 +4504,7 @@ function DaoTamApp() {
           ? [txResult.purchaseRecord, ...(prev.purchases || [])]
           : (prev.purchases || []),
         notifications: [txResult.notification, ...(prev.notifications || [])],
+        unreadNotifCount: Math.max(0, Number(prev.unreadNotifCount ?? 0)) + 1,
       };
     });
 

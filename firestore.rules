@@ -40,8 +40,9 @@ service cloud.firestore {
             request.auth.uid == userId ||
             (resource != null && resource.data.uid == request.auth.uid) ||
             (isVerified() && resource != null && resource.data.email == request.auth.token.email && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['uid', 'authProvider', 'lastLogin', 'email'])) ||
-            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['followers', 'notifications', 'authorEarnedXu', 'xuBalance', 'unreadNotifCount'])
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['followers', 'notifications', 'authorEarnedXu', 'xuBalance', 'balance', 'xu', 'coins', 'unreadNotifCount', 'updatedAt'])
           ) &&
+          (!('unreadNotifCount' in request.resource.data) || request.resource.data.unreadNotifCount is int || request.resource.data.unreadNotifCount is float) &&
           (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['role']) || request.resource.data.role != 'admin')
         )
       );
@@ -149,9 +150,17 @@ service cloud.firestore {
 
     // Notifications collection: Thông báo hệ thống, duyệt/từ chối nạp tiền gửi tới độc giả
     match /notifications/{notificationId} {
-      allow read: if isSignedIn() && (isAdmin() || resource.data.userId == request.auth.uid);
+      allow read: if isSignedIn() && (
+        isAdmin() ||
+        resource.data.userId == request.auth.uid ||
+        ('targetDocId' in resource.data && resource.data.targetDocId == request.auth.uid)
+      );
       allow create: if isSignedIn();
-      allow update: if isSignedIn() && (isAdmin() || resource.data.userId == request.auth.uid);
+      allow update: if isSignedIn() && (
+        isAdmin() ||
+        resource.data.userId == request.auth.uid ||
+        ('targetDocId' in resource.data && resource.data.targetDocId == request.auth.uid)
+      );
       allow delete: if isAdmin();
     }
 

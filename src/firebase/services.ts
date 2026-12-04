@@ -812,6 +812,7 @@ export async function loginWithEmail(email: string, password: string): Promise<U
             followers: Array.isArray(data.followers) ? data.followers : [],
             followingCreators: Array.isArray(data.followingCreators) ? data.followingCreators : [],
             notifications: Array.isArray(data.notifications) ? data.notifications : [],
+            unreadNotifCount: Math.max(0, parseNumericValue(data.unreadNotifCount)),
             isLoggedIn: true,
             role: isAdmin ? 'admin' : (data.role === 'admin' ? 'reader' : (data.role || 'reader')),
             xuBalance: balances.xuBalance,
@@ -943,6 +944,7 @@ export async function loginDirectlyWithEmail(email: string, displayName?: string
         lastDailyRewardTimestamp: parseNumericValue(data.lastDailyRewardTimestamp),
         bankInfo: data.bankInfo || undefined,
         notifications: Array.isArray(data.notifications) ? data.notifications : [],
+        unreadNotifCount: Math.max(0, parseNumericValue(data.unreadNotifCount)),
         readingHistory: Array.isArray(data.readingHistory) ? data.readingHistory : [],
         bookmarks: Array.isArray(data.bookmarks) ? data.bookmarks : [],
         purchasedChapters: extractPurchasedChaptersList(data),
@@ -977,6 +979,7 @@ export async function loginDirectlyWithEmail(email: string, displayName?: string
         lastDailyRewardDate: '',
         lastDailyRewardTimestamp: 0,
         notifications: [],
+        unreadNotifCount: 0,
         readingHistory: [],
         bookmarks: [],
         purchasedChapters: [],
@@ -1406,24 +1409,34 @@ export function mergeNotificationsLists(
 
 /**
  * Đọc tối đa 30 thông báo mới nhất của user từ collection 'notifications' khi mở Chuông
- * (chỉ query where userId == uid, sắp xếp giảm dần theo createdAt ở client, không dùng onSnapshot/orderBy)
+ * (chỉ dùng getDocs 1 lần khi bấm mở chuông, hỗ trợ khớp cả authUid lẫn legacy docId, không dùng onSnapshot)
  */
 export async function fetchUserNotificationsFromCollection(
-  userId: string
+  userId: string,
+  alternateDocId?: string
 ): Promise<UserNotification[]> {
   const currentUser = auth.currentUser;
   if (!currentUser || !userId || userId === 'guest') return [];
   try {
-    const q = query(
-      collection(db, 'notifications'),
-      where('userId', '==', userId)
+    const queryIds = Array.from(
+      new Set([userId, alternateDocId].filter((v): v is string => Boolean(v && v !== 'guest')))
     );
-    const snap = await getDocs(q);
-    return (snap?.docs || [])
-      .map((d) => {
+    const snapshots = await Promise.all(
+      queryIds.map((uid) =>
+        getDocs(query(collection(db, 'notifications'), where('userId', '==', uid))).catch((err) => {
+          console.warn(`Lỗi query notifications cho userId=${uid}:`, err?.message || err);
+          return null;
+        })
+      )
+    );
+    const mergedMap = new Map<string, UserNotification>();
+    for (const snap of snapshots) {
+      if (!snap) continue;
+      for (const d of snap.docs || []) {
         const data = d.data() as Record<string, any>;
-        return {
-          id: String(data.id || d.id),
+        const itemId = String(data.id || d.id);
+        const item: UserNotification = {
+          id: itemId,
           userId: data.userId ? String(data.userId) : userId,
           title: String(data.title || 'Thông báo hệ thống'),
           message: String(data.message || ''),
@@ -1431,8 +1444,14 @@ export async function fetchUserNotificationsFromCollection(
           createdAt: Number(data.createdAt || Date.now()),
           isRead: Boolean(data.isRead),
           novelId: data.novelId ? String(data.novelId) : undefined,
-        } as UserNotification;
-      })
+        };
+        const existing = mergedMap.get(itemId);
+        if (!existing || Number(item.createdAt || 0) > Number(existing.createdAt || 0)) {
+          mergedMap.set(itemId, item);
+        }
+      }
+    }
+    return Array.from(mergedMap.values())
       .sort((a, b) => Number(b.createdAt || 0) - Number(a.createdAt || 0))
       .slice(0, 30);
   } catch (err) {
@@ -1463,19 +1482,53 @@ export async function resetUserUnreadNotifCount(
 }
 
 /**
+ * Đồng bộ tăng unreadNotifCount cho document phụ (authUid khác legacy docId) để chuông realtime luôn nhảy số chính xác
+ */
+async function syncAlternateUnreadNotifCount(
+  primaryDocId: string,
+  alternateUid?: string | null,
+  delta = 1
+): Promise<void> {
+  const cleanAlt = String(alternateUid || '').trim();
+  const cleanPrimary = String(primaryDocId || '').trim();
+  if (!cleanAlt || cleanAlt === 'guest' || cleanAlt === cleanPrimary) return;
+  try {
+    await updateDoc(doc(db, 'users', cleanAlt), {
+      unreadNotifCount: increment(delta),
+    });
+  } catch {
+    // Bỏ qua nếu doc phụ không tồn tại trên Firestore
+  }
+}
+
+/**
  * Đánh dấu đã đọc các document trong collection 'notifications' của user khi user bấm "Đánh dấu đã đọc"
  */
-export async function markNotificationsCollectionAsRead(userId: string): Promise<void> {
+export async function markNotificationsCollectionAsRead(
+  userId: string,
+  alternateDocId?: string
+): Promise<void> {
   const currentUser = auth.currentUser;
   if (!currentUser || !userId || userId === 'guest') return;
   try {
-    const q = query(
-      collection(db, 'notifications'),
-      where('userId', '==', userId)
+    const queryIds = Array.from(
+      new Set([userId, alternateDocId].filter((v): v is string => Boolean(v && v !== 'guest')))
     );
-    const snap = await getDocs(q);
-    if (snap.empty) return;
-    const unreadDocs = snap.docs.filter((d) => !d.data()?.isRead);
+    const snapshots = await Promise.all(
+      queryIds.map((uid) =>
+        getDocs(query(collection(db, 'notifications'), where('userId', '==', uid))).catch(() => null)
+      )
+    );
+    const unreadDocsMap = new Map<string, any>();
+    for (const snap of snapshots) {
+      if (!snap || snap.empty) continue;
+      for (const d of snap.docs) {
+        if (!d.data()?.isRead) {
+          unreadDocsMap.set(d.id, d);
+        }
+      }
+    }
+    const unreadDocs = Array.from(unreadDocsMap.values());
     if (unreadDocs.length === 0) return;
     for (let i = 0; i < unreadDocs.length; i += 450) {
       const chunk = unreadDocs.slice(i, i + 450);
@@ -1569,6 +1622,7 @@ function mapDocToAdminUser(d: QueryDocumentSnapshot<DocumentData>): UserProfile 
     followers: Array.isArray(data.followers) ? data.followers : [],
     followingCreators: Array.isArray(data.followingCreators) ? data.followingCreators : [],
     notifications: Array.isArray(data.notifications) ? data.notifications : [],
+    unreadNotifCount: Math.max(0, parseNumericValue(data.unreadNotifCount)),
     readingHistory: Array.isArray(data.readingHistory) ? data.readingHistory : [],
     bookmarks: Array.isArray(data.bookmarks) ? data.bookmarks : [],
     purchasedChapters: extractPurchasedChaptersList(data),
@@ -1769,14 +1823,18 @@ export async function donateCoinsToUserByAdmin(
   }
 
   try {
-    const batch = writeBatch(db);
     const userRef = doc(db, 'users', targetUserId);
+    const userSnap = await getDoc(userRef).catch(() => null);
+    const receiverUid = String(userSnap?.exists() ? (userSnap.data()?.uid || targetUserId) : targetUserId).trim();
+
+    const batch = writeBatch(db);
     const notifDocRef = doc(collection(db, 'notifications'));
     const now = Date.now();
     const formattedAmount = cleanAmount.toLocaleString('vi-VN');
 
     const notifItem: UserNotification = {
       id: notifDocRef.id,
+      userId: receiverUid,
       title: `Quà tặng ${formattedAmount} Xu từ Quản trị viên`,
       message: `Bạn đã nhận được ${formattedAmount} Xu từ Quản trị viên`,
       type: 'topup',
@@ -1794,12 +1852,14 @@ export async function donateCoinsToUserByAdmin(
     // 2. Tạo 1 document mới vào collection 'notifications'
     batch.set(notifDocRef, {
       ...notifItem,
-      userId: targetUserId,
+      userId: receiverUid,
+      targetDocId: targetUserId,
       amount: cleanAmount,
       adminEmail: adminEmail.toLowerCase().trim(),
     });
 
     await batch.commit();
+    await syncAlternateUnreadNotifCount(targetUserId, receiverUid, 1);
     return { amount: cleanAmount, notifItem };
   } catch (error) {
     console.error('Lỗi donateCoinsToUserByAdmin:', error);
@@ -2319,8 +2379,12 @@ export async function purchaseVipItemWithTransaction(params: {
         purchasedAt: Date.now(),
       });
 
+      const receiverUid = String(data.uid || auth.currentUser?.uid || userId).trim();
+      const notifDocRef = doc(collection(db, 'notifications'));
       const notification: UserNotification = {
-        id: `notif-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        id: notifDocRef.id,
+        userId: receiverUid,
+        novelId,
         title:
           type === 'full_book'
             ? `💎 Mua trọn bộ truyện "${novelTitle}" thành công`
@@ -2334,15 +2398,27 @@ export async function purchaseVipItemWithTransaction(params: {
         isRead: false,
       };
 
-      transaction.update(userRef, sanitizeFirestoreData({
-        xuBalance: nextXuBalance,
-        authorEarnedXu: nextAuthorEarnedXu,
-        purchasedChapters: nextPurchasedList,
-        unlockedChapters: nextUnlockedMap,
-        unlockedFullBooks: nextFullBooks,
-        purchases: [purchaseRecord, ...existingPurchases],
-        notifications: [notification, ...existingNotifications],
-      }));
+      transaction.update(userRef, {
+        ...sanitizeFirestoreData({
+          xuBalance: nextXuBalance,
+          authorEarnedXu: nextAuthorEarnedXu,
+          purchasedChapters: nextPurchasedList,
+          unlockedChapters: nextUnlockedMap,
+          unlockedFullBooks: nextFullBooks,
+          purchases: [purchaseRecord, ...existingPurchases],
+          notifications: [notification, ...existingNotifications],
+        }),
+        unreadNotifCount: increment(1),
+      });
+
+      transaction.set(
+        notifDocRef,
+        cleanUndefinedFields({
+          ...notification,
+          userId: receiverUid,
+          targetDocId: userId,
+        })
+      );
 
       return {
         alreadyUnlocked: false,
@@ -2353,6 +2429,21 @@ export async function purchaseVipItemWithTransaction(params: {
         unlockedFullBooks: nextFullBooks,
         purchaseRecord,
         notification,
+        receiverUid,
+      };
+    }).then(async (txRes: any) => {
+      if (txRes && !txRes.alreadyUnlocked && txRes.receiverUid) {
+        await syncAlternateUnreadNotifCount(userId, txRes.receiverUid, 1);
+      }
+      return {
+        alreadyUnlocked: txRes.alreadyUnlocked,
+        newXuBalance: txRes.newXuBalance,
+        newAuthorEarnedXu: txRes.newAuthorEarnedXu,
+        purchasedChapters: txRes.purchasedChapters,
+        unlockedChapters: txRes.unlockedChapters,
+        unlockedFullBooks: txRes.unlockedFullBooks,
+        purchaseRecord: txRes.purchaseRecord,
+        notification: txRes.notification,
       };
     });
   } catch (error: any) {
@@ -2419,16 +2510,20 @@ export async function refundRejectedWithdrawalWithTransaction(params: {
   const { userId, amountXu, notifItem } = params;
   if (!currentUser || !userId || amountXu <= 0) return;
   const userRef = doc(db, 'users', userId);
+  const userSnap = await getDoc(userRef).catch(() => null);
+  const receiverUid = String(userSnap?.exists() ? (userSnap.data()?.uid || userId) : userId).trim();
   await updateDoc(userRef, {
     authorEarnedXu: increment(amountXu),
     notifications: arrayUnion(notifItem),
     unreadNotifCount: increment(1),
   });
+  await syncAlternateUnreadNotifCount(userId, receiverUid, 1);
   try {
     const notifDocRef = doc(collection(db, 'notifications'));
     await setDoc(notifDocRef, {
       id: notifItem.id || notifDocRef.id,
-      userId,
+      userId: receiverUid,
+      targetDocId: userId,
       title: notifItem.title,
       message: notifItem.message,
       novelId: notifItem.novelId || '',
@@ -2517,6 +2612,7 @@ export async function fetchUserProfileById(userId: string): Promise<UserProfile 
         flowerBalance: balances.flowerBalance,
         bankInfo: data.bankInfo || undefined,
         notifications: Array.isArray(data.notifications) ? data.notifications : [],
+        unreadNotifCount: Math.max(0, parseNumericValue(data.unreadNotifCount)),
         readingHistory: Array.isArray(data.readingHistory) ? data.readingHistory : [],
         bookmarks: Array.isArray(data.bookmarks) ? data.bookmarks : [],
         unlockedChapters: extractPurchasedChaptersMap(data),
@@ -2560,6 +2656,7 @@ export async function fetchCreatorByDisplayName(name: string): Promise<UserProfi
         flowerBalance: balances.flowerBalance,
         bankInfo: data.bankInfo || undefined,
         notifications: Array.isArray(data.notifications) ? data.notifications : [],
+        unreadNotifCount: Math.max(0, parseNumericValue(data.unreadNotifCount)),
         readingHistory: Array.isArray(data.readingHistory) ? data.readingHistory : [],
         bookmarks: Array.isArray(data.bookmarks) ? data.bookmarks : [],
         unlockedChapters: extractPurchasedChaptersMap(data),
@@ -6774,10 +6871,12 @@ export async function approveTopUpTransactionInFirestore(
 
       // Tính toán dữ liệu trong bộ nhớ (Chưa gọi bất kỳ lệnh ghi nào)
       let nextXu = reqData.xuAmount;
+      let receiverUid = targetUserId;
 
       if (userSnap.exists()) {
         const uData = userSnap.data() as Record<string, any>;
         nextXu = extractXuBalances(uData).xuBalance + reqData.xuAmount;
+        receiverUid = String(uData.uid || targetUserId).trim();
       }
 
       const processedAtMs = Date.now();
@@ -6785,9 +6884,10 @@ export async function approveTopUpTransactionInFirestore(
       // Chuẩn bị document thông báo nạp thành công (Chỉ tạo tham chiếu, chưa ghi)
       const notifCol = collection(db, 'notifications');
       const notifDocRef = doc(notifCol);
-      const notifItem: UserNotification & { userId: string; topUpRequestId: string } = {
+      const notifItem: UserNotification & { userId: string; targetDocId: string; topUpRequestId: string } = {
         id: notifDocRef.id,
-        userId: targetUserId,
+        userId: receiverUid,
+        targetDocId: targetUserId,
         title: `Bạn đã nạp ${formatXu(reqData.xuAmount)} Xu thành công`,
         message: `Yêu cầu nạp ${reqData.amountVnd.toLocaleString('vi-VN')}đ (+${formatXu(reqData.xuAmount)} Xu) với mã GD "${reqData.transferCode}" đã được Admin phê duyệt thành công! Số dư ví hiện tại là ${formatXu(nextXu)} Xu.`,
         type: 'topup',
@@ -6838,6 +6938,7 @@ export async function approveTopUpTransactionInFirestore(
       return {
         nextXu,
         userId: targetUserId,
+        receiverUid,
         xuAmount: reqData.xuAmount,
         amountVnd: reqData.amountVnd,
         transferCode: reqData.transferCode,
@@ -6845,6 +6946,8 @@ export async function approveTopUpTransactionInFirestore(
         processedBy: resolvedAdminEmail,
       };
     });
+
+    await syncAlternateUnreadNotifCount(result.userId, result.receiverUid, 1);
 
     // LƯU Ý AN TOÀN: Chạy trong try/catch riêng SAU KHI cộng xu cho user thành công,
     // tuyệt đối không để lỗi ghi stats/finance (nếu có) làm ảnh hưởng hay hủy bỏ việc cộng xu của khách.
@@ -6867,7 +6970,15 @@ export async function approveTopUpTransactionInFirestore(
       );
     }
 
-    return result;
+    return {
+      nextXu: result.nextXu,
+      userId: result.userId,
+      xuAmount: result.xuAmount,
+      amountVnd: result.amountVnd,
+      transferCode: result.transferCode,
+      processedAt: result.processedAt,
+      processedBy: result.processedBy,
+    };
   } catch (error) {
     console.error('Lỗi approveTopUpTransactionInFirestore:', error);
     handleFirestoreError(error, OperationType.WRITE, path);
@@ -6933,12 +7044,14 @@ export async function rejectTopUpTransactionInFirestore(
       let userSnap: any = null;
       let existingNotifications: UserNotification[] = [];
 
+      let receiverUid = targetUserId || '';
       if (targetUserId) {
         userRef = doc(db, 'users', targetUserId);
         userSnap = await transaction.get(userRef); // <-- ĐỌC TẠI ĐÂY, TRƯỚC MỌI LỆNH UPDATE/SET!
         if (userSnap.exists()) {
-          const uData = userSnap.data() as UserProfile;
+          const uData = userSnap.data() as Record<string, any>;
           existingNotifications = Array.isArray(uData?.notifications) ? uData.notifications : [];
+          receiverUid = String(uData?.uid || targetUserId).trim();
         }
       }
 
@@ -6952,9 +7065,10 @@ export async function rejectTopUpTransactionInFirestore(
         ? `Lý do: ${reason.trim()}`
         : 'Vui lòng kiểm tra lại thông tin chuyển khoản ngân hàng, mã giao dịch hoặc liên hệ Ban Quản Trị Đạo Tâm để được hỗ trợ.';
 
-      const notifItem: UserNotification & { userId: string; topUpRequestId: string } = {
+      const notifItem: UserNotification & { userId: string; targetDocId: string; topUpRequestId: string } = {
         id: notifDocRef.id,
-        userId: targetUserId || '',
+        userId: receiverUid || '',
+        targetDocId: targetUserId || '',
         title: `Lệnh nạp ${formatXu(reqData.xuAmount)} Xu đã bị từ chối`,
         message: `Lệnh nạp ${reqData.amountVnd.toLocaleString('vi-VN')}đ (+${formatXu(reqData.xuAmount)} Xu) với mã GD "${reqData.transferCode}" đã bị từ chối. ${customReason}`,
         type: 'topup',
@@ -6990,12 +7104,26 @@ export async function rejectTopUpTransactionInFirestore(
 
       return {
         userId: targetUserId || '',
+        receiverUid,
         transferCode: reqData.transferCode,
         amountVnd: reqData.amountVnd,
         xuAmount: reqData.xuAmount,
         processedAt: processedAtMs,
         processedBy: resolvedAdminEmail,
         rejectReason: finalReason,
+      };
+    }).then(async (res) => {
+      if (res.userId) {
+        await syncAlternateUnreadNotifCount(res.userId, res.receiverUid, 1);
+      }
+      return {
+        userId: res.userId,
+        transferCode: res.transferCode,
+        amountVnd: res.amountVnd,
+        xuAmount: res.xuAmount,
+        processedAt: res.processedAt,
+        processedBy: res.processedBy,
+        rejectReason: res.rejectReason,
       };
     });
   } catch (error) {
@@ -7267,6 +7395,7 @@ export async function upgradeAuthorAndSendNotification(
   }
 
   let resolvedReceiverUid = userId && userId !== 'guest' ? userId : '';
+  const updatedDocIds = new Set<string>();
 
   // Áp dụng nâng cấp quyền tác giả và thêm thông báo cho tất cả user docs tìm được
   for (const [id, userDocRef] of targetDocRefs.entries()) {
@@ -7300,6 +7429,7 @@ export async function upgradeAuthorAndSendNotification(
       }
 
       await setDoc(userDocRef, updatePayload, { merge: true });
+      updatedDocIds.add(id);
     } catch (err) {
       console.error(`Lỗi cập nhật user doc ${id}:`, err);
     }
@@ -7315,6 +7445,11 @@ export async function upgradeAuthorAndSendNotification(
       });
     } catch (err) {
       console.error('Lỗi ghi notification duyệt truyện:', err);
+    }
+    if (!updatedDocIds.has(resolvedReceiverUid)) {
+      await updateDoc(doc(db, 'users', resolvedReceiverUid), {
+        unreadNotifCount: increment(1),
+      }).catch(() => {});
     }
   }
 
@@ -7710,6 +7845,7 @@ export async function notifyAdminsOfWithdrawalRequest(req: WithdrawalRequest): P
             if (adminUid) {
               const notifDocRef = doc(collection(db, 'notifications'));
               await setDoc(notifDocRef, { ...adminNotif, id: notifDocRef.id, userId: adminUid }).catch(() => {});
+              await syncAlternateUnreadNotifCount(d.id, adminUid, 1);
             }
           }
         }
@@ -7785,6 +7921,7 @@ export async function approveWithdrawalAndNotifyAuthor(
 
     let notified = false;
     let resolvedAuthorUid = req.authorId && req.authorId !== 'guest' ? req.authorId : '';
+    const updatedAuthorDocIds = new Set<string>();
     for (const uId of candidateIds) {
       try {
         const uRef = doc(db, 'users', uId);
@@ -7797,6 +7934,7 @@ export async function approveWithdrawalAndNotifyAuthor(
             notifications: [notifPayload, ...currentNotifs.filter((n: any) => n.id !== notifPayload.id)],
             unreadNotifCount: increment(1),
           }, { merge: true });
+          updatedAuthorDocIds.add(uId);
           notified = true;
           break;
         }
@@ -7818,6 +7956,7 @@ export async function approveWithdrawalAndNotifyAuthor(
               notifications: [notifPayload, ...currentNotifs.filter((n: any) => n.id !== notifPayload.id)],
               unreadNotifCount: increment(1),
             }, { merge: true });
+            updatedAuthorDocIds.add(d.id);
             notified = true;
           }
         }
@@ -7841,6 +7980,7 @@ export async function approveWithdrawalAndNotifyAuthor(
           notifications: [notifPayload],
           unreadNotifCount: 1,
         }, { merge: true });
+        updatedAuthorDocIds.add(fallbackId);
       } catch (e) {
         console.warn('Lỗi fallback setDoc author:', e);
       }
@@ -7856,6 +7996,11 @@ export async function approveWithdrawalAndNotifyAuthor(
         });
       } catch (err) {
         console.error('Lỗi ghi notification duyệt rút xu:', err);
+      }
+      if (!updatedAuthorDocIds.has(resolvedAuthorUid)) {
+        await updateDoc(doc(db, 'users', resolvedAuthorUid), {
+          unreadNotifCount: increment(1),
+        }).catch(() => {});
       }
     }
 
@@ -8151,10 +8296,12 @@ export async function creditUserXuAndNotify(
         ...newNotification,
         id: notifDocRef.id,
         userId: resultXu.receiverUid || userId,
+        targetDocId: userId,
       });
     } catch (err) {
       console.error('Lỗi ghi notification creditUserXuAndNotify:', err);
     }
+    await syncAlternateUnreadNotifCount(userId, resultXu.receiverUid, 1);
 
     return resultXu.nextXu;
   } catch (error) {
@@ -8322,6 +8469,7 @@ export async function notifyFollowersOfNewNovel(
             unreadNotifCount: increment(1),
           }).catch((fallbackErr) => console.error('Lỗi fallback gửi thông báo follower:', fallbackErr));
         });
+        await syncAlternateUnreadNotifCount(d.id, readerUid, 1);
 
         notifiedCount++;
       }
@@ -8497,16 +8645,18 @@ export async function processDonationInFirestore(params: {
     }
 
     let creatorAuthUid = targetCreatorUid;
+    const donorAuthUid = String(donorData.uid || auth.currentUser?.uid || donorRef.id).trim();
     if (isSelfDonation) {
       transaction.update(donorRef, {
         authorEarnedXu: increment(amountXu),
         notifications: arrayUnion(donorNotif, creatorNotif),
-        unreadNotifCount: increment(1),
+        unreadNotifCount: increment(2),
       });
     } else {
       transaction.update(donorRef, {
         xuBalance: increment(-amountXu),
         notifications: arrayUnion(donorNotif),
+        unreadNotifCount: increment(1),
       });
 
       if (creatorSnap.exists()) {
@@ -8542,6 +8692,7 @@ export async function processDonationInFirestore(params: {
       donorNextXu: isSelfDonation ? currentDonorXu : donorNextXu,
       creatorNextXu,
       donorEmailResolved: donorEmail || donorData.email || '',
+      donorAuthUid,
       creatorAuthUid,
     };
   });
@@ -8549,6 +8700,23 @@ export async function processDonationInFirestore(params: {
   const donorNextXu = txResult.donorNextXu;
   const creatorNextXu = txResult.creatorNextXu;
   const donorSnap = { exists: () => true, data: () => ({ email: txResult.donorEmailResolved }) };
+
+  // Ghi thông báo trừ xu tặng quà vào collection 'notifications' cho người gửi
+  if (txResult.donorAuthUid) {
+    try {
+      const donorNotifDocRef = doc(collection(db, 'notifications'));
+      await setDoc(donorNotifDocRef, {
+        ...donorNotif,
+        id: donorNotifDocRef.id,
+        userId: txResult.donorAuthUid,
+        targetDocId: donorRef.id,
+        novelId: novelId || '',
+      });
+      await syncAlternateUnreadNotifCount(donorRef.id, txResult.donorAuthUid, isSelfDonation ? 2 : 1);
+    } catch (donorNotifErr) {
+      console.error('Lỗi ghi notification trừ xu donate vào collection notifications:', donorNotifErr);
+    }
+  }
 
   // Ghi thông báo nhận donate vào collection 'notifications' cho người nhận
   if (txResult.creatorAuthUid) {
@@ -8558,12 +8726,11 @@ export async function processDonationInFirestore(params: {
         ...creatorNotif,
         id: notifDocRef.id,
         userId: txResult.creatorAuthUid,
+        targetDocId: creatorDocRef.id,
         novelId: novelId || '',
       });
-      if (txResult.creatorAuthUid !== creatorDocRef.id && !isSelfDonation) {
-        await updateDoc(doc(db, 'users', txResult.creatorAuthUid), {
-          unreadNotifCount: increment(1),
-        }).catch(() => {});
+      if (!isSelfDonation) {
+        await syncAlternateUnreadNotifCount(creatorDocRef.id, txResult.creatorAuthUid, 1);
       }
     } catch (notifErr) {
       console.error('Lỗi ghi notification donate vào collection notifications:', notifErr);

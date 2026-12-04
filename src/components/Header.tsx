@@ -31,6 +31,7 @@ import { PWAHeaderInstallButton } from './PWAInstallPrompt';
 import { FilterMenu } from './FilterMenu';
 import type { CategoryFilterId } from '../data/genreConfig';
 import { removeVietnameseTones, isNovelPubliclyVisible } from '../utils/rulesAndVoices';
+import { useAuth } from '../contexts/AuthContext';
 
 interface HeaderProps {
   currentTab: 'home' | 'completed' | 'latest';
@@ -142,6 +143,7 @@ export const Header: React.FC<HeaderProps> = ({
   onOpenChat,
   unreadChatCount = 0,
 }) => {
+  const { user: authCurrentUser } = useAuth();
   const [isDropdownOpen, setIsDropdownOpen] = useState(false);
   const [isGenreDropdownOpen, setIsGenreDropdownOpen] = useState(false);
   const [isNotifDropdownOpen, setIsNotifDropdownOpen] = useState(false);
@@ -228,8 +230,10 @@ export const Header: React.FC<HeaderProps> = ({
   }, []);
 
   const activeGenreList = Array.isArray(genres) && (genres?.length || 0) > 0 ? genres : (INITIAL_HOT_GENRES || []);
-  const notifications: AppNotification[] = Array.isArray(user?.notifications) ? user.notifications : [];
-  const unreadNotifCount = user?.isLoggedIn ? Math.max(0, Number(user?.unreadNotifCount ?? 0)) : 0;
+  const liveUser = authCurrentUser?.isLoggedIn ? authCurrentUser : user;
+  const notifications: AppNotification[] = Array.isArray(liveUser?.notifications) ? liveUser.notifications : [];
+  // Số đỏ trên biểu tượng chuông đọc trực tiếp từ currentUser.unreadNotifCount (AuthContext realtime), KHÔNG đếm mảng notifications cục bộ
+  const unreadNotifCount = liveUser?.isLoggedIn ? Math.max(0, Number(liveUser.unreadNotifCount ?? 0)) : 0;
   const hasUnreadItemsInList = (notifications || []).some((n) => !n?.isRead);
 
   const activeCategoryId: CategoryFilterId = isShortStoryActive
@@ -462,8 +466,8 @@ export const Header: React.FC<HeaderProps> = ({
             >
               <Bell className="w-4 h-4" />
               {unreadNotifCount > 0 && (
-                <span className="absolute -top-1 -right-1 w-4 h-4 rounded-full bg-rose-500 text-white text-[9px] font-black flex items-center justify-center animate-pulse">
-                  {unreadNotifCount > 9 ? '9+' : unreadNotifCount}
+                <span className="absolute -top-1 -right-1 min-w-[16px] h-4 px-1 rounded-full bg-rose-500 text-white text-[9px] font-black leading-none flex items-center justify-center shadow-sm">
+                  {unreadNotifCount > 99 ? '99+' : unreadNotifCount}
                 </span>
               )}
             </button>
