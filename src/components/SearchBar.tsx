@@ -1,4 +1,4 @@
-import React, { useState, useCallback } from 'react';
+import React, { useState, useCallback, useEffect } from 'react';
 import { 
   collection, 
   query, 
@@ -166,8 +166,13 @@ export function searchNovelsSmart(novels: Novel[], rawQuery: string): Novel[] {
   return scoredList.map((item) => item.novel);
 }
 
-// Bộ nhớ cache tạm thời để không bị gọi Firestore lặp lại (Quota Protection)
-let memoryNovelsCache: Novel[] | null = null;
+// Bộ nhớ cache tạm thời 10 phút để không bị gọi Firestore lặp lại (Quota Protection)
+const SEARCH_MEMORY_CACHE_TTL_MS = 10 * 60 * 1000;
+let memoryNovelsCache: { list: Novel[]; cachedAt: number } | null = null;
+
+export function invalidateSearchBarNovelsCache(): void {
+  memoryNovelsCache = null;
+}
 
 interface SearchBarProps {
   novels?: Novel[];
@@ -186,6 +191,16 @@ export const SearchBar: React.FC<SearchBarProps> = ({ novels: initialNovels = []
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
 
+  useEffect(() => {
+    const onCacheInvalidated = () => {
+      memoryNovelsCache = null;
+    };
+    window.addEventListener('daotam:novel-memory-cache-invalidated', onCacheInvalidated);
+    return () => {
+      window.removeEventListener('daotam:novel-memory-cache-invalidated', onCacheInvalidated);
+    };
+  }, []);
+
   /**
    * Kích hoạt tìm kiếm thông minh:
    * CHỈ ĐƯỢC KÍCH HOẠT khi người dùng bấm phím Enter hoặc click vào nút 'Tìm Kiếm' màu hồng
@@ -203,15 +218,19 @@ export const SearchBar: React.FC<SearchBarProps> = ({ novels: initialNovels = []
 
       if ((initialNovels?.length || 0) > 0) {
         combinedNovels = initialNovels.filter((n) => n && isNovelPubliclyVisible(n));
-        memoryNovelsCache = combinedNovels;
+        memoryNovelsCache = { list: combinedNovels, cachedAt: Date.now() };
       } else {
         const cachedRaw = safeGetItem('dao_tam_novels');
         const cachedList = cachedRaw ? safeJsonParse<Novel[]>(cachedRaw, []) : [];
         if (Array.isArray(cachedList) && cachedList.length > 0) {
           combinedNovels = cachedList.filter((n) => n && isNovelPubliclyVisible(n));
-          memoryNovelsCache = combinedNovels;
-        } else if (memoryNovelsCache && memoryNovelsCache.length > 0) {
-          combinedNovels = memoryNovelsCache.filter((n) => n && isNovelPubliclyVisible(n));
+          memoryNovelsCache = { list: combinedNovels, cachedAt: Date.now() };
+        } else if (
+          memoryNovelsCache &&
+          memoryNovelsCache.list.length > 0 &&
+          Date.now() - memoryNovelsCache.cachedAt < SEARCH_MEMORY_CACHE_TTL_MS
+        ) {
+          combinedNovels = memoryNovelsCache.list.filter((n) => n && isNovelPubliclyVisible(n));
         } else {
           try {
             const novelsCol = collection(db, 'novels');
@@ -221,7 +240,7 @@ export const SearchBar: React.FC<SearchBarProps> = ({ novels: initialNovels = []
               .filter((n) => isNovelPubliclyVisible(n));
             combinedNovels = loaded;
             if (loaded.length > 0) {
-              memoryNovelsCache = loaded;
+              memoryNovelsCache = { list: loaded, cachedAt: Date.now() };
             }
           } catch (fsErr) {
             handleFirestoreError(fsErr, OperationType.LIST, 'novels');

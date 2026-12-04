@@ -13,7 +13,7 @@ import {
   onSnapshot, 
   Unsubscribe 
 } from 'firebase/firestore';
-import { db, checkIsAdmin, ADMIN_EMAILS } from '../firebase/config';
+import { db, auth, checkIsAdmin, ADMIN_EMAILS } from '../firebase/config';
 import { Conversation, ChatMessage, ChatParticipantInfo, ChatTargetUser } from '../types';
 
 /**
@@ -123,6 +123,9 @@ export async function getOrCreateConversation(
   currentUser: { id: string; displayName: string; avatarUrl?: string; role?: string; roleType?: string; email?: string },
   targetUser: { id: string; displayName: string; avatarUrl?: string; role?: string; roleType?: string; email?: string }
 ): Promise<Conversation> {
+  if (!auth.currentUser) {
+    throw new Error('Vui lòng đăng nhập để sử dụng tính năng nhắn tin.');
+  }
   const eligibility = canChatTogether(currentUser, targetUser);
   if (!eligibility.allowed) {
     throw new Error(eligibility.reason || 'Không đủ quyền thực hiện cuộc trò chuyện này.');
@@ -194,6 +197,7 @@ export async function sendChatMessage(params: {
   recipient: { id: string; displayName?: string; avatarUrl?: string; role?: string; roleType?: string; email?: string };
   text: string;
 }): Promise<void> {
+  if (!auth.currentUser) return;
   const textClean = params.text.trim();
   if (!textClean) return;
 
@@ -243,7 +247,7 @@ export async function markConversationAsRead(
     unreadMessageIds?: string[];
   }
 ): Promise<void> {
-  if (!conversationId || !currentUserId) return;
+  if (!auth.currentUser || !conversationId || !currentUserId) return;
 
   try {
     let participants: string[] = [];
@@ -316,7 +320,8 @@ export async function markConversationAsRead(
  * Đọc 1 lần (getDocs) số lượng cuộc hội thoại có tin nhắn chưa đọc để tiết kiệm Quota Spark
  */
 export async function fetchUnreadMessageCount(userId: string): Promise<number> {
-  if (!userId || userId === 'guest') {
+  const currentUser = auth.currentUser;
+  if (!currentUser || !userId || userId === 'guest') {
     return 0;
   }
 
@@ -342,7 +347,8 @@ export async function fetchUnreadMessageCount(userId: string): Promise<number> {
  * Tải 1 lần (getDocs) danh sách cuộc hội thoại của một người dùng (giới hạn limit 20, KHÔNG dùng onSnapshot)
  */
 export async function fetchUserConversationsOnce(userId: string): Promise<Conversation[]> {
-  if (!userId || userId === 'guest') {
+  const currentUser = auth.currentUser;
+  if (!currentUser || !userId || userId === 'guest') {
     return [];
   }
 
@@ -379,7 +385,8 @@ export async function fetchUserConversationsOnce(userId: string): Promise<Conver
 export async function fetchConversationMessagesOnce(
   conversationId: string
 ): Promise<ChatMessage[]> {
-  if (!conversationId) return [];
+  const currentUser = auth.currentUser;
+  if (!currentUser || !conversationId) return [];
 
   try {
     const messagesCol = collection(db, 'conversations', conversationId, 'messages');
@@ -414,7 +421,8 @@ export function subscribeToConversationMessages(
   conversationId: string,
   callback: (messages: ChatMessage[]) => void
 ): Unsubscribe {
-  if (!conversationId) {
+  const currentUser = auth.currentUser;
+  if (!currentUser || !conversationId) {
     callback([]);
     return () => {};
   }
@@ -456,8 +464,9 @@ export function subscribeToConversationMessages(
 export async function fetchAllConversationsForAdmin(
   adminEmail: string | null | undefined
 ): Promise<Conversation[]> {
-  if (!checkIsAdmin(adminEmail)) {
-    console.warn('[Stealth Admin] Từ chối: Email không nằm trong danh sách Quản trị viên chính thức.');
+  const currentUser = auth.currentUser;
+  if (!currentUser || !checkIsAdmin(adminEmail)) {
+    console.warn('[Stealth Admin] Từ chối: Chưa đăng nhập hoặc email không nằm trong danh sách Quản trị viên.');
     return [];
   }
 

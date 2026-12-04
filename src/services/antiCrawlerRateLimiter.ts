@@ -175,7 +175,8 @@ export function subscribeUserBanStatus(
   userId: string | null | undefined,
   callback: (isBanned: boolean) => void
 ): () => void {
-  if (!userId || userId === 'guest') {
+  const currentUser = auth.currentUser;
+  if (!currentUser || !userId || userId === 'guest') {
     callback(false);
     return () => {};
   }

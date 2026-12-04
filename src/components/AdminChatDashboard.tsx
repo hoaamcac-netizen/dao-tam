@@ -11,6 +11,7 @@ import {
   updateDoc,
   deleteDoc,
   increment,
+  onSnapshot,
   type QueryDocumentSnapshot,
   type DocumentData,
 } from 'firebase/firestore';
@@ -177,7 +178,8 @@ export const AdminChatDashboard: React.FC<AdminChatDashboardProps> = ({
   onMarkSessionReadRef.current = onMarkSessionRead;
 
   const loadSessionsOnce = React.useCallback(async () => {
-    if (!isMounted || !isAuthorizedAdmin) return;
+    const currentAuthUser = auth.currentUser;
+    if (!isMounted || !currentAuthUser || !isAuthorizedAdmin) return;
     setIsRefreshingSessions(true);
     try {
       const sessionsQuery = query(collection(db, 'support_chats'), limit(40));
@@ -227,7 +229,8 @@ export const AdminChatDashboard: React.FC<AdminChatDashboardProps> = ({
 
   const loadSelectedChatMessagesOnce = React.useCallback(
     async (chatId: string) => {
-      if (!isMounted || !isAuthorizedAdmin || !chatId) return;
+      const currentAuthUser = auth.currentUser;
+      if (!isMounted || !currentAuthUser || !isAuthorizedAdmin || !chatId) return;
       setIsLoadingMessages(true);
       try {
         const msgQuery = query(
@@ -240,7 +243,9 @@ export const AdminChatDashboard: React.FC<AdminChatDashboardProps> = ({
         oldestRealtimeDocRef.current = docs.length > 0 ? docs[docs.length - 1] : null;
         const loaded = docs.map(mapSnapshotDocToAdminMessage).reverse();
 
-        setHasMoreOlder(docs.length >= CHAT_PAGE_SIZE);
+        if (!hasLoadedOlderOnceRef.current) {
+          setHasMoreOlder(docs.length >= CHAT_PAGE_SIZE);
+        }
         realtimeMessagesRef.current = loaded;
         setRealtimeMessages(loaded);
       } catch (err) {
@@ -252,9 +257,10 @@ export const AdminChatDashboard: React.FC<AdminChatDashboardProps> = ({
     [isMounted, isAuthorizedAdmin]
   );
 
-  // Đọc 1 lần bằng getDocs khi Admin chọn một phiên chat cụ thể (KHÔNG dùng onSnapshot)
+  // CHỈ bật onSnapshot khi Admin mở 1 phiên chat cụ thể, gọi unsubscribe() ngay khi đóng/chuyển phiên
   useEffect(() => {
-    if (!isMounted || !isAuthorizedAdmin || !selectedChatId) {
+    const currentAuthUser = auth.currentUser;
+    if (!isMounted || !currentAuthUser || !isAuthorizedAdmin || !selectedChatId) {
       setRealtimeMessages([]);
       setOlderMessages([]);
       setHasMoreOlder(false);
@@ -274,9 +280,38 @@ export const AdminChatDashboard: React.FC<AdminChatDashboardProps> = ({
     realtimeMessagesRef.current = [];
     prevLastMsgIdRef.current = null;
     shouldScrollToBottomOnSelectRef.current = true;
+    setIsLoadingMessages(true);
 
-    loadSelectedChatMessagesOnce(selectedChatId);
-  }, [isMounted, isAuthorizedAdmin, selectedChatId, loadSelectedChatMessagesOnce]);
+    const msgQuery = query(
+      collection(db, 'support_chats', selectedChatId, 'messages'),
+      orderBy('createdAt', 'desc'),
+      limit(CHAT_PAGE_SIZE)
+    );
+
+    const unsubscribe = onSnapshot(
+      msgQuery,
+      (snap) => {
+        const docs = snap?.docs || [];
+        oldestRealtimeDocRef.current = docs.length > 0 ? docs[docs.length - 1] : null;
+        const loaded = docs.map(mapSnapshotDocToAdminMessage).reverse();
+
+        if (!hasLoadedOlderOnceRef.current) {
+          setHasMoreOlder(docs.length >= CHAT_PAGE_SIZE);
+        }
+        realtimeMessagesRef.current = loaded;
+        setRealtimeMessages(loaded);
+        setIsLoadingMessages(false);
+      },
+      (err) => {
+        console.warn('[AdminChatDashboard] Lỗi lắng nghe tin nhắn support_chats:', err);
+        setIsLoadingMessages(false);
+      }
+    );
+
+    return () => {
+      unsubscribe();
+    };
+  }, [isMounted, isAuthorizedAdmin, selectedChatId]);
 
   const messages = useMemo(() => {
     if (olderMessages.length === 0) return realtimeMessages;
@@ -293,10 +328,11 @@ export const AdminChatDashboard: React.FC<AdminChatDashboardProps> = ({
   // Khi Admin bấm mở 1 hội thoại đang có hasUnreadAdmin === true (hoặc unreadCount > 0):
   // gọi đúng 1 lệnh updateDoc đổi hasUnreadAdmin: false, lập tức trừ 1 trên giao diện và xóa cache đếm
   useEffect(() => {
+    const currentAuthUser = auth.currentUser;
     const needsMarkRead = Boolean(
       activeSession && (activeSession.hasUnreadAdmin || activeSession.unreadCount > 0)
     );
-    if (!selectedChatId || !needsMarkRead) {
+    if (!currentAuthUser || !selectedChatId || !needsMarkRead) {
       if (!needsMarkRead) {
         clearingUnreadChatRef.current = null;
       }
@@ -358,7 +394,8 @@ export const AdminChatDashboard: React.FC<AdminChatDashboardProps> = ({
 
   // Tải thêm tối đa 25 tin nhắn cũ hơn qua getDocs
   const handleLoadOlderMessages = async () => {
-    if (!selectedChatId || !isAuthorizedAdmin || isLoadingOlder || !hasMoreOlder) return;
+    const currentAuthUser = auth.currentUser;
+    if (!currentAuthUser || !selectedChatId || !isAuthorizedAdmin || isLoadingOlder || !hasMoreOlder) return;
     const cursor = olderCursorDocRef.current || oldestRealtimeDocRef.current;
     if (!cursor) {
       setHasMoreOlder(false);
@@ -468,7 +505,9 @@ export const AdminChatDashboard: React.FC<AdminChatDashboardProps> = ({
     const text = replyText.trim();
     const imageToSend = pendingImage;
 
+    const currentAuthUser = auth.currentUser;
     if (
+      !currentAuthUser ||
       (!text && !imageToSend) ||
       !selectedChatId ||
       !isAuthorizedAdmin ||
@@ -570,6 +609,7 @@ export const AdminChatDashboard: React.FC<AdminChatDashboardProps> = ({
   };
 
   const handleConfirmDelete = async (userId: string) => {
+    if (!auth.currentUser) return;
     const targetSession = sessions.find((s) => s.userId === userId);
     try {
       await deleteDoc(doc(db, 'support_chats', userId));

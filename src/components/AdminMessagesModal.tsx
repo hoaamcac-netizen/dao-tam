@@ -22,7 +22,7 @@ import {
   fetchConversationMessagesOnce,
   markConversationAsRead
 } from '../services/chatService';
-import { checkIsAdmin, ADMIN_EMAILS } from '../firebase/config';
+import { auth, checkIsAdmin, ADMIN_EMAILS } from '../firebase/config';
 
 interface AdminMessagesModalProps {
   isOpen: boolean;
@@ -56,7 +56,7 @@ export const AdminMessagesModal: React.FC<AdminMessagesModalProps> = ({
   const isAuthorizedAdmin = checkIsAdmin(currentUser?.email);
 
   const loadConversationsOnce = React.useCallback(async () => {
-    if (!isAuthorizedAdmin) return;
+    if (!auth.currentUser || !isAuthorizedAdmin) return;
     setIsRefreshing(true);
     try {
       const list = await fetchAllConversationsForAdmin(currentUser.email);
@@ -73,7 +73,7 @@ export const AdminMessagesModal: React.FC<AdminMessagesModalProps> = ({
 
   // 1. Tải 1 lần (getDocs) danh sách cuộc hội thoại khi mở modal (KHÔNG dùng onSnapshot)
   useEffect(() => {
-    if (!isOpen || !isAuthorizedAdmin) return;
+    if (!auth.currentUser || !isOpen || !isAuthorizedAdmin) return;
     loadConversationsOnce();
   }, [isOpen, isAuthorizedAdmin, loadConversationsOnce]);
 
@@ -82,7 +82,7 @@ export const AdminMessagesModal: React.FC<AdminMessagesModalProps> = ({
   // - Nếu Admin là người trong cuộc (currentUser.id nằm trong participants) -> markAsRead
   // - Nếu Admin giám sát ẩn danh -> markConversationAsRead tự động bỏ qua (giữ nguyên tàng hình)
   useEffect(() => {
-    if (!isOpen || !selectedConv?.id || !isAuthorizedAdmin) {
+    if (!auth.currentUser || !isOpen || !selectedConv?.id || !isAuthorizedAdmin) {
       setMessages([]);
       return;
     }

@@ -1,6 +1,6 @@
 import React, { createContext, useContext, useEffect, useState, useCallback, useRef } from 'react';
 import { onAuthStateChanged, User as FirebaseUser } from 'firebase/auth';
-import { doc, getDoc } from 'firebase/firestore';
+import { doc, getDoc, onSnapshot } from 'firebase/firestore';
 import { auth, db, checkIsAdmin } from '../firebase/config';
 import {
   syncUserProfile,
@@ -11,6 +11,7 @@ import {
   recoverLegacyUserDataByEmail,
   mergeNotificationsLists,
   fetchUserNotificationsFromCollection,
+  resetUserUnreadNotifCount,
   parseNumericValue,
 } from '../firebase/services';
 import { UserProfile, UserNotification } from '../types';
@@ -92,6 +93,7 @@ export const GUEST_USER: UserProfile = {
     accountHolder: '',
   },
   notifications: [],
+  unreadNotifCount: 0,
   readingHistory: [],
   bookmarks: [],
   purchasedChapters: [],
@@ -111,6 +113,7 @@ interface AuthContextType {
   refreshUserData: () => Promise<UserProfile | null>;
   refreshProfile: () => Promise<UserProfile | null>;
   refreshNotifications: () => Promise<UserNotification[]>;
+  openNotificationBell: () => Promise<UserNotification[]>;
 }
 
 const AuthContext = createContext<AuthContextType>({
@@ -123,6 +126,7 @@ const AuthContext = createContext<AuthContextType>({
   refreshUserData: async () => null,
   refreshProfile: async () => null,
   refreshNotifications: async () => [],
+  openNotificationBell: async () => [],
 });
 
 function mergeDocDataIntoProfile(
@@ -175,6 +179,7 @@ function mergeDocDataIntoProfile(
       : base.lastDailyRewardTimestamp,
     bankInfo: liveData.bankInfo || base.bankInfo,
     notifications: mergedNotifs,
+    unreadNotifCount: Math.max(0, parseNumericValue(liveData.unreadNotifCount)),
     readingHistory: Array.isArray(liveData.readingHistory)
       ? liveData.readingHistory
       : base.readingHistory,
@@ -240,6 +245,7 @@ async function applyLegacyRecoveryIfZeroBalance(
     readingHistory: Array.isArray(profile?.readingHistory) ? profile.readingHistory : [],
     bookmarks: Array.isArray(profile?.bookmarks) ? profile.bookmarks : [],
     notifications: Array.isArray(profile?.notifications) ? profile.notifications : [],
+    unreadNotifCount: Math.max(0, Number(profile?.unreadNotifCount ?? 0)),
     purchases:
       profile?.purchases && profile.purchases?.length > 0
         ? profile.purchases
@@ -273,17 +279,16 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     []
   );
 
-  // Tải lại danh sách thông báo mới nhất từ collection 'notifications' bằng getDocs (không cache cũ, không onSnapshot)
+  // Tải tối đa 30 thông báo mới nhất từ collection 'notifications' bằng getDocs (CHỈ gọi khi mở chuông, không onSnapshot)
   const refreshNotifications = useCallback(async (): Promise<UserNotification[]> => {
     const currentUser = auth.currentUser;
-    const targetUid = currentUser?.uid || (userRef.current?.id && userRef.current.id !== 'guest' ? userRef.current.id : '');
-    if (!targetUid) return [];
+    if (!currentUser) return [];
     try {
-      const freshCollectionNotifs = await fetchUserNotificationsFromCollection(targetUid);
+      const freshCollectionNotifs = await fetchUserNotificationsFromCollection(currentUser.uid);
       let mergedResult: UserNotification[] = freshCollectionNotifs;
       setUser((prev) => {
         if (!prev || !prev.isLoggedIn) return prev;
-        mergedResult = mergeNotificationsLists(prev.notifications || [], freshCollectionNotifs);
+        mergedResult = mergeNotificationsLists(prev.notifications || [], freshCollectionNotifs).slice(0, 30);
         return {
           ...prev,
           notifications: mergedResult,
@@ -296,7 +301,43 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   }, [setUser]);
 
-  // Đồng bộ dữ liệu mới nhất bằng ĐÚNG 1 lượt getDoc + 1 lượt getDocs notifications
+  // Mở Chuông thông báo: reset unreadNotifCount về 0 ngay lập tức + chỉ lúc này mới gọi getDocs lấy tối đa 30 thông báo mới nhất
+  const openNotificationBell = useCallback(async (): Promise<UserNotification[]> => {
+    const currentUser = auth.currentUser;
+    if (!currentUser) return [];
+    const docId = userRef.current?.id && userRef.current.id !== 'guest' ? userRef.current.id : currentUser.uid;
+    const targetUid = currentUser.uid;
+
+    setUser((prev) => {
+      if (!prev || !prev.isLoggedIn) return prev;
+      return {
+        ...prev,
+        unreadNotifCount: 0,
+      };
+    });
+
+    resetUserUnreadNotifCount(docId, currentUser.uid).catch(() => {});
+
+    try {
+      const freshCollectionNotifs = await fetchUserNotificationsFromCollection(targetUid);
+      let mergedResult: UserNotification[] = freshCollectionNotifs;
+      setUser((prev) => {
+        if (!prev || !prev.isLoggedIn) return prev;
+        mergedResult = mergeNotificationsLists(prev.notifications || [], freshCollectionNotifs).slice(0, 30);
+        return {
+          ...prev,
+          unreadNotifCount: 0,
+          notifications: mergedResult,
+        };
+      });
+      return mergedResult;
+    } catch (err) {
+      console.error('Lỗi openNotificationBell từ Firestore:', err);
+      return userRef.current?.notifications || [];
+    }
+  }, [setUser]);
+
+  // Đồng bộ dữ liệu mới nhất bằng ĐÚNG 1 lượt getDoc trên users/{docId} (KHÔNG đọc collection notifications)
   const refreshUserData = useCallback(async (): Promise<UserProfile | null> => {
     const currentUser = auth.currentUser;
     if (!currentUser) return null;
@@ -307,20 +348,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         : currentUser.uid;
 
       if (knownProfile && knownProfile.isLoggedIn && targetDocId) {
-        const [snap, freshCollectionNotifs] = await Promise.all([
-          getDoc(doc(db, 'users', targetDocId)),
-          fetchUserNotificationsFromCollection(currentUser.uid),
-        ]);
+        const snap = await getDoc(doc(db, 'users', targetDocId));
         if (snap.exists()) {
           const updated = mergeDocDataIntoProfile(
             knownProfile,
             currentUser,
             snap.id,
             (snap.data() || {}) as Record<string, any>
-          );
-          updated.notifications = mergeNotificationsLists(
-            updated.notifications || [],
-            freshCollectionNotifs
           );
           setUser(updated);
           return updated;
@@ -339,6 +373,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   }, [setUser]);
 
+  // Lắng nghe tức thì trường unreadNotifCount trên 1 document users/{currentUser.uid} (KHÔNG onSnapshot trên notifications)
+  const [liveAuthUid, setLiveAuthUid] = useState<string>('');
+  const [liveDocId, setLiveDocId] = useState<string>('');
+
   useEffect(() => {
     setIsMounted(true);
     let isActive = true;
@@ -347,7 +385,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     safeRemoveItem('daotam_direct_user');
     safeRemoveItem('daotam_user_profile');
 
-    // Tải profile đúng 1 lần khi đăng nhập và lưu vào state + sessionStorage (KHÔNG dùng onSnapshot)
+    // Tải profile đúng 1 lần khi đăng nhập và lưu vào state + sessionStorage (KHÔNG đọc collection notifications khi boot)
     const unsubscribeAuth = onAuthStateChanged(auth, async (fbUser) => {
       if (!isActive) return;
 
@@ -356,17 +394,22 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       if (!effectiveFbUser) {
         clearSessionCachedProfile();
         userRef.current = null;
+        setLiveAuthUid('');
+        setLiveDocId('');
         setUserState(null);
         setLoading(false);
         return;
       }
 
-      // Ưu tiên dùng cache trong sessionStorage nếu còn hạn 10 phút, NHƯNG luôn gọi getDocs tải thông báo mới nhất khi tải lại trang
+      setLiveAuthUid(effectiveFbUser.uid);
+
+      // Ưu tiên dùng cache trong sessionStorage nếu còn hạn 10 phút (KHÔNG gọi getDocs notifications khi tải lại trang)
       const sessionCached = readSessionCachedProfile(effectiveFbUser.uid);
       if (sessionCached) {
         const isAdmin = checkIsAdmin(sessionCached.email || effectiveFbUser.email);
         const normalizedCached: UserProfile = {
           ...sessionCached,
+          unreadNotifCount: Math.max(0, Number(sessionCached.unreadNotifCount ?? 0)),
           role: isAdmin
             ? 'admin'
             : sessionCached.role === 'admin'
@@ -377,24 +420,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           clearLocalBanFlags();
         }
         userRef.current = normalizedCached;
+        setLiveDocId(normalizedCached.id);
         setUserState(normalizedCached);
         setLoading(false);
-
-        fetchUserNotificationsFromCollection(effectiveFbUser.uid)
-          .then((freshNotifs) => {
-            if (!isActive) return;
-            setUser((prev) => {
-              if (!prev || !prev.isLoggedIn) return prev;
-              const merged = mergeNotificationsLists(prev.notifications || [], freshNotifs);
-              return {
-                ...prev,
-                notifications: merged,
-              };
-            });
-          })
-          .catch((err) => {
-            console.error('Lỗi làm mới thông báo khi tải lại trang:', err);
-          });
         return;
       }
 
@@ -422,11 +450,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
         writeSessionCachedProfile(effectiveFbUser.uid, profile);
         userRef.current = profile;
+        setLiveDocId(profile.id);
         setUserState(profile);
       } catch (err) {
         console.error('Lỗi lấy profile từ Firestore trong onAuthStateChanged:', err);
         if (isActive) {
           userRef.current = null;
+          setLiveDocId('');
           setUserState(null);
         }
       } finally {
@@ -439,6 +469,49 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       unsubscribeAuth();
     };
   }, []);
+
+  // Theo dõi tức thì ĐÚNG 1 doc duy nhất trong users để cập nhật chấm đỏ unreadNotifCount (0 Reads trên collection notifications)
+  useEffect(() => {
+    const currentUser = auth.currentUser;
+    if (!currentUser) return;
+    const targetDocId = liveDocId && liveDocId !== 'guest' ? liveDocId : liveAuthUid || currentUser.uid;
+    if (!targetDocId || targetDocId === 'guest') return;
+
+    const unsubscribe = onSnapshot(
+      doc(db, 'users', targetDocId),
+      (snap) => {
+        if (!snap.exists()) return;
+        const data = (snap.data() || {}) as Record<string, any>;
+        const nextUnread = Math.max(0, parseNumericValue(data.unreadNotifCount));
+        const balances = extractXuBalances(data);
+
+        setUser((prev) => {
+          if (!prev || !prev.isLoggedIn) return prev;
+          const prevUnread = Math.max(0, Number(prev.unreadNotifCount ?? 0));
+          if (
+            prevUnread === nextUnread &&
+            prev.xuBalance === balances.xuBalance &&
+            (prev.authorEarnedXu || 0) === balances.authorEarnedXu
+          ) {
+            return prev;
+          }
+          return {
+            ...prev,
+            unreadNotifCount: nextUnread,
+            xuBalance: balances.xuBalance,
+            authorEarnedXu: balances.authorEarnedXu,
+          };
+        });
+      },
+      (err) => {
+        console.warn(`Lỗi listener unreadNotifCount trên users/${targetDocId}:`, err?.message || err);
+      }
+    );
+
+    return () => {
+      unsubscribe();
+    };
+  }, [liveAuthUid, liveDocId, setUser]);
 
   if (loading) {
     return (
@@ -481,6 +554,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         refreshUserData,
         refreshProfile: refreshUserData,
         refreshNotifications,
+        openNotificationBell,
       }}
     >
       {children}

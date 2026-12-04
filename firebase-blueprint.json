@@ -34,6 +34,7 @@
         "isLocked": { "type": "boolean", "description": "Trạng thái khóa đồng bộ sắp xếp Admin" },
         "status": { "type": "string", "description": "Trạng thái tài khoản (Hoạt động, banned, Bị khóa)" },
         "xuBalance": { "type": "number", "description": "Số dư Xu hiện tại" },
+        "unreadNotifCount": { "type": "number", "description": "Số lượng thông báo chưa đọc trên chuông" },
         "purchasedChapters": { "type": "array", "description": "Danh sách chương VIP đã mở khóa" },
         "unlockedFullBooks": { "type": "array", "description": "Danh sách truyện đã mua trọn bộ" },
         "mergedInto": { "type": "string", "description": "ID document chính nếu document phụ đã được gộp" },

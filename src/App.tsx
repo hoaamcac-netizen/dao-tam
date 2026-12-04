@@ -143,12 +143,14 @@ import {
   scheduleReadingHistorySyncToFirestore,
   updateUserProfileInFirestore,
   markNotificationsCollectionAsRead,
+  resetUserUnreadNotifCount,
   purchaseVipItemWithTransaction,
   createWithdrawalWithTransaction,
   refundRejectedWithdrawalWithTransaction,
   readLocalSavedNovelsFromStorage,
   saveLocalSavedStoryIds,
-  invalidateUserOwnedNovelsCache
+  invalidateUserOwnedNovelsCache,
+  invalidateAllNovelAndChapterMemoryCaches
 } from './firebase/services';
 import { auth, db, checkIsAdmin } from './firebase/config';
 import { doc, getDoc } from 'firebase/firestore';
@@ -625,7 +627,7 @@ function DaoTamApp() {
   const [topUpRequests, setTopUpRequests] = useState<TopUpRequest[]>([]);
 
   // User Profile từ AuthContext (Mặc định user = null, không dùng dữ liệu giả)
-  const { user, setUser, loading: isAuthLoading, refreshUserData, refreshNotifications } = useAuth();
+  const { user, setUser, loading: isAuthLoading, refreshUserData, refreshNotifications, openNotificationBell } = useAuth();
   const activeUser = user || GUEST_USER;
   const [localSavedIds, setLocalSavedIds] = useState<string[]>(() =>
     readLocalSavedNovelsFromStorage().map((e) => e.storyId)
@@ -747,7 +749,8 @@ function DaoTamApp() {
       }
     }
 
-    if (isChatWidgetOpen) return;
+    const currentUser = auth.currentUser;
+    if (!currentUser || isChatWidgetOpen) return;
 
     let isActive = true;
     fetchUnreadMessageCount(activeUser.id)
@@ -772,6 +775,7 @@ function DaoTamApp() {
     }
 
     if (forceRefresh) {
+      invalidateAllNovelAndChapterMemoryCaches();
       clearNovelsStorageCache();
     } else {
       consumeReloadCacheReset();
@@ -2463,12 +2467,13 @@ function DaoTamApp() {
   const handleMarkAllNotificationsRead = async () => {
     if (!user || !user.id || user.id === 'guest') return;
     const updated = (user.notifications || []).map((n) => ({ ...n, isRead: true }));
-    setUser((prev) => (prev ? { ...prev, notifications: updated } : null));
+    setUser((prev) => (prev ? { ...prev, notifications: updated, unreadNotifCount: 0 } : null));
     const targetUid = auth.currentUser?.uid || user.id;
     try {
       await Promise.all([
-        updateUserState(user.id, { notifications: updated }),
+        updateUserState(user.id, { notifications: updated, unreadNotifCount: 0 }),
         markNotificationsCollectionAsRead(targetUid),
+        resetUserUnreadNotifCount(user.id, auth.currentUser?.uid),
       ]);
     } catch (err) {
       console.error('Lỗi cập nhật đã đọc thông báo lên Firestore:', err);
@@ -4537,14 +4542,7 @@ function DaoTamApp() {
       earnedXu,
       buyerName: targetUser.displayName || targetUser.email || 'Độc giả',
       buyerEmail: targetUser.email || '',
-    })
-      .then((res) => {
-        const currentUid = auth.currentUser?.uid;
-        if (res?.recipientUid && currentUid && res.recipientUid === currentUid) {
-          refreshNotifications().catch(() => {});
-        }
-      })
-      .catch((err) => console.error('Lỗi ghi nhận nhuận bút và thông báo tác giả:', err));
+    }).catch((err) => console.error('Lỗi ghi nhận nhuận bút và thông báo tác giả:', err));
 
     // Đồng bộ server background
     unlockVipItemOnServer({
@@ -4842,6 +4840,7 @@ function DaoTamApp() {
         onSelectGenre={setSelectedGenre}
         onMarkNotificationsRead={handleMarkAllNotificationsRead}
         onRefreshNotifications={refreshNotifications}
+        onOpenNotificationsBell={openNotificationBell}
         onOpenAccount={() => setIsAccountModalOpen(true)}
         onOpenXmlModal={() => setIsXmlModalOpen(true)}
         onOpenTopUp={() => setIsTopUpOpen(true)}

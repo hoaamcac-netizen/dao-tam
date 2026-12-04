@@ -346,6 +346,7 @@ export interface UserProfile {
     accountHolder: string;
   };
   notifications?: UserNotification[];
+  unreadNotifCount?: number;
   readingHistory: ReadingProgress[];
   bookmarks: string[];
   interestedNovels?: string[]; // Mảng ID các truyện được quan tâm (Mục 2)

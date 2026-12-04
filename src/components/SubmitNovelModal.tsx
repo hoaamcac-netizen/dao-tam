@@ -113,7 +113,8 @@ export const SubmitNovelModal: React.FC<SubmitNovelModalProps> = ({
   const [isCheckingBan, setIsCheckingBan] = useState<boolean>(true);
 
   useEffect(() => {
-    if (!isOpen || !user?.id) {
+    const currentUser = auth.currentUser;
+    if (!isOpen || !currentUser || !user?.id) {
       setIsCheckingBan(false);
       return;
     }

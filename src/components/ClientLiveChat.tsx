@@ -12,6 +12,7 @@ import {
   updateDoc,
   writeBatch,
   increment,
+  onSnapshot,
   type QueryDocumentSnapshot,
   type DocumentData,
 } from 'firebase/firestore';
@@ -169,11 +170,7 @@ export const ClientLiveChat: React.FC<ClientLiveChatProps> = ({
   const userEmail = authUser?.email || currentUser?.email || '';
   const isAdminUser = checkIsAdmin(userEmail);
 
-  const loggedInUid =
-    authUser?.uid ||
-    (currentUser?.id && currentUser.id !== 'guest' && currentUser?.isLoggedIn
-      ? currentUser.id
-      : null);
+  const loggedInUid = authUser?.uid || auth.currentUser?.uid || null;
   const isLoggedIn = Boolean(loggedInUid);
 
   const userDisplayName =
@@ -185,7 +182,8 @@ export const ClientLiveChat: React.FC<ClientLiveChatProps> = ({
 
   // 2A. Tối ưu Reads: chỉ đọc 1 lần getDoc (cache theo phiên sessionStorage) để lấy unreadAdminCount, KHÔNG mở onSnapshot thứ 2
   useEffect(() => {
-    if (!isMounted || !loggedInUid || isAdminUser) {
+    const currentAuthUser = auth.currentUser;
+    if (!isMounted || !currentAuthUser || !loggedInUid || isAdminUser) {
       setUnreadAdminCount(0);
       resettingUnreadRef.current = false;
       return;
@@ -235,7 +233,9 @@ export const ClientLiveChat: React.FC<ClientLiveChatProps> = ({
   // 2B. CHỈ gọi updateDoc đưa unreadAdminCount về 0 KHI unreadAdminCount > 0
   const clearUnreadAdminCountIfNeeded = useCallback(
     async (currentUnread: number) => {
+      const currentAuthUser = auth.currentUser;
       if (
+        !currentAuthUser ||
         !loggedInUid ||
         isAdminUser ||
         currentUnread <= 0 ||
@@ -274,14 +274,16 @@ export const ClientLiveChat: React.FC<ClientLiveChatProps> = ({
     clearUnreadAdminCountIfNeeded,
   ]);
 
-  // 3. TỐI ƯU LƯỢT ĐỌC: Chỉ dùng getDocs 1 lần khi mở hộp chat hoặc bấm Làm mới (TUYỆT ĐỐI KHÔNG dùng onSnapshot chạy ngầm)
+  // 3. CHỈ bật onSnapshot khi mở khung Live Chat, và gọi unsubscribe() ngay lập tức khi đóng khung chat
   const loadLatestMessagesOnce = useCallback(async () => {
-    if (!isMounted || !loggedInUid || isAdminUser) return;
+    const currentAuthUser = auth.currentUser;
+    if (!isMounted || !currentAuthUser || !loggedInUid || isAdminUser) return;
+    const chatUid = currentAuthUser.uid;
     setIsLoadingMessages(true);
     setUploadError(null);
     try {
       const messagesQuery = query(
-        collection(db, 'support_chats', loggedInUid, 'messages'),
+        collection(db, 'support_chats', chatUid, 'messages'),
         orderBy('createdAt', 'desc'),
         limit(CHAT_PAGE_SIZE)
       );
@@ -304,11 +306,13 @@ export const ClientLiveChat: React.FC<ClientLiveChatProps> = ({
   }, [isMounted, loggedInUid, isAdminUser]);
 
   useEffect(() => {
-    if (!isMounted || !isOpen || !loggedInUid || isAdminUser) {
+    const currentAuthUser = auth.currentUser;
+    if (!isMounted || !isOpen || !currentAuthUser || !loggedInUid || isAdminUser) {
       setIsLoadingMessages(false);
       return;
     }
 
+    const chatUid = currentAuthUser.uid;
     setOlderMessages([]);
     setHasMoreOlder(false);
     setHasLoadedOlderOnce(false);
@@ -318,9 +322,40 @@ export const ClientLiveChat: React.FC<ClientLiveChatProps> = ({
     realtimeMessagesRef.current = [];
     prevLastMsgIdRef.current = null;
     shouldScrollToBottomOnOpenRef.current = true;
+    setIsLoadingMessages(true);
+    setUploadError(null);
 
-    void loadLatestMessagesOnce();
-  }, [isMounted, isOpen, loggedInUid, isAdminUser, loadLatestMessagesOnce]);
+    const messagesQuery = query(
+      collection(db, 'support_chats', chatUid, 'messages'),
+      orderBy('createdAt', 'desc'),
+      limit(CHAT_PAGE_SIZE)
+    );
+
+    const unsubscribe = onSnapshot(
+      messagesQuery,
+      (snapshot) => {
+        const docs = snapshot?.docs || [];
+        oldestRealtimeDocRef.current = docs.length > 0 ? docs[docs.length - 1] : null;
+        const fetched = docs.map(mapSnapshotDocToMessage).reverse();
+
+        if (!hasLoadedOlderOnceRef.current) {
+          setHasMoreOlder(docs.length >= CHAT_PAGE_SIZE);
+        }
+        realtimeMessagesRef.current = fetched;
+        setRealtimeMessages(fetched);
+        setIsLoadingMessages(false);
+      },
+      (error) => {
+        console.warn('[ClientLiveChat] Lỗi lắng nghe tin nhắn realtime:', error);
+        setUploadError(formatLiveChatSendError(error));
+        setIsLoadingMessages(false);
+      }
+    );
+
+    return () => {
+      unsubscribe();
+    };
+  }, [isMounted, isOpen, loggedInUid, isAdminUser]);
 
   // Hợp nhất olderMessages + realtimeMessages (chống trùng ID, giữ nguyên lịch sử cũ)
   const messages = useMemo(() => {
@@ -378,7 +413,8 @@ export const ClientLiveChat: React.FC<ClientLiveChatProps> = ({
 
   // Tải thêm tối đa 25 tin nhắn cũ hơn (chỉ 1 lượt getDocs khi người dùng chủ động bấm)
   const handleLoadOlderMessages = async () => {
-    if (!loggedInUid || isLoadingOlder || !hasMoreOlder) return;
+    const currentAuthUser = auth.currentUser;
+    if (!currentAuthUser || !loggedInUid || isLoadingOlder || !hasMoreOlder) return;
     const cursor = olderCursorDocRef.current || oldestRealtimeDocRef.current;
     if (!cursor) {
       setHasMoreOlder(false);
@@ -509,7 +545,9 @@ export const ClientLiveChat: React.FC<ClientLiveChatProps> = ({
     const text = inputText.trim();
     const imageToSend = pendingImage;
 
+    const currentAuthUser = auth.currentUser;
     if (
+      !currentAuthUser ||
       (!text && !imageToSend) ||
       !loggedInUid ||
       compressingRef.current ||

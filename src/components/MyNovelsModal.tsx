@@ -103,9 +103,10 @@ export const MyNovelsModal: React.FC<MyNovelsModalProps> = ({
 
   // Đọc đúng 1 lần tên hồ sơ từ collection `users` nếu chưa có (chống lặp vô hạn bằng ref)
   useEffect(() => {
-    if (!isOpen) return;
+    const currentUser = auth.currentUser;
+    if (!isOpen || !currentUser) return;
     const targetUid =
-      (fbUid && fbUid !== 'guest' ? fbUid : '') ||
+      (currentUser.uid && currentUser.uid !== 'guest' ? currentUser.uid : '') ||
       (user?.id && user.id !== 'guest' ? user.id : '');
     if (!targetUid || fetchedProfileUidRef.current === targetUid) return;
     fetchedProfileUidRef.current = targetUid;

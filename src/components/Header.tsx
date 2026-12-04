@@ -83,7 +83,8 @@ interface HeaderProps {
   selectedGenre?: string | null;
   onSelectGenre?: (genre: string | null) => void;
   onMarkNotificationsRead?: () => void;
-  onRefreshNotifications?: () => void;
+  onRefreshNotifications?: () => Promise<any> | void;
+  onOpenNotificationsBell?: () => Promise<any> | void;
   isStoryPublisher?: boolean;
   onOpenChat?: () => void;
   unreadChatCount?: number;
@@ -136,6 +137,7 @@ export const Header: React.FC<HeaderProps> = ({
   onSelectGenre,
   onMarkNotificationsRead,
   onRefreshNotifications,
+  onOpenNotificationsBell,
   isStoryPublisher = false,
   onOpenChat,
   unreadChatCount = 0,
@@ -143,6 +145,7 @@ export const Header: React.FC<HeaderProps> = ({
   const [isDropdownOpen, setIsDropdownOpen] = useState(false);
   const [isGenreDropdownOpen, setIsGenreDropdownOpen] = useState(false);
   const [isNotifDropdownOpen, setIsNotifDropdownOpen] = useState(false);
+  const [isNotifLoading, setIsNotifLoading] = useState(false);
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
   const [isSearchFocused, setIsSearchFocused] = useState(false);
   const [isMobileSearchOpen, setIsMobileSearchOpen] = useState(false);
@@ -226,7 +229,8 @@ export const Header: React.FC<HeaderProps> = ({
 
   const activeGenreList = Array.isArray(genres) && (genres?.length || 0) > 0 ? genres : (INITIAL_HOT_GENRES || []);
   const notifications: AppNotification[] = Array.isArray(user?.notifications) ? user.notifications : [];
-  const unreadNotifCount = (notifications || []).filter((n) => !n?.isRead)?.length || 0;
+  const unreadNotifCount = user?.isLoggedIn ? Math.max(0, Number(user?.unreadNotifCount ?? 0)) : 0;
+  const hasUnreadItemsInList = (notifications || []).some((n) => !n?.isRead);
 
   const activeCategoryId: CategoryFilterId = isShortStoryActive
     ? 'short-story'
@@ -438,11 +442,19 @@ export const Header: React.FC<HeaderProps> = ({
           {/* Biểu Tượng Thông Báo (Hiển thị trên mọi kích thước màn hình kể cả Mobile) */}
           <div className="relative flex-shrink-0" ref={notifDropdownRef}>
             <button
-              onClick={() => {
+              onClick={async () => {
                 const nextOpen = !isNotifDropdownOpen;
                 setIsNotifDropdownOpen(nextOpen);
-                if (nextOpen && onRefreshNotifications) {
-                  onRefreshNotifications();
+                if (nextOpen) {
+                  const openHandler = onOpenNotificationsBell || onRefreshNotifications;
+                  if (openHandler) {
+                    setIsNotifLoading(true);
+                    try {
+                      await openHandler();
+                    } finally {
+                      setIsNotifLoading(false);
+                    }
+                  }
                 }
               }}
               className="relative w-9 h-9 sm:w-auto sm:h-auto p-2 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:text-pink-600 dark:hover:text-pink-400 transition-all cursor-pointer shadow-2xs flex items-center justify-center"
@@ -469,7 +481,7 @@ export const Header: React.FC<HeaderProps> = ({
                       </span>
                     )}
                   </div>
-                  {unreadNotifCount > 0 && onMarkNotificationsRead && (
+                  {(unreadNotifCount > 0 || hasUnreadItemsInList) && onMarkNotificationsRead && (
                     <button
                       type="button"
                       onClick={onMarkNotificationsRead}
@@ -481,7 +493,11 @@ export const Header: React.FC<HeaderProps> = ({
                 </div>
 
                 <div className="flex-1 min-h-0 max-h-[60vh] sm:max-h-80 overflow-y-auto overscroll-contain divide-y divide-slate-100 dark:divide-slate-800">
-                  {(notifications?.length || 0) === 0 ? (
+                  {isNotifLoading && (notifications?.length || 0) === 0 ? (
+                    <div className="p-6 text-center text-xs text-slate-500 dark:text-slate-400">
+                      Đang tải thông báo...
+                    </div>
+                  ) : (notifications?.length || 0) === 0 ? (
                     <div className="p-6 text-center text-xs text-slate-500 dark:text-slate-400">
                       Chưa có thông báo nào.
                     </div>

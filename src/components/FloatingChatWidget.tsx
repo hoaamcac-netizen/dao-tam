@@ -25,7 +25,7 @@ import {
   canChatTogether,
   normalizeChatRole
 } from '../services/chatService';
-import { checkIsAdmin } from '../firebase/config';
+import { auth, checkIsAdmin } from '../firebase/config';
 
 interface FloatingChatWidgetProps {
   isOpen: boolean;
@@ -69,7 +69,8 @@ export const FloatingChatWidget: React.FC<FloatingChatWidgetProps> = ({
 
   // 1. Tải 1 lần (getDocs) danh sách cuộc trò chuyện khi người dùng bấm mở khung chat (KHÔNG dùng onSnapshot)
   useEffect(() => {
-    if (!isLoggedIn || !isOpen) return;
+    const fbUser = auth.currentUser;
+    if (!fbUser || !isLoggedIn || !isOpen) return;
     let isActive = true;
 
     fetchUserConversationsOnce(currentUser.id)
@@ -93,7 +94,8 @@ export const FloatingChatWidget: React.FC<FloatingChatWidgetProps> = ({
 
   // 2. Xử lý khi có initialTargetUser được truyền vào từ Profile / Author Showcase
   useEffect(() => {
-    if (!isOpen || !initialTargetUser || !isLoggedIn) return;
+    const fbUser = auth.currentUser;
+    if (!fbUser || !isOpen || !initialTargetUser || !isLoggedIn) return;
 
     const initDirectChat = async () => {
       setErrorMessage(null);
@@ -124,7 +126,8 @@ export const FloatingChatWidget: React.FC<FloatingChatWidgetProps> = ({
 
   // 3. CHỈ mở onSnapshot tin nhắn khi khung chat đang mở & không thu nhỏ; đóng/thu nhỏ lập tức gọi unsubscribe()
   useEffect(() => {
-    if (!isOpen || isMinimized || !activeConversation?.id) {
+    const fbUser = auth.currentUser;
+    if (!fbUser || !isOpen || isMinimized || !activeConversation?.id) {
       if (!isOpen || !activeConversation?.id) {
         setMessages([]);
       }
@@ -198,7 +201,7 @@ export const FloatingChatWidget: React.FC<FloatingChatWidgetProps> = ({
   // 5. Gửi tin nhắn
   const handleSendMessage = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
-    if (!inputText.trim() || isSending || !activeConversation || !isLoggedIn) return;
+    if (!auth.currentUser || !inputText.trim() || isSending || !activeConversation || !isLoggedIn) return;
 
     const otherParticipantId = (activeConversation?.participants || []).find((id) => id !== currentUser?.id) || '';
     const otherDetails = activeConversation.participantDetails?.[otherParticipantId] || {
