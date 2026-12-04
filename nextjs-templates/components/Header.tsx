@@ -2,7 +2,7 @@
 
 import React, { useState, useEffect, useRef } from 'react';
 import Link from 'next/link';
-import { collection, query, where, getDocs, limit } from 'firebase/firestore';
+import { collection, query, where, onSnapshot } from 'firebase/firestore';
 import { signOut } from 'firebase/auth';
 import {
   ShieldCheck,
@@ -195,7 +195,7 @@ export default function Header({
     );
   };
 
-  // 1. CHỈ khi người dùng LÀ ADMIN (checkIsAdmin === true) mới đọc 1 lần bằng getDocs có cache sessionStorage (KHÔNG dùng onSnapshot)
+  // 1. CHỈ khi người dùng LÀ ADMIN (checkIsAdmin === true) mới lắng nghe 5 luồng khẩn cấp:
   //    - Mục 1 (Nạp Xu): topup_requests where status == 'pending'
   //    - Mục 2 (Duyệt Tác Giả): novel_submissions where status == 'pending'
   //    - Mục 3 (Rút Lương): withdrawal_requests where status == 'pending'
@@ -207,59 +207,62 @@ export default function Header({
       return;
     }
 
-    const CACHE_KEY = 'daotam_next_header_admin_alerts_v1';
-    const CACHE_TTL_MS = 2 * 60 * 1000;
+    const qTopUp = query(
+      collection(db, 'topup_requests'),
+      where('status', '==', 'pending')
+    );
+    const unsubTopUp = onSnapshot(
+      qTopUp,
+      (snap) => setAlertCounts((prev) => ({ ...prev, topUp: snap.size })),
+      (err) => console.warn('[Header] Lỗi lắng nghe topup_requests pending:', err)
+    );
 
-    try {
-      const raw = window.sessionStorage.getItem(CACHE_KEY);
-      if (raw) {
-        const parsed = JSON.parse(raw) as { ts?: number; counts?: AdminAlertCounts };
-        if (parsed?.counts && typeof parsed.ts === 'number' && Date.now() - parsed.ts < CACHE_TTL_MS) {
-          setAlertCounts(parsed.counts);
-          return;
-        }
-      }
-    } catch {}
+    const qSubmissions = query(
+      collection(db, 'novel_submissions'),
+      where('status', '==', 'pending')
+    );
+    const unsubSubmissions = onSnapshot(
+      qSubmissions,
+      (snap) => setAlertCounts((prev) => ({ ...prev, submissions: snap.size })),
+      (err) => console.warn('[Header] Lỗi lắng nghe novel_submissions pending:', err)
+    );
 
-    let isActive = true;
+    const qWithdrawals = query(
+      collection(db, 'withdrawal_requests'),
+      where('status', '==', 'pending')
+    );
+    const unsubWithdrawals = onSnapshot(
+      qWithdrawals,
+      (snap) => setAlertCounts((prev) => ({ ...prev, withdrawals: snap.size })),
+      (err) => console.warn('[Header] Lỗi lắng nghe withdrawal_requests pending:', err)
+    );
 
-    const loadAdminAlertCounts = async () => {
-      try {
-        const [topUpRes, submissionsRes, withdrawalsRes, reportsRes, chatsRes] =
-          await Promise.allSettled([
-            getDocs(query(collection(db, 'topup_requests'), where('status', '==', 'pending'), limit(100))),
-            getDocs(query(collection(db, 'novel_submissions'), where('status', '==', 'pending'), limit(100))),
-            getDocs(query(collection(db, 'withdrawal_requests'), where('status', '==', 'pending'), limit(100))),
-            getDocs(query(collection(db, 'novel_reports'), where('status', '==', 'pending'), limit(100))),
-            getDocs(query(collection(db, 'support_chats'), where('unreadCount', '>', 0), limit(100))),
-          ]);
+    const qReports = query(
+      collection(db, 'novel_reports'),
+      where('status', '==', 'pending')
+    );
+    const unsubReports = onSnapshot(
+      qReports,
+      (snap) => setAlertCounts((prev) => ({ ...prev, reports: snap.size })),
+      (err) => console.warn('[Header] Lỗi lắng nghe novel_reports pending:', err)
+    );
 
-        if (!isActive) return;
-
-        const nextCounts: AdminAlertCounts = {
-          topUp: topUpRes.status === 'fulfilled' ? topUpRes.value.size : 0,
-          submissions: submissionsRes.status === 'fulfilled' ? submissionsRes.value.size : 0,
-          withdrawals: withdrawalsRes.status === 'fulfilled' ? withdrawalsRes.value.size : 0,
-          reports: reportsRes.status === 'fulfilled' ? reportsRes.value.size : 0,
-          chats: chatsRes.status === 'fulfilled' ? chatsRes.value.size : 0,
-        };
-
-        setAlertCounts(nextCounts);
-        try {
-          window.sessionStorage.setItem(
-            CACHE_KEY,
-            JSON.stringify({ ts: Date.now(), counts: nextCounts })
-          );
-        } catch {}
-      } catch (err) {
-        console.warn('[Header] Lỗi tải số lượng thông báo Admin:', err);
-      }
-    };
-
-    loadAdminAlertCounts();
+    const qSupportChats = query(
+      collection(db, 'support_chats'),
+      where('unreadCount', '>', 0)
+    );
+    const unsubSupportChats = onSnapshot(
+      qSupportChats,
+      (snap) => setAlertCounts((prev) => ({ ...prev, chats: snap.size })),
+      (err) => console.warn('[Header] Lỗi lắng nghe support_chats unread:', err)
+    );
 
     return () => {
-      isActive = false;
+      unsubTopUp();
+      unsubSubmissions();
+      unsubWithdrawals();
+      unsubReports();
+      unsubSupportChats();
     };
   }, [isAdmin]);
 

@@ -1,12 +1,12 @@
 'use client';
 
-import React, { useState, useEffect, useRef, useCallback } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { 
   collection, 
   query, 
   orderBy, 
   limit,
-  getDocs, 
+  onSnapshot, 
   doc,
   writeBatch
 } from 'firebase/firestore';
@@ -21,7 +21,6 @@ import {
   Clock, 
   Lock, 
   ArrowLeft,
-  RefreshCw,
   X
 } from 'lucide-react';
 
@@ -81,13 +80,11 @@ export default function AdminStealthMessagesPage() {
   const [messages, setMessages] = useState<MessageItem[]>([]);
   const [searchQuery, setSearchQuery] = useState('');
   const [filterMode, setFilterMode] = useState<'all' | 'unread'>('all');
-  const [isRefreshing, setIsRefreshing] = useState(false);
 
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const markedMsgIdsRef = useRef<Set<string>>(new Set());
   const markReadTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const selectedConvRef = useRef<ConversationItem | null>(null);
-  const messagesCacheRef = useRef<Map<string, { ts: number; items: MessageItem[] }>>(new Map());
 
   useEffect(() => {
     selectedConvRef.current = selectedConv;
@@ -119,38 +116,16 @@ export default function AdminStealthMessagesPage() {
     ADMIN_EMAILS.some((adm) => adm.toLowerCase().trim() === currentUser.email?.toLowerCase().trim())
   );
 
-  // 1. Tải 1 lần (getDocs + cache sessionStorage TTL 60s) tối đa 50 cuộc trò chuyện mới nhất (KHÔNG dùng onSnapshot)
-  const loadConversations = useCallback(async (forceRefresh = false) => {
+  // 1. Lắng nghe tối đa 100 cuộc trò chuyện mới nhất thời gian thực (bảo vệ Quota Đọc)
+  useEffect(() => {
     if (!isAuthorizedAdmin) return;
 
-    const CONV_CACHE_KEY = 'daotam_next_admin_stealth_convs_v1';
-    const CONV_CACHE_TTL_MS = 60 * 1000;
-
-    if (!forceRefresh) {
-      try {
-        const raw = window.sessionStorage.getItem(CONV_CACHE_KEY);
-        if (raw) {
-          const parsed = JSON.parse(raw) as { ts?: number; items?: ConversationItem[] };
-          if (
-            Array.isArray(parsed?.items) &&
-            typeof parsed.ts === 'number' &&
-            Date.now() - parsed.ts < CONV_CACHE_TTL_MS
-          ) {
-            setConversations(parsed.items);
-            return;
-          }
-        }
-      } catch {}
-    }
-
-    setIsRefreshing(true);
-    try {
-      const convQuery = query(
-        collection(db, 'conversations'),
-        orderBy('updatedAt', 'desc'),
-        limit(50)
-      );
-      const snap = await getDocs(convQuery);
+    const convQuery = query(
+      collection(db, 'conversations'),
+      orderBy('updatedAt', 'desc'),
+      limit(100)
+    );
+    const unsub = onSnapshot(convQuery, (snap) => {
       const items: ConversationItem[] = [];
       snap.forEach((d) => {
         const data = d.data() || {};
@@ -168,40 +143,27 @@ export default function AdminStealthMessagesPage() {
       items.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
       setConversations(items);
 
-      try {
-        window.sessionStorage.setItem(
-          CONV_CACHE_KEY,
-          JSON.stringify({ ts: Date.now(), items })
-        );
-      } catch {}
-
       if (selectedConvRef.current) {
         const updated = items.find((c) => c.id === selectedConvRef.current?.id);
         if (updated) setSelectedConv(updated);
       }
-    } catch (err) {
-      console.warn('[AdminStealthMessages] Lỗi tải danh sách hội thoại:', err);
-    } finally {
-      setIsRefreshing(false);
-    }
+    });
+
+    return () => unsub();
   }, [isAuthorizedAdmin, db]);
 
-  useEffect(() => {
-    loadConversations(false);
-  }, [loadConversations]);
-
-  // 2. Tải 1 lần (getDocs + in-memory cache TTL 60s) tối đa 50 tin nhắn mới nhất của cuộc trò chuyện được chọn
+  // 2. Lắng nghe tin nhắn của cuộc trò chuyện được chọn
   // 🛑 PHÂN LOẠI RÕ 2 TRƯỜNG HỢP:
   // - Trường hợp 1 (Admin là người trong cuộc): UID có trong participants -> Gom nhóm writeBatch + Debounce 300ms
   // - Trường hợp 2 (Admin đang giám sát ẩn danh): UID KHÔNG CÓ trong participants -> TUYỆT ĐỐI KHÔNG Write.
-  const loadSelectedMessages = useCallback(async (convId: string, forceRefresh = false) => {
-    if (!isAuthorizedAdmin || !convId) {
+  useEffect(() => {
+    if (!isAuthorizedAdmin || !selectedConv?.id) {
       setMessages([]);
       return;
     }
 
+    const convId = selectedConv.id;
     const currentUid = currentUser?.uid;
-    const MSG_CACHE_TTL_MS = 60 * 1000;
 
     const scheduleBatchMarkAsRead = (loadedMsgs: MessageItem[]) => {
       if (!currentUid) return;
@@ -251,19 +213,10 @@ export default function AdminStealthMessagesPage() {
       }, 300);
     };
 
-    if (!forceRefresh) {
-      const cached = messagesCacheRef.current.get(convId);
-      if (cached && Date.now() - cached.ts < MSG_CACHE_TTL_MS) {
-        setMessages(cached.items);
-        scheduleBatchMarkAsRead(cached.items);
-        return;
-      }
-    }
+    const msgsCol = collection(db, 'conversations', convId, 'messages');
+    const q = query(msgsCol, orderBy('createdAt', 'asc'));
 
-    try {
-      const msgsCol = collection(db, 'conversations', convId, 'messages');
-      const q = query(msgsCol, orderBy('createdAt', 'desc'), limit(50));
-      const snap = await getDocs(q);
+    const unsub = onSnapshot(q, (snap) => {
       const list: MessageItem[] = [];
       snap.forEach((d) => {
         const data = d.data();
@@ -278,30 +231,18 @@ export default function AdminStealthMessagesPage() {
           isRead: data.isRead,
         });
       });
-      const chronological = list.reverse();
-      messagesCacheRef.current.set(convId, { ts: Date.now(), items: chronological });
-      setMessages(chronological);
-      scheduleBatchMarkAsRead(chronological);
-    } catch (err) {
-      console.warn('[AdminStealthMessages] Lỗi tải tin nhắn hội thoại:', err);
-    }
-  }, [isAuthorizedAdmin, currentUser?.uid, db]);
-
-  useEffect(() => {
-    if (!isAuthorizedAdmin || !selectedConv?.id) {
-      setMessages([]);
-      return;
-    }
-
-    loadSelectedMessages(selectedConv.id, false);
+      setMessages(list);
+      scheduleBatchMarkAsRead(list);
+    });
 
     return () => {
       if (markReadTimerRef.current) {
         clearTimeout(markReadTimerRef.current);
         markReadTimerRef.current = null;
       }
+      unsub();
     };
-  }, [isAuthorizedAdmin, selectedConv?.id, loadSelectedMessages]);
+  }, [isAuthorizedAdmin, selectedConv?.id, currentUser?.uid, db]);
 
   useEffect(() => {
     if (messagesEndRef.current) {
@@ -381,27 +322,13 @@ export default function AdminStealthMessagesPage() {
             </p>
           </div>
         </div>
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={() => {
-              loadConversations(true);
-              if (selectedConv?.id) loadSelectedMessages(selectedConv.id, true);
-            }}
-            disabled={isRefreshing}
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-pink-600/20 hover:bg-pink-600/30 text-pink-300 border border-pink-500/30 text-xs font-semibold transition cursor-pointer disabled:opacity-50"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${isRefreshing ? 'animate-spin' : ''}`} />
-            <span>Làm mới</span>
-          </button>
-          <a
-            href="/"
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold transition"
-          >
-            <ArrowLeft className="w-3.5 h-3.5" />
-            <span>Về trang chủ</span>
-          </a>
-        </div>
+        <a
+          href="/"
+          className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold transition"
+        >
+          <ArrowLeft className="w-3.5 h-3.5" />
+          <span>Về trang chủ</span>
+        </a>
       </header>
 
       {/* Cam kết vô hình */}

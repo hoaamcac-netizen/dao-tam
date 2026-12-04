@@ -5,7 +5,6 @@ import Link from 'next/link';
 import {
   collection,
   doc,
-  getDoc,
   query,
   orderBy,
   limit,
@@ -109,7 +108,8 @@ export default function ClientLiveChat({
     'Độc giả Đạo Tâm';
   const userAvatar = authUser?.photoURL || currentUser?.avatarUrl || '';
 
-  // 2A. TỐI ƯU READS: Chỉ đọc 1 lần bằng getDoc có cache sessionStorage (TTL 2 phút) để lấy unreadAdminCount, KHÔNG chạy onSnapshot nền khi khung chat đóng
+  // 2A. ĐỒNG BỘ ĐA THIẾT BỊ & TỐI ƯU READ:
+  // CHỈ lắng nghe document metadata nhẹ support_chats/{uid} (KHÔNG lắng nghe users/{uid}) để lấy unreadAdminCount
   useEffect(() => {
     if (!isMounted || !loggedInUid || isAdminUser) {
       setUnreadAdminCount(0);
@@ -117,58 +117,29 @@ export default function ClientLiveChat({
       return;
     }
 
-    const sessionKey = `daotam_next_livechat_unread_${loggedInUid}`;
-    const CACHE_TTL_MS = 2 * 60 * 1000;
-
-    if (isOpen) {
-      try {
-        window.sessionStorage.setItem(
-          sessionKey,
-          JSON.stringify({ ts: Date.now(), count: 0 })
-        );
-      } catch {}
-      return;
-    }
-
-    try {
-      const cachedRaw = window.sessionStorage.getItem(sessionKey);
-      if (cachedRaw) {
-        const parsed = JSON.parse(cachedRaw) as { ts?: number; count?: number };
-        if (typeof parsed.ts === 'number' && Date.now() - parsed.ts < CACHE_TTL_MS) {
-          const cachedCount = Number(parsed.count || 0);
-          setUnreadAdminCount(Number.isFinite(cachedCount) && cachedCount > 0 ? cachedCount : 0);
+    const metaDocRef = doc(db, 'support_chats', loggedInUid);
+    const unsubscribe = onSnapshot(
+      metaDocRef,
+      (snap) => {
+        if (!snap.exists()) {
+          setUnreadAdminCount(0);
+          resettingUnreadRef.current = false;
           return;
         }
-      }
-    } catch {}
-
-    let isActive = true;
-    const metaDocRef = doc(db, 'support_chats', loggedInUid);
-    getDoc(metaDocRef)
-      .then((snap) => {
-        if (!isActive) return;
-        const nextUnread = snap.exists()
-          ? Math.max(0, Number(snap.data()?.unreadAdminCount || 0))
-          : 0;
-        setUnreadAdminCount(nextUnread);
-        try {
-          window.sessionStorage.setItem(
-            sessionKey,
-            JSON.stringify({ ts: Date.now(), count: nextUnread })
-          );
-        } catch {}
+        const data = snap.data();
+        const nextUnread = Number(data?.unreadAdminCount || 0);
+        setUnreadAdminCount(nextUnread > 0 ? nextUnread : 0);
         if (nextUnread <= 0) {
           resettingUnreadRef.current = false;
         }
-      })
-      .catch((error) => {
-        console.warn('[ClientLiveChat] Lỗi đọc metadata unreadAdminCount:', error);
-      });
+      },
+      (error) => {
+        console.warn('[ClientLiveChat] Lỗi lắng nghe metadata unreadAdminCount:', error);
+      }
+    );
 
-    return () => {
-      isActive = false;
-    };
-  }, [isMounted, isOpen, loggedInUid, isAdminUser]);
+    return () => unsubscribe();
+  }, [isMounted, loggedInUid, isAdminUser]);
 
   // 2B. CHẶN ĐỨNG LƯỢT GHI DƯ THỪA (Guard Condition):
   // CHỈ gọi updateDoc đưa unreadAdminCount về 0 KHI VÀ CHỈ KHI unreadAdminCount > 0
@@ -184,13 +155,6 @@ export default function ClientLiveChat({
       }
 
       resettingUnreadRef.current = true;
-      setUnreadAdminCount(0);
-      try {
-        window.sessionStorage.setItem(
-          `daotam_next_livechat_unread_${loggedInUid}`,
-          JSON.stringify({ ts: Date.now(), count: 0 })
-        );
-      } catch {}
       try {
         await updateDoc(doc(db, 'support_chats', loggedInUid), {
           unreadAdminCount: 0,

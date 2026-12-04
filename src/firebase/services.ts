@@ -812,7 +812,6 @@ export async function loginWithEmail(email: string, password: string): Promise<U
             followers: Array.isArray(data.followers) ? data.followers : [],
             followingCreators: Array.isArray(data.followingCreators) ? data.followingCreators : [],
             notifications: Array.isArray(data.notifications) ? data.notifications : [],
-            unreadNotifCount: Math.max(0, parseNumericValue(data.unreadNotifCount)),
             isLoggedIn: true,
             role: isAdmin ? 'admin' : (data.role === 'admin' ? 'reader' : (data.role || 'reader')),
             xuBalance: balances.xuBalance,
@@ -944,7 +943,6 @@ export async function loginDirectlyWithEmail(email: string, displayName?: string
         lastDailyRewardTimestamp: parseNumericValue(data.lastDailyRewardTimestamp),
         bankInfo: data.bankInfo || undefined,
         notifications: Array.isArray(data.notifications) ? data.notifications : [],
-        unreadNotifCount: Math.max(0, parseNumericValue(data.unreadNotifCount)),
         readingHistory: Array.isArray(data.readingHistory) ? data.readingHistory : [],
         bookmarks: Array.isArray(data.bookmarks) ? data.bookmarks : [],
         purchasedChapters: extractPurchasedChaptersList(data),
@@ -979,7 +977,6 @@ export async function loginDirectlyWithEmail(email: string, displayName?: string
         lastDailyRewardDate: '',
         lastDailyRewardTimestamp: 0,
         notifications: [],
-        unreadNotifCount: 0,
         readingHistory: [],
         bookmarks: [],
         purchasedChapters: [],
@@ -1409,34 +1406,24 @@ export function mergeNotificationsLists(
 
 /**
  * Đọc tối đa 30 thông báo mới nhất của user từ collection 'notifications' khi mở Chuông
- * (chỉ dùng getDocs 1 lần khi bấm mở chuông, hỗ trợ khớp cả authUid lẫn legacy docId, không dùng onSnapshot)
+ * (chỉ query where userId == uid, sắp xếp giảm dần theo createdAt ở client, không dùng onSnapshot/orderBy)
  */
 export async function fetchUserNotificationsFromCollection(
-  userId: string,
-  alternateDocId?: string
+  userId: string
 ): Promise<UserNotification[]> {
   const currentUser = auth.currentUser;
   if (!currentUser || !userId || userId === 'guest') return [];
   try {
-    const queryIds = Array.from(
-      new Set([userId, alternateDocId].filter((v): v is string => Boolean(v && v !== 'guest')))
+    const q = query(
+      collection(db, 'notifications'),
+      where('userId', '==', userId)
     );
-    const snapshots = await Promise.all(
-      queryIds.map((uid) =>
-        getDocs(query(collection(db, 'notifications'), where('userId', '==', uid))).catch((err) => {
-          console.warn(`Lỗi query notifications cho userId=${uid}:`, err?.message || err);
-          return null;
-        })
-      )
-    );
-    const mergedMap = new Map<string, UserNotification>();
-    for (const snap of snapshots) {
-      if (!snap) continue;
-      for (const d of snap.docs || []) {
+    const snap = await getDocs(q);
+    return (snap?.docs || [])
+      .map((d) => {
         const data = d.data() as Record<string, any>;
-        const itemId = String(data.id || d.id);
-        const item: UserNotification = {
-          id: itemId,
+        return {
+          id: String(data.id || d.id),
           userId: data.userId ? String(data.userId) : userId,
           title: String(data.title || 'Thông báo hệ thống'),
           message: String(data.message || ''),
@@ -1444,14 +1431,8 @@ export async function fetchUserNotificationsFromCollection(
           createdAt: Number(data.createdAt || Date.now()),
           isRead: Boolean(data.isRead),
           novelId: data.novelId ? String(data.novelId) : undefined,
-        };
-        const existing = mergedMap.get(itemId);
-        if (!existing || Number(item.createdAt || 0) > Number(existing.createdAt || 0)) {
-          mergedMap.set(itemId, item);
-        }
-      }
-    }
-    return Array.from(mergedMap.values())
+        } as UserNotification;
+      })
       .sort((a, b) => Number(b.createdAt || 0) - Number(a.createdAt || 0))
       .slice(0, 30);
   } catch (err) {
@@ -1465,66 +1446,17 @@ export async function fetchUserNotificationsFromCollection(
  */
 export async function resetUserUnreadNotifCount(
   userDocId: string,
-  authUid?: string,
-  userEmail?: string | null
+  authUid?: string
 ): Promise<void> {
   const currentUser = auth.currentUser;
   if (!currentUser) return;
-  const cleanEmail = String(userEmail || currentUser.email || '').trim().toLowerCase();
-  const legacyEmailDocId =
-    cleanEmail && cleanEmail.includes('@')
-      ? `usr-${cleanEmail.replace(/[^a-zA-Z0-9]/g, '_')}`
-      : '';
   const targetIds = Array.from(
-    new Set(
-      [userDocId, authUid, legacyEmailDocId].filter((v): v is string => Boolean(v && v !== 'guest'))
-    )
+    new Set([userDocId, authUid].filter((v): v is string => Boolean(v && v !== 'guest')))
   );
   await Promise.all(
     targetIds.map((id) =>
       updateDoc(doc(db, 'users', id), { unreadNotifCount: 0 }).catch((err) => {
-        if (id !== legacyEmailDocId) {
-          console.warn(`Không thể reset unreadNotifCount cho users/${id}:`, err?.message || err);
-        }
-      })
-    )
-  );
-}
-
-/**
- * Đồng bộ tăng unreadNotifCount cho các document phụ (authUid khác legacy usr-email docId)
- * để chuông realtime của người nhận luôn nhảy số chính xác dù đăng nhập theo doc ID nào
- */
-async function syncAlternateUnreadNotifCount(
-  primaryDocId: string,
-  alternateUid?: string | null,
-  delta = 1,
-  userEmail?: string | null
-): Promise<void> {
-  const cleanPrimary = String(primaryDocId || '').trim();
-  const candidates = new Set<string>();
-
-  const addCandidate = (id?: string | null) => {
-    const clean = String(id || '').trim();
-    if (clean && clean !== 'guest' && clean !== cleanPrimary) {
-      candidates.add(clean);
-    }
-  };
-
-  addCandidate(alternateUid);
-
-  const cleanEmail = String(userEmail || '').trim().toLowerCase();
-  if (cleanEmail && cleanEmail.includes('@')) {
-    addCandidate(`usr-${cleanEmail.replace(/[^a-zA-Z0-9]/g, '_')}`);
-  }
-
-  if (candidates.size === 0) return;
-  await Promise.all(
-    Array.from(candidates).map((targetId) =>
-      updateDoc(doc(db, 'users', targetId), {
-        unreadNotifCount: increment(delta),
-      }).catch(() => {
-        // Bỏ qua nếu doc phụ không tồn tại trên Firestore
+        console.warn(`Không thể reset unreadNotifCount cho users/${id}:`, err?.message || err);
       })
     )
   );
@@ -1533,31 +1465,17 @@ async function syncAlternateUnreadNotifCount(
 /**
  * Đánh dấu đã đọc các document trong collection 'notifications' của user khi user bấm "Đánh dấu đã đọc"
  */
-export async function markNotificationsCollectionAsRead(
-  userId: string,
-  alternateDocId?: string
-): Promise<void> {
+export async function markNotificationsCollectionAsRead(userId: string): Promise<void> {
   const currentUser = auth.currentUser;
   if (!currentUser || !userId || userId === 'guest') return;
   try {
-    const queryIds = Array.from(
-      new Set([userId, alternateDocId].filter((v): v is string => Boolean(v && v !== 'guest')))
+    const q = query(
+      collection(db, 'notifications'),
+      where('userId', '==', userId)
     );
-    const snapshots = await Promise.all(
-      queryIds.map((uid) =>
-        getDocs(query(collection(db, 'notifications'), where('userId', '==', uid))).catch(() => null)
-      )
-    );
-    const unreadDocsMap = new Map<string, any>();
-    for (const snap of snapshots) {
-      if (!snap || snap.empty) continue;
-      for (const d of snap.docs) {
-        if (!d.data()?.isRead) {
-          unreadDocsMap.set(d.id, d);
-        }
-      }
-    }
-    const unreadDocs = Array.from(unreadDocsMap.values());
+    const snap = await getDocs(q);
+    if (snap.empty) return;
+    const unreadDocs = snap.docs.filter((d) => !d.data()?.isRead);
     if (unreadDocs.length === 0) return;
     for (let i = 0; i < unreadDocs.length; i += 450) {
       const chunk = unreadDocs.slice(i, i + 450);
@@ -1651,7 +1569,6 @@ function mapDocToAdminUser(d: QueryDocumentSnapshot<DocumentData>): UserProfile 
     followers: Array.isArray(data.followers) ? data.followers : [],
     followingCreators: Array.isArray(data.followingCreators) ? data.followingCreators : [],
     notifications: Array.isArray(data.notifications) ? data.notifications : [],
-    unreadNotifCount: Math.max(0, parseNumericValue(data.unreadNotifCount)),
     readingHistory: Array.isArray(data.readingHistory) ? data.readingHistory : [],
     bookmarks: Array.isArray(data.bookmarks) ? data.bookmarks : [],
     purchasedChapters: extractPurchasedChaptersList(data),
@@ -1852,20 +1769,14 @@ export async function donateCoinsToUserByAdmin(
   }
 
   try {
-    const userRef = doc(db, 'users', targetUserId);
-    const userSnap = await getDoc(userRef).catch(() => null);
-    const targetData = (userSnap?.exists() ? userSnap.data() : {}) as Record<string, any>;
-    const receiverUid = String(targetData?.uid || targetUserId).trim();
-    const targetEmail = String(targetData?.email || '').trim().toLowerCase();
-
     const batch = writeBatch(db);
+    const userRef = doc(db, 'users', targetUserId);
     const notifDocRef = doc(collection(db, 'notifications'));
     const now = Date.now();
     const formattedAmount = cleanAmount.toLocaleString('vi-VN');
 
     const notifItem: UserNotification = {
       id: notifDocRef.id,
-      userId: receiverUid,
       title: `Quà tặng ${formattedAmount} Xu từ Quản trị viên`,
       message: `Bạn đã nhận được ${formattedAmount} Xu từ Quản trị viên`,
       type: 'topup',
@@ -1883,14 +1794,12 @@ export async function donateCoinsToUserByAdmin(
     // 2. Tạo 1 document mới vào collection 'notifications'
     batch.set(notifDocRef, {
       ...notifItem,
-      userId: receiverUid,
-      targetDocId: targetUserId,
+      userId: targetUserId,
       amount: cleanAmount,
       adminEmail: adminEmail.toLowerCase().trim(),
     });
 
     await batch.commit();
-    await syncAlternateUnreadNotifCount(targetUserId, receiverUid, 1, targetEmail);
     return { amount: cleanAmount, notifItem };
   } catch (error) {
     console.error('Lỗi donateCoinsToUserByAdmin:', error);
@@ -1988,15 +1897,17 @@ export async function grantStoryAccessToUserByAdmin(params: {
     }
 
     const receiverUid = String(userData.uid || targetUserId).trim();
-    const receiverEmail = String(userData.email || '').trim().toLowerCase();
     await setDoc(notifDocRef, {
       ...notifItem,
       userId: receiverUid,
-      targetDocId: targetUserId,
       grantedIds: idsToGrant,
       adminEmail: adminEmail.toLowerCase().trim(),
     }).catch((err) => console.error('Lỗi ghi notification grantStoryAccessToUserByAdmin:', err));
-    await syncAlternateUnreadNotifCount(targetUserId, receiverUid, 1, receiverEmail);
+    if (receiverUid && receiverUid !== targetUserId) {
+      await updateDoc(doc(db, 'users', receiverUid), {
+        unreadNotifCount: increment(1),
+      }).catch(() => {});
+    }
 
     return { grantedIds: idsToGrant, notifItem };
   } catch (error) {
@@ -2408,12 +2319,8 @@ export async function purchaseVipItemWithTransaction(params: {
         purchasedAt: Date.now(),
       });
 
-      const receiverUid = String(data.uid || auth.currentUser?.uid || userId).trim();
-      const notifDocRef = doc(collection(db, 'notifications'));
       const notification: UserNotification = {
-        id: notifDocRef.id,
-        userId: receiverUid,
-        novelId,
+        id: `notif-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         title:
           type === 'full_book'
             ? `💎 Mua trọn bộ truyện "${novelTitle}" thành công`
@@ -2427,27 +2334,15 @@ export async function purchaseVipItemWithTransaction(params: {
         isRead: false,
       };
 
-      transaction.update(userRef, {
-        ...sanitizeFirestoreData({
-          xuBalance: nextXuBalance,
-          authorEarnedXu: nextAuthorEarnedXu,
-          purchasedChapters: nextPurchasedList,
-          unlockedChapters: nextUnlockedMap,
-          unlockedFullBooks: nextFullBooks,
-          purchases: [purchaseRecord, ...existingPurchases],
-          notifications: [notification, ...existingNotifications],
-        }),
-        unreadNotifCount: increment(1),
-      });
-
-      transaction.set(
-        notifDocRef,
-        cleanUndefinedFields({
-          ...notification,
-          userId: receiverUid,
-          targetDocId: userId,
-        })
-      );
+      transaction.update(userRef, sanitizeFirestoreData({
+        xuBalance: nextXuBalance,
+        authorEarnedXu: nextAuthorEarnedXu,
+        purchasedChapters: nextPurchasedList,
+        unlockedChapters: nextUnlockedMap,
+        unlockedFullBooks: nextFullBooks,
+        purchases: [purchaseRecord, ...existingPurchases],
+        notifications: [notification, ...existingNotifications],
+      }));
 
       return {
         alreadyUnlocked: false,
@@ -2458,22 +2353,6 @@ export async function purchaseVipItemWithTransaction(params: {
         unlockedFullBooks: nextFullBooks,
         purchaseRecord,
         notification,
-        receiverUid,
-        receiverEmail: String(data.email || auth.currentUser?.email || '').trim().toLowerCase(),
-      };
-    }).then(async (txRes: any) => {
-      if (txRes && !txRes.alreadyUnlocked && txRes.receiverUid) {
-        await syncAlternateUnreadNotifCount(userId, txRes.receiverUid, 1, txRes.receiverEmail);
-      }
-      return {
-        alreadyUnlocked: txRes.alreadyUnlocked,
-        newXuBalance: txRes.newXuBalance,
-        newAuthorEarnedXu: txRes.newAuthorEarnedXu,
-        purchasedChapters: txRes.purchasedChapters,
-        unlockedChapters: txRes.unlockedChapters,
-        unlockedFullBooks: txRes.unlockedFullBooks,
-        purchaseRecord: txRes.purchaseRecord,
-        notification: txRes.notification,
       };
     });
   } catch (error: any) {
@@ -2540,22 +2419,16 @@ export async function refundRejectedWithdrawalWithTransaction(params: {
   const { userId, amountXu, notifItem } = params;
   if (!currentUser || !userId || amountXu <= 0) return;
   const userRef = doc(db, 'users', userId);
-  const userSnap = await getDoc(userRef).catch(() => null);
-  const userData = (userSnap?.exists() ? userSnap.data() : {}) as Record<string, any>;
-  const receiverUid = String(userData?.uid || userId).trim();
-  const receiverEmail = String(userData?.email || '').trim().toLowerCase();
   await updateDoc(userRef, {
     authorEarnedXu: increment(amountXu),
     notifications: arrayUnion(notifItem),
     unreadNotifCount: increment(1),
   });
-  await syncAlternateUnreadNotifCount(userId, receiverUid, 1, receiverEmail);
   try {
     const notifDocRef = doc(collection(db, 'notifications'));
     await setDoc(notifDocRef, {
       id: notifItem.id || notifDocRef.id,
-      userId: receiverUid,
-      targetDocId: userId,
+      userId,
       title: notifItem.title,
       message: notifItem.message,
       novelId: notifItem.novelId || '',
@@ -2644,7 +2517,6 @@ export async function fetchUserProfileById(userId: string): Promise<UserProfile 
         flowerBalance: balances.flowerBalance,
         bankInfo: data.bankInfo || undefined,
         notifications: Array.isArray(data.notifications) ? data.notifications : [],
-        unreadNotifCount: Math.max(0, parseNumericValue(data.unreadNotifCount)),
         readingHistory: Array.isArray(data.readingHistory) ? data.readingHistory : [],
         bookmarks: Array.isArray(data.bookmarks) ? data.bookmarks : [],
         unlockedChapters: extractPurchasedChaptersMap(data),
@@ -2688,7 +2560,6 @@ export async function fetchCreatorByDisplayName(name: string): Promise<UserProfi
         flowerBalance: balances.flowerBalance,
         bankInfo: data.bankInfo || undefined,
         notifications: Array.isArray(data.notifications) ? data.notifications : [],
-        unreadNotifCount: Math.max(0, parseNumericValue(data.unreadNotifCount)),
         readingHistory: Array.isArray(data.readingHistory) ? data.readingHistory : [],
         bookmarks: Array.isArray(data.bookmarks) ? data.bookmarks : [],
         unlockedChapters: extractPurchasedChaptersMap(data),
@@ -3296,7 +3167,6 @@ export async function fetchSingleChapterMetadata(
   const normalizeSingleDoc = (docId: string, data: Record<string, any>): Chapter => {
     const pubAt = getChapterPublishAt(data);
     const num = Number(data.number || chapterNumber || 0);
-    const rawContent = typeof data.content === 'string' ? data.content : '';
     const normalized: Chapter = {
       ...(data as Chapter),
       ...extractChapterAudioFields(data),
@@ -3304,7 +3174,7 @@ export async function fetchSingleChapterMetadata(
       number: num,
       title: String(data.title || `Chương ${num}`),
       slug: String(data.slug || `chuong-${num}`),
-      content: rawContent,
+      content: typeof data.content === 'string' ? data.content : '',
       wordCount: Number(data.wordCount || 0),
       publishedDate: String(data.publishedDate || ''),
       isVip: Boolean(data.isVip),
@@ -3324,21 +3194,6 @@ export async function fetchSingleChapterMetadata(
         chapter: normalized,
         cachedAt: cacheTs,
       });
-    }
-    if (rawContent.trim().length > 0 && !isGeneratedFallbackContent(rawContent)) {
-      const contentRecord = {
-        content: rawContent,
-        wordCount:
-          normalized.wordCount || rawContent.split(/\s+/).filter(Boolean)?.length || 0,
-        ...extractChapterAudioFields(data),
-        cachedAt: cacheTs,
-      };
-      if (docId) {
-        inMemoryChapterContentCache.set(`${primaryId}::id::${docId}`, contentRecord);
-      }
-      if (num > 0) {
-        inMemoryChapterContentCache.set(`${primaryId}::n::${num}`, contentRecord);
-      }
     }
     return normalized;
   };
@@ -3502,55 +3357,15 @@ export function repairTruncatedChapter(
 // Ghi nhớ quy tắc đặt ID document chương cho từng bộ truyện để lần đọc sau chỉ tốn ĐÚNG 1 lượt getDoc
 const novelChapterDocIdPattern = new Map<string, 'exact' | 'num' | 'c-num' | 'c-novel-num' | 'novel-cnum'>();
 
-export function clearSingleChapterCache(
-  novelId: string,
-  chapterId?: string,
-  chapterNumber?: number
-): void {
-  if (!novelId) return;
-  const candidateNovelIds = Array.from(
-    new Set([novelId.trim(), normalizeStoryId(novelId)].filter(Boolean))
-  );
-  for (const nId of candidateNovelIds) {
-    if (chapterNumber !== undefined) {
-      inMemoryChapterContentCache.delete(`${nId}::n::${chapterNumber}`);
-      singleChapterMemoryCache.delete(`${nId}::n::${chapterNumber}`);
-      safeRemoveItem(makeChapterCacheKey(nId, chapterNumber));
-      safeRemoveItem(makeChapterCacheTsKey(nId, chapterNumber));
-    }
-    if (chapterId) {
-      inMemoryChapterContentCache.delete(`${nId}::id::${chapterId}`);
-      singleChapterMemoryCache.delete(`${nId}::id::${chapterId}`);
-      safeRemoveItem(makeChapterCacheKey(nId, chapterId));
-      safeRemoveItem(makeChapterCacheTsKey(nId, chapterId));
-    }
-  }
-}
-
-function hasValidChapterTextContent(content: unknown): content is string {
-  return (
-    typeof content === 'string' &&
-    content.trim().length > 0 &&
-    !isGeneratedFallbackContent(content)
-  );
-}
-
 /**
- * Tải nội dung đầy đủ của ĐÚNG 1 chương truyện bằng getDoc + cache trình duyệt (RAM + localStorage, TTL 10 phút).
- * - TUYỆT ĐỐI KHÔNG lưu vào cache nếu kết quả lỗi, null, undefined, hoặc thiếu trường content.
- * - Nếu cache bị thiếu content -> tự xóa cache lỗi và gọi getDoc lấy đầy đủ document chương đó.
- * - Nếu lỗi mạng -> thử lại tối đa 2 lần (delay 1000ms mỗi lần), sau 2 lần vẫn lỗi thì dừng hẳn (không lặp vô hạn).
+ * Tải nội dung đầy đủ của ĐÚNG 1 chương truyện bằng getDoc + cache trình duyệt (RAM + localStorage).
+ * Khi độc giả lùi/tới chương đã đọc sẽ lấy từ cache -> 0 lượt đọc Firebase.
  */
 export async function fetchFullChapterContent(
   novelId: string,
   chapterId?: string,
   chapterNumber?: number,
-  expectedUpdatedAt?: number,
-  options?: {
-    bypassCache?: boolean;
-    maxRetries?: number;
-    retryDelayMs?: number;
-  }
+  expectedUpdatedAt?: number
 ): Promise<{
   content: string;
   wordCount?: number;
@@ -3564,11 +3379,6 @@ export async function fetchFullChapterContent(
   mp3Female?: string;
 } | null> {
   if (!novelId) return null;
-
-  const candidateNovelIds = Array.from(
-    new Set([novelId.trim(), normalizeStoryId(novelId)].filter(Boolean))
-  );
-  const primaryNovelId = candidateNovelIds[0] || novelId.trim();
 
   interface CachedChapterPayload {
     content: string;
@@ -3584,12 +3394,7 @@ export async function fetchFullChapterContent(
     cachedAt?: number;
   }
 
-  const saveChapterCache = (payload: CachedChapterPayload | null | undefined) => {
-    // Tuyệt đối KHÔNG lưu vào cache nếu kết quả null, undefined hoặc thiếu nội dung content thật
-    if (!payload || !hasValidChapterTextContent(payload.content)) {
-      return;
-    }
-
+  const saveChapterCache = (payload: CachedChapterPayload) => {
     const nowTs = Date.now();
     const record: CachedChapterPayload & { cachedAt: number } = {
       content: payload.content,
@@ -3600,21 +3405,21 @@ export async function fetchFullChapterContent(
     };
 
     if (chapterNumber !== undefined) {
-      inMemoryChapterContentCache.set(`${primaryNovelId}::n::${chapterNumber}`, record);
+      inMemoryChapterContentCache.set(`${novelId}::n::${chapterNumber}`, record);
     }
     if (chapterId) {
-      inMemoryChapterContentCache.set(`${primaryNovelId}::id::${chapterId}`, record);
+      inMemoryChapterContentCache.set(`${novelId}::id::${chapterId}`, record);
     }
 
     const serialized = JSON.stringify(record);
     const tsStr = String(nowTs);
     if (chapterNumber !== undefined) {
-      safeSetItem(makeChapterCacheKey(primaryNovelId, chapterNumber), serialized);
-      safeSetItem(makeChapterCacheTsKey(primaryNovelId, chapterNumber), tsStr);
+      safeSetItem(makeChapterCacheKey(novelId, chapterNumber), serialized);
+      safeSetItem(makeChapterCacheTsKey(novelId, chapterNumber), tsStr);
     }
     if (chapterId) {
-      safeSetItem(makeChapterCacheKey(primaryNovelId, chapterId), serialized);
-      safeSetItem(makeChapterCacheTsKey(primaryNovelId, chapterId), tsStr);
+      safeSetItem(makeChapterCacheKey(novelId, chapterId), serialized);
+      safeSetItem(makeChapterCacheTsKey(novelId, chapterId), tsStr);
     }
     trimChapterCacheEntries();
   };
@@ -3628,11 +3433,13 @@ export async function fetchFullChapterContent(
 
     if (raw.trim().startsWith('{')) {
       const parsed = safeJsonParse<CachedChapterPayload | null>(raw, null);
-      if (parsed && hasValidChapterTextContent(parsed.content)) {
+      if (
+        parsed &&
+        typeof parsed.content === 'string' &&
+        parsed.content.trim().length > 0 &&
+        !isGeneratedFallbackContent(parsed.content)
+      ) {
         const entryTs = Number(parsed.cachedAt || storedTs || 0);
-        if (entryTs > 0 && Date.now() - entryTs >= CHAPTER_PAGE_CACHE_TTL_MS) {
-          return null;
-        }
         if (expectedUpdatedAt && entryTs > 0 && expectedUpdatedAt > entryTs + 2000) {
           return null;
         }
@@ -3643,287 +3450,196 @@ export async function fetchFullChapterContent(
           ...extractChapterAudioFields(parsed),
         };
       }
-      // Cache cũ bị lỗi hoặc thiếu trường content -> dọn sạch ngay để gọi getDoc mới
-      safeRemoveItem(key);
-      safeRemoveItem(tsKey);
       return null;
     }
 
-    safeRemoveItem(key);
-    safeRemoveItem(tsKey);
     return null;
   };
 
-  if (!options?.bypassCache) {
-    // 0. Kiểm tra cache RAM siêu tốc (TTL 10 phút, 0 Reads)
-    for (const nId of candidateNovelIds) {
-      const numMemKey = chapterNumber !== undefined ? `${nId}::n::${chapterNumber}` : '';
-      const idMemKey = chapterId ? `${nId}::id::${chapterId}` : '';
-      const memHit =
-        (numMemKey ? inMemoryChapterContentCache.get(numMemKey) : undefined) ||
-        (idMemKey ? inMemoryChapterContentCache.get(idMemKey) : undefined);
-      if (memHit) {
-        if (!hasValidChapterTextContent(memHit.content)) {
-          if (numMemKey) inMemoryChapterContentCache.delete(numMemKey);
-          if (idMemKey) inMemoryChapterContentCache.delete(idMemKey);
-          continue;
-        }
-        if (
-          Date.now() - memHit.cachedAt < CHAPTER_PAGE_CACHE_TTL_MS &&
-          (!expectedUpdatedAt || expectedUpdatedAt <= memHit.cachedAt + 2000)
-        ) {
-          return {
-            content: memHit.content,
-            wordCount: memHit.wordCount,
-            ...extractChapterAudioFields(memHit),
-          };
-        }
-      }
-    }
+  // 0. Kiểm tra cache RAM siêu tốc (TTL 10 phút, 0 Reads)
+  const memHit =
+    (chapterNumber !== undefined
+      ? inMemoryChapterContentCache.get(`${novelId}::n::${chapterNumber}`)
+      : undefined) ||
+    (chapterId ? inMemoryChapterContentCache.get(`${novelId}::id::${chapterId}`) : undefined);
+  if (
+    memHit &&
+    memHit.content &&
+    Date.now() - memHit.cachedAt < CHAPTER_PAGE_CACHE_TTL_MS &&
+    (!expectedUpdatedAt || expectedUpdatedAt <= memHit.cachedAt + 2000)
+  ) {
+    return {
+      content: memHit.content,
+      wordCount: memHit.wordCount,
+      ...extractChapterAudioFields(memHit),
+    };
+  }
 
-    // 1. Kiểm tra cache localStorage _v4 (tốn 0 Reads khi tải lại / đọc lại / lùi-tới chương)
-    for (const nId of candidateNovelIds) {
-      if (chapterNumber !== undefined) {
-        const cachedByNum = readChapterCacheKey(
-          makeChapterCacheKey(nId, chapterNumber),
-          makeChapterCacheTsKey(nId, chapterNumber)
-        );
-        if (cachedByNum && hasValidChapterTextContent(cachedByNum.content)) {
-          inMemoryChapterContentCache.set(`${primaryNovelId}::n::${chapterNumber}`, {
-            ...cachedByNum,
-            cachedAt: Date.now(),
-          });
-          return cachedByNum;
-        }
-      }
-      if (chapterId) {
-        const cachedById = readChapterCacheKey(
-          makeChapterCacheKey(nId, chapterId),
-          makeChapterCacheTsKey(nId, chapterId)
-        );
-        if (cachedById && hasValidChapterTextContent(cachedById.content)) {
-          inMemoryChapterContentCache.set(`${primaryNovelId}::id::${chapterId}`, {
-            ...cachedById,
-            cachedAt: Date.now(),
-          });
-          return cachedById;
-        }
-      }
+  // 1. Kiểm tra cache localStorage _v4 (tốn 0 Reads khi tải lại / đọc lại / lùi-tới chương)
+  if (chapterNumber !== undefined) {
+    const cachedByNum = readChapterCacheKey(
+      makeChapterCacheKey(novelId, chapterNumber),
+      makeChapterCacheTsKey(novelId, chapterNumber)
+    );
+    if (cachedByNum) {
+      inMemoryChapterContentCache.set(`${novelId}::n::${chapterNumber}`, {
+        ...cachedByNum,
+        cachedAt: Date.now(),
+      });
+      return cachedByNum;
+    }
+  }
+  if (chapterId) {
+    const cachedById = readChapterCacheKey(
+      makeChapterCacheKey(novelId, chapterId),
+      makeChapterCacheTsKey(novelId, chapterId)
+    );
+    if (cachedById) {
+      inMemoryChapterContentCache.set(`${novelId}::id::${chapterId}`, {
+        ...cachedById,
+        cachedAt: Date.now(),
+      });
+      return cachedById;
     }
   }
 
-  const maxRetries = Math.min(2, Math.max(0, options?.maxRetries ?? 2));
-  const retryDelayMs = Math.max(250, options?.retryDelayMs ?? 1000);
-
-  const attemptFetchFromFirestore = async (): Promise<{
-    result: {
-      content: string;
-      wordCount?: number;
-      audioUrl?: string;
-      audioUrlMale?: string;
-      audioUrlFemale?: string;
-      mp3Url?: string;
-      maleAudioUrl?: string;
-      audio?: string;
-      femaleAudioUrl?: string;
-      mp3Female?: string;
-    } | null;
-    audioOnlyFallback: ReturnType<typeof extractChapterAudioFields> | null;
-    lastError: unknown;
-  }> => {
-    let audioOnlyFallback: ReturnType<typeof extractChapterAudioFields> | null = null;
-    let lastError: unknown = null;
-
-    for (const targetNovelId of candidateNovelIds) {
-      // 2. Ưu tiên đọc ĐÚNG 1 document theo chapterId thực tế hoặc pattern đã nhớ của truyện
-      const candidateEntries: Array<{
-        id: string;
-        pattern: 'exact' | 'num' | 'c-num' | 'c-novel-num' | 'novel-cnum';
-      }> = [];
-      const pushCandidate = (
-        id: string | undefined,
-        pattern: 'exact' | 'num' | 'c-num' | 'c-novel-num' | 'novel-cnum'
-      ) => {
-        if (!id || !id.trim()) return;
-        if (!candidateEntries.some((x) => x.id === id)) {
-          candidateEntries.push({ id, pattern });
-        }
-      };
-
-      const preferredPattern = novelChapterDocIdPattern.get(targetNovelId);
-      if (preferredPattern === 'num' && chapterNumber !== undefined) {
-        pushCandidate(String(chapterNumber), 'num');
-      } else if (preferredPattern === 'c-num' && chapterNumber !== undefined) {
-        pushCandidate(`c-${chapterNumber}`, 'c-num');
-      } else if (preferredPattern === 'c-novel-num' && chapterNumber !== undefined) {
-        pushCandidate(`c-${targetNovelId}-${chapterNumber}`, 'c-novel-num');
-      } else if (preferredPattern === 'novel-cnum' && chapterNumber !== undefined) {
-        pushCandidate(`${targetNovelId}-c${chapterNumber}`, 'novel-cnum');
-      }
-
-      if (chapterId) {
-        pushCandidate(chapterId, 'exact');
-      }
-      if (chapterNumber !== undefined) {
-        pushCandidate(String(chapterNumber), 'num');
-        pushCandidate(`c-${chapterNumber}`, 'c-num');
-        pushCandidate(`c-${targetNovelId}-${chapterNumber}`, 'c-novel-num');
-        pushCandidate(`${targetNovelId}-c${chapterNumber}`, 'novel-cnum');
-      }
-
-      for (const entry of candidateEntries) {
-        try {
-          const snap = await getDoc(doc(db, 'novels', targetNovelId, 'chapters', entry.id));
-          if (snap.exists()) {
-            const data = snap.data() || {};
-            const audioFields = extractChapterAudioFields(data);
-            if (hasValidChapterTextContent(data.content)) {
-              novelChapterDocIdPattern.set(targetNovelId, entry.pattern);
-              const result = {
-                content: data.content,
-                wordCount: data.wordCount || data.content.split(/\s+/).filter(Boolean)?.length || 0,
-                ...audioFields,
-              };
-              saveChapterCache(result);
-              return { result, audioOnlyFallback: null, lastError: null };
-            } else if (
-              !audioOnlyFallback &&
-              (getChapterAudioUrl(data as Chapter, 'male') ||
-                getChapterAudioUrl(data as Chapter, 'female'))
-            ) {
-              audioOnlyFallback = audioFields;
-            }
-          }
-        } catch (err) {
-          lastError = err;
-        }
-      }
-
-      // 3. Fallback query subcollection 'novels/{targetNovelId}/chapters' theo number với limit(1)
-      if (chapterNumber !== undefined) {
-        try {
-          const chaptersCol = collection(db, 'novels', targetNovelId, 'chapters');
-          const snapNum = await getDocs(
-            query(chaptersCol, where('number', '==', Number(chapterNumber)), limit(1))
-          );
-          if (!snapNum.empty) {
-            const data = snapNum.docs[0].data() || {};
-            const audioFields = extractChapterAudioFields(data);
-            if (hasValidChapterTextContent(data.content)) {
-              const result = {
-                content: data.content,
-                wordCount: data.wordCount || data.content.split(/\s+/).filter(Boolean)?.length || 0,
-                ...audioFields,
-              };
-              saveChapterCache(result);
-              return { result, audioOnlyFallback: null, lastError: null };
-            } else if (
-              !audioOnlyFallback &&
-              (getChapterAudioUrl(data as Chapter, 'male') ||
-                getChapterAudioUrl(data as Chapter, 'female'))
-            ) {
-              audioOnlyFallback = audioFields;
-            }
-          }
-        } catch (err) {
-          lastError = err;
-        }
-      }
-
-      // 4. Fallback đọc từ root document 'novels/{targetNovelId}'
-      try {
-        const novelSnap = await getDoc(doc(db, 'novels', targetNovelId));
-        if (novelSnap.exists()) {
-          const nData = novelSnap.data() || {};
-          if (Array.isArray(nData.chapters)) {
-            const matched = nData.chapters.find(
-              (c: any) =>
-                (chapterId && c?.id === chapterId) ||
-                (chapterNumber !== undefined && Number(c?.number) === Number(chapterNumber))
-            );
-            if (matched && hasValidChapterTextContent(matched.content)) {
-              const text = String(matched.content);
-              const result = {
-                content: text,
-                wordCount: matched.wordCount || text.split(/\s+/).filter(Boolean)?.length || 0,
-                ...extractChapterAudioFields(matched),
-              };
-              saveChapterCache(result);
-              return { result, audioOnlyFallback: null, lastError: null };
-            } else if (
-              matched &&
-              !audioOnlyFallback &&
-              (getChapterAudioUrl(matched as Chapter, 'male') ||
-                getChapterAudioUrl(matched as Chapter, 'female'))
-            ) {
-              audioOnlyFallback = extractChapterAudioFields(matched);
-            }
-          }
-        }
-      } catch (err) {
-        lastError = err;
-      }
-
-      try {
-        const subSnap = await getDoc(doc(db, 'novel_submissions', targetNovelId));
-        if (subSnap.exists()) {
-          const sData = subSnap.data() || {};
-          if (Array.isArray(sData.chapters)) {
-            const matched = sData.chapters.find(
-              (c: any) =>
-                (chapterId && c?.id === chapterId) ||
-                (chapterNumber !== undefined && Number(c?.number) === Number(chapterNumber))
-            );
-            if (matched && hasValidChapterTextContent(matched.content)) {
-              const text = String(matched.content);
-              const result = {
-                content: text,
-                wordCount: matched.wordCount || text.split(/\s+/).filter(Boolean)?.length || 0,
-                ...extractChapterAudioFields(matched),
-              };
-              saveChapterCache(result);
-              return { result, audioOnlyFallback: null, lastError: null };
-            }
-          }
-        }
-      } catch (err) {
-        lastError = err;
-      }
+  // 2. Ưu tiên đọc ĐÚNG 1 document theo chapterId thực tế hoặc pattern đã nhớ của truyện (tối đa 1 getDoc trong 99% trường hợp)
+  const candidateEntries: Array<{ id: string; pattern: 'exact' | 'num' | 'c-num' | 'c-novel-num' | 'novel-cnum' }> = [];
+  const pushCandidate = (
+    id: string | undefined,
+    pattern: 'exact' | 'num' | 'c-num' | 'c-novel-num' | 'novel-cnum'
+  ) => {
+    if (!id || !id.trim()) return;
+    if (!candidateEntries.some((x) => x.id === id)) {
+      candidateEntries.push({ id, pattern });
     }
-
-    return { result: null, audioOnlyFallback, lastError };
   };
 
-  let lastAudioOnlyFallback: ReturnType<typeof extractChapterAudioFields> | null = null;
-  let finalNetworkError: unknown = null;
-
-  for (let attempt = 0; attempt <= maxRetries; attempt++) {
-    const { result, audioOnlyFallback, lastError } = await attemptFetchFromFirestore();
-    if (result && hasValidChapterTextContent(result.content)) {
-      return result;
-    }
-    if (audioOnlyFallback && !lastAudioOnlyFallback) {
-      lastAudioOnlyFallback = audioOnlyFallback;
-    }
-    finalNetworkError = lastError;
-
-    // Chỉ thử lại khi thực sự có lỗi mạng/Firestore (tối đa 2 lần, delay 1 giây giữa mỗi lần)
-    if (!lastError || attempt >= maxRetries) {
-      break;
-    }
-    await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
+  const preferredPattern = novelChapterDocIdPattern.get(novelId);
+  if (preferredPattern === 'num' && chapterNumber !== undefined) {
+    pushCandidate(String(chapterNumber), 'num');
+  } else if (preferredPattern === 'c-num' && chapterNumber !== undefined) {
+    pushCandidate(`c-${chapterNumber}`, 'c-num');
+  } else if (preferredPattern === 'c-novel-num' && chapterNumber !== undefined) {
+    pushCandidate(`c-${novelId}-${chapterNumber}`, 'c-novel-num');
+  } else if (preferredPattern === 'novel-cnum' && chapterNumber !== undefined) {
+    pushCandidate(`${novelId}-c${chapterNumber}`, 'novel-cnum');
   }
 
-  // Không bao giờ cache audioOnlyFallback thiếu content hay kết quả lỗi
-  if (lastAudioOnlyFallback) {
-    return { content: '', wordCount: 0, ...lastAudioOnlyFallback };
+  // Luôn ưu tiên chapterId thật đã biết từ mục lục ngay đầu tiên!
+  if (chapterId) {
+    pushCandidate(chapterId, 'exact');
+  }
+  if (chapterNumber !== undefined) {
+    pushCandidate(String(chapterNumber), 'num');
+    pushCandidate(`c-${chapterNumber}`, 'c-num');
+    pushCandidate(`c-${novelId}-${chapterNumber}`, 'c-novel-num');
+    pushCandidate(`${novelId}-c${chapterNumber}`, 'novel-cnum');
   }
 
-  if (finalNetworkError) {
-    throw finalNetworkError;
+  let audioOnlyFallback: ReturnType<typeof extractChapterAudioFields> | null = null;
+
+  for (const entry of candidateEntries) {
+    try {
+      const snap = await getDoc(doc(db, 'novels', novelId, 'chapters', entry.id));
+      if (snap.exists()) {
+        const data = snap.data();
+        const audioFields = extractChapterAudioFields(data);
+        if (data.content && (data.content.trim()?.length || 0) > 0) {
+          novelChapterDocIdPattern.set(novelId, entry.pattern);
+          const result = {
+            content: data.content,
+            wordCount: data.wordCount || data.content.split(/\s+/).filter(Boolean)?.length || 0,
+            ...audioFields,
+          };
+          saveChapterCache(result);
+          return result;
+        } else if (!audioOnlyFallback && (getChapterAudioUrl(data as Chapter, 'male') || getChapterAudioUrl(data as Chapter, 'female'))) {
+          audioOnlyFallback = audioFields;
+        }
+      }
+    } catch {}
   }
 
-  return null;
+  // 3. Fallback query subcollection 'novels/{novelId}/chapters' theo number với limit(1)
+  try {
+    if (chapterNumber !== undefined) {
+      const chaptersCol = collection(db, 'novels', novelId, 'chapters');
+      const snapNum = await getDocs(query(chaptersCol, where('number', '==', Number(chapterNumber)), limit(1)));
+      if (!snapNum.empty) {
+        const data = snapNum.docs[0].data();
+        const audioFields = extractChapterAudioFields(data);
+        if (data.content && (data.content.trim()?.length || 0) > 0) {
+          const result = {
+            content: data.content,
+            wordCount: data.wordCount || data.content.split(/\s+/).filter(Boolean)?.length || 0,
+            ...audioFields,
+          };
+          saveChapterCache(result);
+          return result;
+        } else if (!audioOnlyFallback && (getChapterAudioUrl(data as Chapter, 'male') || getChapterAudioUrl(data as Chapter, 'female'))) {
+          audioOnlyFallback = audioFields;
+        }
+      }
+    }
+  } catch {}
+
+  // 4. Fallback đọc từ root document 'novels/{novelId}'
+  try {
+    const novelSnap = await getDoc(doc(db, 'novels', novelId));
+    if (novelSnap.exists()) {
+      const nData = novelSnap.data();
+      if (Array.isArray(nData.chapters)) {
+        const matched = nData.chapters.find(
+          (c: any) =>
+            (chapterId && c?.id === chapterId) ||
+            (chapterNumber !== undefined && Number(c?.number) === Number(chapterNumber))
+        );
+        if (matched?.content && (String(matched.content).trim()?.length || 0) > 0) {
+          const text = String(matched.content);
+          const result = {
+            content: text,
+            wordCount: matched.wordCount || text.split(/\s+/).filter(Boolean)?.length || 0,
+            ...extractChapterAudioFields(matched),
+          };
+          saveChapterCache(result);
+          return result;
+        } else if (matched && !audioOnlyFallback && (getChapterAudioUrl(matched as Chapter, 'male') || getChapterAudioUrl(matched as Chapter, 'female'))) {
+          audioOnlyFallback = extractChapterAudioFields(matched);
+        }
+      }
+    }
+  } catch {}
+
+  try {
+    const subSnap = await getDoc(doc(db, 'novel_submissions', novelId));
+    if (subSnap.exists()) {
+      const sData = subSnap.data();
+      if (Array.isArray(sData.chapters)) {
+        const matched = sData.chapters.find(
+          (c: any) =>
+            (chapterId && c?.id === chapterId) ||
+            (chapterNumber !== undefined && Number(c?.number) === Number(chapterNumber))
+        );
+        if (matched?.content && (String(matched.content).trim()?.length || 0) > 0) {
+          const text = String(matched.content);
+          const result = {
+            content: text,
+            wordCount: matched.wordCount || text.split(/\s+/).filter(Boolean)?.length || 0,
+            ...extractChapterAudioFields(matched),
+          };
+          saveChapterCache(result);
+          return result;
+        }
+      }
+    }
+  } catch {}
+
+  if (audioOnlyFallback) {
+    return { content: '', wordCount: 0, ...audioOnlyFallback };
+  }
+
+  return { content: '', wordCount: 0 };
 }
 
 function normalizeNovelDocMetadata(docSnap: { id: string; data: () => any }): Novel {
@@ -6903,14 +6619,10 @@ export async function approveTopUpTransactionInFirestore(
 
       // Tính toán dữ liệu trong bộ nhớ (Chưa gọi bất kỳ lệnh ghi nào)
       let nextXu = reqData.xuAmount;
-      let receiverUid = targetUserId;
-      let receiverEmail = String(reqData.userEmail || '').trim().toLowerCase();
 
       if (userSnap.exists()) {
         const uData = userSnap.data() as Record<string, any>;
         nextXu = extractXuBalances(uData).xuBalance + reqData.xuAmount;
-        receiverUid = String(uData.uid || targetUserId).trim();
-        if (uData.email) receiverEmail = String(uData.email).trim().toLowerCase();
       }
 
       const processedAtMs = Date.now();
@@ -6918,10 +6630,9 @@ export async function approveTopUpTransactionInFirestore(
       // Chuẩn bị document thông báo nạp thành công (Chỉ tạo tham chiếu, chưa ghi)
       const notifCol = collection(db, 'notifications');
       const notifDocRef = doc(notifCol);
-      const notifItem: UserNotification & { userId: string; targetDocId: string; topUpRequestId: string } = {
+      const notifItem: UserNotification & { userId: string; topUpRequestId: string } = {
         id: notifDocRef.id,
-        userId: receiverUid,
-        targetDocId: targetUserId,
+        userId: targetUserId,
         title: `Bạn đã nạp ${formatXu(reqData.xuAmount)} Xu thành công`,
         message: `Yêu cầu nạp ${reqData.amountVnd.toLocaleString('vi-VN')}đ (+${formatXu(reqData.xuAmount)} Xu) với mã GD "${reqData.transferCode}" đã được Admin phê duyệt thành công! Số dư ví hiện tại là ${formatXu(nextXu)} Xu.`,
         type: 'topup',
@@ -6972,8 +6683,6 @@ export async function approveTopUpTransactionInFirestore(
       return {
         nextXu,
         userId: targetUserId,
-        receiverUid,
-        receiverEmail,
         xuAmount: reqData.xuAmount,
         amountVnd: reqData.amountVnd,
         transferCode: reqData.transferCode,
@@ -6981,8 +6690,6 @@ export async function approveTopUpTransactionInFirestore(
         processedBy: resolvedAdminEmail,
       };
     });
-
-    await syncAlternateUnreadNotifCount(result.userId, result.receiverUid, 1, result.receiverEmail);
 
     // LƯU Ý AN TOÀN: Chạy trong try/catch riêng SAU KHI cộng xu cho user thành công,
     // tuyệt đối không để lỗi ghi stats/finance (nếu có) làm ảnh hưởng hay hủy bỏ việc cộng xu của khách.
@@ -7005,15 +6712,7 @@ export async function approveTopUpTransactionInFirestore(
       );
     }
 
-    return {
-      nextXu: result.nextXu,
-      userId: result.userId,
-      xuAmount: result.xuAmount,
-      amountVnd: result.amountVnd,
-      transferCode: result.transferCode,
-      processedAt: result.processedAt,
-      processedBy: result.processedBy,
-    };
+    return result;
   } catch (error) {
     console.error('Lỗi approveTopUpTransactionInFirestore:', error);
     handleFirestoreError(error, OperationType.WRITE, path);
@@ -7079,16 +6778,12 @@ export async function rejectTopUpTransactionInFirestore(
       let userSnap: any = null;
       let existingNotifications: UserNotification[] = [];
 
-      let receiverUid = targetUserId || '';
-      let receiverEmail = String(reqData.userEmail || '').trim().toLowerCase();
       if (targetUserId) {
         userRef = doc(db, 'users', targetUserId);
         userSnap = await transaction.get(userRef); // <-- ĐỌC TẠI ĐÂY, TRƯỚC MỌI LỆNH UPDATE/SET!
         if (userSnap.exists()) {
-          const uData = userSnap.data() as Record<string, any>;
+          const uData = userSnap.data() as UserProfile;
           existingNotifications = Array.isArray(uData?.notifications) ? uData.notifications : [];
-          receiverUid = String(uData?.uid || targetUserId).trim();
-          if (uData?.email) receiverEmail = String(uData.email).trim().toLowerCase();
         }
       }
 
@@ -7102,10 +6797,9 @@ export async function rejectTopUpTransactionInFirestore(
         ? `Lý do: ${reason.trim()}`
         : 'Vui lòng kiểm tra lại thông tin chuyển khoản ngân hàng, mã giao dịch hoặc liên hệ Ban Quản Trị Đạo Tâm để được hỗ trợ.';
 
-      const notifItem: UserNotification & { userId: string; targetDocId: string; topUpRequestId: string } = {
+      const notifItem: UserNotification & { userId: string; topUpRequestId: string } = {
         id: notifDocRef.id,
-        userId: receiverUid || '',
-        targetDocId: targetUserId || '',
+        userId: targetUserId || '',
         title: `Lệnh nạp ${formatXu(reqData.xuAmount)} Xu đã bị từ chối`,
         message: `Lệnh nạp ${reqData.amountVnd.toLocaleString('vi-VN')}đ (+${formatXu(reqData.xuAmount)} Xu) với mã GD "${reqData.transferCode}" đã bị từ chối. ${customReason}`,
         type: 'topup',
@@ -7141,27 +6835,12 @@ export async function rejectTopUpTransactionInFirestore(
 
       return {
         userId: targetUserId || '',
-        receiverUid,
-        receiverEmail,
         transferCode: reqData.transferCode,
         amountVnd: reqData.amountVnd,
         xuAmount: reqData.xuAmount,
         processedAt: processedAtMs,
         processedBy: resolvedAdminEmail,
         rejectReason: finalReason,
-      };
-    }).then(async (res) => {
-      if (res.userId) {
-        await syncAlternateUnreadNotifCount(res.userId, res.receiverUid, 1, res.receiverEmail);
-      }
-      return {
-        userId: res.userId,
-        transferCode: res.transferCode,
-        amountVnd: res.amountVnd,
-        xuAmount: res.xuAmount,
-        processedAt: res.processedAt,
-        processedBy: res.processedBy,
-        rejectReason: res.rejectReason,
       };
     });
   } catch (error) {
@@ -7433,7 +7112,6 @@ export async function upgradeAuthorAndSendNotification(
   }
 
   let resolvedReceiverUid = userId && userId !== 'guest' ? userId : '';
-  const updatedDocIds = new Set<string>();
 
   // Áp dụng nâng cấp quyền tác giả và thêm thông báo cho tất cả user docs tìm được
   for (const [id, userDocRef] of targetDocRefs.entries()) {
@@ -7467,7 +7145,6 @@ export async function upgradeAuthorAndSendNotification(
       }
 
       await setDoc(userDocRef, updatePayload, { merge: true });
-      updatedDocIds.add(id);
     } catch (err) {
       console.error(`Lỗi cập nhật user doc ${id}:`, err);
     }
@@ -7483,11 +7160,6 @@ export async function upgradeAuthorAndSendNotification(
       });
     } catch (err) {
       console.error('Lỗi ghi notification duyệt truyện:', err);
-    }
-    if (!updatedDocIds.has(resolvedReceiverUid)) {
-      await updateDoc(doc(db, 'users', resolvedReceiverUid), {
-        unreadNotifCount: increment(1),
-      }).catch(() => {});
     }
   }
 
@@ -7548,7 +7220,6 @@ export async function rejectNovelSubmissionAndNotify(
     const existingData = userSnap && userSnap.exists() ? userSnap.data() : {};
     const existingNotifs = Array.isArray(existingData?.notifications) ? existingData.notifications : [];
     const receiverUid = String(existingData?.uid || (userId && userId !== 'guest' ? userId : '') || targetUserDocRef.id).trim();
-    const receiverEmail = String(existingData?.email || userEmail || '').trim().toLowerCase();
     await setDoc(targetUserDocRef, {
       notifications: [notifPayload, ...existingNotifs],
       unreadNotifCount: increment(1),
@@ -7560,12 +7231,13 @@ export async function rejectNovelSubmissionAndNotify(
           ...notifPayload,
           id: notifDocRef.id,
           userId: receiverUid,
-          targetDocId: targetUserDocRef.id,
         });
       } catch (err) {
         console.error('Lỗi ghi notification từ chối bản thảo:', err);
       }
-      await syncAlternateUnreadNotifCount(targetUserDocRef.id, receiverUid, 1, receiverEmail);
+      if (receiverUid !== targetUserDocRef.id) {
+        await updateDoc(doc(db, 'users', receiverUid), { unreadNotifCount: increment(1) }).catch(() => {});
+      }
     }
   }
 
@@ -7660,52 +7332,11 @@ export async function updateCreatorApplicationStatusInFirestore(
   const path = `creator_applications/${applicationId}`;
   try {
     const appRef = doc(db, 'creator_applications', applicationId);
-    const appSnap = await getDoc(appRef).catch(() => null);
-    const appData = (appSnap?.exists() ? appSnap.data() : {}) as Record<string, any>;
-    const now = Date.now();
-    await updateDoc(appRef, cleanUndefinedFields({
+    await updateDoc(appRef, {
       status,
-      approvedAt: status === 'approved' ? now : undefined,
-      reviewedAt: now,
+      approvedAt: status === 'approved' ? Date.now() : undefined,
       rejectionReason: rejectionReason || '',
-    }));
-
-    const targetUid = String(appData?.userId || '').trim();
-    const targetEmail = String(appData?.userEmail || appData?.email || '').trim().toLowerCase();
-    if (targetUid && targetUid !== 'guest') {
-      const userRef = doc(db, 'users', targetUid);
-      const userSnap = await getDoc(userRef).catch(() => null);
-      const uData = (userSnap?.exists() ? userSnap.data() : {}) as Record<string, any>;
-      const receiverUid = String(uData?.uid || targetUid).trim();
-      const notifDocRef = doc(collection(db, 'notifications'));
-      const notifItem: UserNotification = {
-        id: notifDocRef.id,
-        userId: receiverUid,
-        title:
-          status === 'approved'
-            ? '🎉 Đơn đăng ký Tác giả / Editor đã được phê duyệt'
-            : 'Thông báo xét duyệt đơn đăng ký Tác giả / Editor',
-        message:
-          status === 'approved'
-            ? 'Chúc mừng bạn đã được Admin phê duyệt trở thành Tác giả / Editor chính thức trên Đạo Tâm!'
-            : `Đơn đăng ký Tác giả / Editor của bạn đã bị từ chối.${rejectionReason ? ` Lý do: ${rejectionReason}` : ''}`,
-        type: 'system',
-        createdAt: now,
-        isRead: false,
-      };
-      await setDoc(notifDocRef, {
-        ...notifItem,
-        userId: receiverUid,
-        targetDocId: targetUid,
-      }).catch(() => {});
-      if (userSnap?.exists()) {
-        await updateDoc(userRef, {
-          notifications: arrayUnion(notifItem),
-          unreadNotifCount: increment(1),
-        }).catch(() => {});
-      }
-      await syncAlternateUnreadNotifCount(targetUid, receiverUid, 1, targetEmail || uData?.email);
-    }
+    });
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
@@ -7924,7 +7555,6 @@ export async function notifyAdminsOfWithdrawalRequest(req: WithdrawalRequest): P
             if (adminUid) {
               const notifDocRef = doc(collection(db, 'notifications'));
               await setDoc(notifDocRef, { ...adminNotif, id: notifDocRef.id, userId: adminUid }).catch(() => {});
-              await syncAlternateUnreadNotifCount(d.id, adminUid, 1);
             }
           }
         }
@@ -8000,7 +7630,6 @@ export async function approveWithdrawalAndNotifyAuthor(
 
     let notified = false;
     let resolvedAuthorUid = req.authorId && req.authorId !== 'guest' ? req.authorId : '';
-    const updatedAuthorDocIds = new Set<string>();
     for (const uId of candidateIds) {
       try {
         const uRef = doc(db, 'users', uId);
@@ -8013,7 +7642,6 @@ export async function approveWithdrawalAndNotifyAuthor(
             notifications: [notifPayload, ...currentNotifs.filter((n: any) => n.id !== notifPayload.id)],
             unreadNotifCount: increment(1),
           }, { merge: true });
-          updatedAuthorDocIds.add(uId);
           notified = true;
           break;
         }
@@ -8035,7 +7663,6 @@ export async function approveWithdrawalAndNotifyAuthor(
               notifications: [notifPayload, ...currentNotifs.filter((n: any) => n.id !== notifPayload.id)],
               unreadNotifCount: increment(1),
             }, { merge: true });
-            updatedAuthorDocIds.add(d.id);
             notified = true;
           }
         }
@@ -8059,7 +7686,6 @@ export async function approveWithdrawalAndNotifyAuthor(
           notifications: [notifPayload],
           unreadNotifCount: 1,
         }, { merge: true });
-        updatedAuthorDocIds.add(fallbackId);
       } catch (e) {
         console.warn('Lỗi fallback setDoc author:', e);
       }
@@ -8075,20 +7701,6 @@ export async function approveWithdrawalAndNotifyAuthor(
         });
       } catch (err) {
         console.error('Lỗi ghi notification duyệt rút xu:', err);
-      }
-      if (!updatedAuthorDocIds.has(resolvedAuthorUid)) {
-        await updateDoc(doc(db, 'users', resolvedAuthorUid), {
-          unreadNotifCount: increment(1),
-        }).catch(() => {});
-        updatedAuthorDocIds.add(resolvedAuthorUid);
-      }
-      const legacyAuthorEmailDoc = req.authorEmail
-        ? `usr-${req.authorEmail.toLowerCase().trim().replace(/[^a-zA-Z0-9]/g, '_')}`
-        : '';
-      if (legacyAuthorEmailDoc && !updatedAuthorDocIds.has(legacyAuthorEmailDoc)) {
-        await updateDoc(doc(db, 'users', legacyAuthorEmailDoc), {
-          unreadNotifCount: increment(1),
-        }).catch(() => {});
       }
     }
 
@@ -8375,11 +7987,7 @@ export async function creditUserXuAndNotify(
         unreadNotifCount: increment(1),
       });
 
-      return {
-        nextXu,
-        receiverUid: String(currentData.uid || userId).trim(),
-        receiverEmail: String(currentData.email || '').trim().toLowerCase(),
-      };
+      return { nextXu, receiverUid: String(currentData.uid || userId).trim() };
     });
 
     try {
@@ -8388,12 +7996,10 @@ export async function creditUserXuAndNotify(
         ...newNotification,
         id: notifDocRef.id,
         userId: resultXu.receiverUid || userId,
-        targetDocId: userId,
       });
     } catch (err) {
       console.error('Lỗi ghi notification creditUserXuAndNotify:', err);
     }
-    await syncAlternateUnreadNotifCount(userId, resultXu.receiverUid, 1, resultXu.receiverEmail);
 
     return resultXu.nextXu;
   } catch (error) {
@@ -8561,7 +8167,6 @@ export async function notifyFollowersOfNewNovel(
             unreadNotifCount: increment(1),
           }).catch((fallbackErr) => console.error('Lỗi fallback gửi thông báo follower:', fallbackErr));
         });
-        await syncAlternateUnreadNotifCount(d.id, readerUid, 1);
 
         notifiedCount++;
       }
@@ -8737,18 +8342,16 @@ export async function processDonationInFirestore(params: {
     }
 
     let creatorAuthUid = targetCreatorUid;
-    const donorAuthUid = String(donorData.uid || auth.currentUser?.uid || donorRef.id).trim();
     if (isSelfDonation) {
       transaction.update(donorRef, {
         authorEarnedXu: increment(amountXu),
         notifications: arrayUnion(donorNotif, creatorNotif),
-        unreadNotifCount: increment(2),
+        unreadNotifCount: increment(1),
       });
     } else {
       transaction.update(donorRef, {
         xuBalance: increment(-amountXu),
         notifications: arrayUnion(donorNotif),
-        unreadNotifCount: increment(1),
       });
 
       if (creatorSnap.exists()) {
@@ -8784,7 +8387,6 @@ export async function processDonationInFirestore(params: {
       donorNextXu: isSelfDonation ? currentDonorXu : donorNextXu,
       creatorNextXu,
       donorEmailResolved: donorEmail || donorData.email || '',
-      donorAuthUid,
       creatorAuthUid,
     };
   });
@@ -8792,23 +8394,6 @@ export async function processDonationInFirestore(params: {
   const donorNextXu = txResult.donorNextXu;
   const creatorNextXu = txResult.creatorNextXu;
   const donorSnap = { exists: () => true, data: () => ({ email: txResult.donorEmailResolved }) };
-
-  // Ghi thông báo trừ xu tặng quà vào collection 'notifications' cho người gửi
-  if (txResult.donorAuthUid) {
-    try {
-      const donorNotifDocRef = doc(collection(db, 'notifications'));
-      await setDoc(donorNotifDocRef, {
-        ...donorNotif,
-        id: donorNotifDocRef.id,
-        userId: txResult.donorAuthUid,
-        targetDocId: donorRef.id,
-        novelId: novelId || '',
-      });
-      await syncAlternateUnreadNotifCount(donorRef.id, txResult.donorAuthUid, isSelfDonation ? 2 : 1);
-    } catch (donorNotifErr) {
-      console.error('Lỗi ghi notification trừ xu donate vào collection notifications:', donorNotifErr);
-    }
-  }
 
   // Ghi thông báo nhận donate vào collection 'notifications' cho người nhận
   if (txResult.creatorAuthUid) {
@@ -8818,11 +8403,12 @@ export async function processDonationInFirestore(params: {
         ...creatorNotif,
         id: notifDocRef.id,
         userId: txResult.creatorAuthUid,
-        targetDocId: creatorDocRef.id,
         novelId: novelId || '',
       });
-      if (!isSelfDonation) {
-        await syncAlternateUnreadNotifCount(creatorDocRef.id, txResult.creatorAuthUid, 1);
+      if (txResult.creatorAuthUid !== creatorDocRef.id && !isSelfDonation) {
+        await updateDoc(doc(db, 'users', txResult.creatorAuthUid), {
+          unreadNotifCount: increment(1),
+        }).catch(() => {});
       }
     } catch (notifErr) {
       console.error('Lỗi ghi notification donate vào collection notifications:', notifErr);
@@ -8931,8 +8517,6 @@ export async function creditAuthorRoyaltyAndNotify(params: {
   authorIdOrName: string;
   uploaderUid?: string;
   authorEmail?: string;
-  editorName?: string;
-  uploaderName?: string;
   novelId?: string;
   novelTitle: string;
   type: 'chapter' | 'full_book';
@@ -8941,20 +8525,13 @@ export async function creditAuthorRoyaltyAndNotify(params: {
   earnedXu: number;
   buyerName: string;
   buyerEmail?: string;
-  buyerUid?: string;
-  buyerAuthUid?: string;
 }): Promise<{ authorNextXu: number; notif: UserNotification; recipientUid?: string } | null> {
   const currentUser = auth.currentUser;
-  if (!currentUser) {
-    console.error('Lỗi cộng Xu/chuông cho người đăng:', new Error('Chưa có phiên đăng nhập Firebase Auth hiện tại.'));
-    return null;
-  }
+  if (!currentUser) return null;
   const {
     authorIdOrName,
     uploaderUid,
     authorEmail,
-    editorName,
-    uploaderName,
     novelId,
     novelTitle,
     type,
@@ -8963,57 +8540,25 @@ export async function creditAuthorRoyaltyAndNotify(params: {
     earnedXu,
     buyerName,
     buyerEmail,
-    buyerUid,
-    buyerAuthUid,
   } = params;
 
   try {
-    const isPlausibleUid = (val?: string | null): boolean => {
-      const clean = String(val || '').trim();
-      if (!clean || clean.includes(' ')) return false;
-      const lower = clean.toLowerCase();
-      if (
-        lower === 'guest' ||
-        lower === 'creator' ||
-        lower === 'author' ||
-        lower.startsWith('creator-') ||
-        lower.startsWith('author-')
-      ) {
-        return false;
-      }
-      return true;
-    };
+    let resolvedUploaderUid = String(uploaderUid || '').trim();
+    if (
+      !resolvedUploaderUid &&
+      authorIdOrName &&
+      !authorIdOrName.startsWith('creator-') &&
+      !authorIdOrName.startsWith('author-') &&
+      authorIdOrName !== 'creator' &&
+      authorIdOrName !== 'guest'
+    ) {
+      resolvedUploaderUid = authorIdOrName.trim();
+    }
 
-    const candidateUids: string[] = [];
-    const addCandidateUid = (val?: string | null) => {
-      const clean = String(val || '').trim();
-      if (isPlausibleUid(clean) && !candidateUids.includes(clean)) {
-        candidateUids.push(clean);
-      }
-    };
+    let resolvedAuthorEmail = String(authorEmail || '').trim().toLowerCase();
 
-    addCandidateUid(uploaderUid);
-
-    let rawAuthorEmail = String(authorEmail || '').trim();
-    let resolvedAuthorEmail = rawAuthorEmail.toLowerCase();
-    const candidateNames: string[] = [];
-    const addCandidateName = (val?: string | null) => {
-      const clean = String(val || '')
-        .replace(/^author-/i, '')
-        .replace(/^creator-/i, '')
-        .trim();
-      if (clean && clean.toLowerCase() !== 'creator' && clean.toLowerCase() !== 'guest' && !candidateNames.includes(clean)) {
-        candidateNames.push(clean);
-      }
-    };
-
-    addCandidateName(uploaderName);
-    addCandidateName(editorName);
-
-    let fetchedNovelDoc = false;
-    const loadOwnerFieldsFromNovelDoc = async () => {
-      if (!novelId || fetchedNovelDoc) return;
-      fetchedNovelDoc = true;
+    // Fallback: nếu thiếu UID người đăng truyện thì đọc trực tiếp từ document truyện trên Firestore
+    if (!resolvedUploaderUid && novelId) {
       try {
         let novelSnap = await getDoc(doc(db, 'novels', novelId));
         if (!novelSnap.exists()) {
@@ -9021,256 +8566,82 @@ export async function creditAuthorRoyaltyAndNotify(params: {
         }
         if (novelSnap.exists()) {
           const nd = novelSnap.data() as Record<string, any>;
-          addCandidateUid(nd.authorId);
-          addCandidateUid(nd.uploaderId);
-          addCandidateUid(nd.userId);
-          addCandidateUid(nd.createdBy);
-          addCandidateUid(nd.creatorId);
-          addCandidateUid(nd.submittedBy?.userId);
-
+          resolvedUploaderUid = String(
+            nd.uploaderId ||
+              nd.authorId ||
+              nd.userId ||
+              nd.createdBy ||
+              nd.creatorId ||
+              nd.submittedBy?.userId ||
+              ''
+          ).trim();
           if (!resolvedAuthorEmail) {
-            rawAuthorEmail = String(
-              nd.authorEmail ||
-                nd.uploaderEmail ||
-                nd.creatorEmail ||
-                nd.submittedBy?.userEmail ||
-                nd.email ||
-                ''
-            ).trim();
-            resolvedAuthorEmail = rawAuthorEmail.toLowerCase();
+            resolvedAuthorEmail = String(
+              nd.uploaderEmail || nd.authorEmail || nd.submittedBy?.userEmail || ''
+            )
+              .trim()
+              .toLowerCase();
           }
-
-          addCandidateName(nd.uploaderName);
-          addCandidateName(nd.creatorName);
-          addCandidateName(nd.submittedBy?.userName);
-          addCandidateName(nd.posterName);
-          addCandidateName(nd.teamName);
-          addCandidateName(nd.editor);
-          addCandidateName(nd.translator);
-          addCandidateName(nd.author);
         }
       } catch (novelLookupErr) {
-        console.error('Lỗi cộng Xu/chuông cho người đăng (tra cứu document truyện):', novelLookupErr);
-      }
-    };
-
-    // Luôn kiểm tra trực tiếp document truyện trên Firestore nếu thiếu UID hoặc Email người đăng
-    if (novelId && (candidateUids.length === 0 || !resolvedAuthorEmail)) {
-      await loadOwnerFieldsFromNovelDoc();
-    }
-
-    addCandidateName(authorIdOrName);
-
-    // Tìm toàn bộ document users khớp với người đăng truyện (theo UID doc ID, trường uid, email, usr-email, và cuối cùng là displayName)
-    const matchedDocsMap = new Map<string, { ref: any; id: string; data: UserProfile & { uid?: string } }>();
-    const addMatchedDoc = (ref: any, id: string, data: any) => {
-      if (!id || !data) return;
-      if (!matchedDocsMap.has(id)) {
-        matchedDocsMap.set(id, { ref, id, data: data as UserProfile & { uid?: string } });
-      }
-    };
-
-    const queryUsersByUids = async (uids: string[]) => {
-      for (const uidCandidate of uids) {
-        const directSnap = await getDoc(doc(db, 'users', uidCandidate)).catch((err) => {
-          console.error('Lỗi cộng Xu/chuông cho người đăng (getDoc users theo UID):', err);
-          return null;
-        });
-        if (directSnap?.exists()) {
-          addMatchedDoc(directSnap.ref, directSnap.id, directSnap.data());
-        }
-        const uidQuerySnap = await getDocs(
-          query(collection(db, 'users'), where('uid', '==', uidCandidate))
-        ).catch((err) => {
-          console.error('Lỗi cộng Xu/chuông cho người đăng (query users theo field uid):', err);
-          return null;
-        });
-        if (uidQuerySnap && !uidQuerySnap.empty) {
-          for (const d of uidQuerySnap.docs) {
-            addMatchedDoc(d.ref, d.id, d.data());
-          }
-        }
-      }
-    };
-
-    const queriedUids = new Set<string>(candidateUids);
-    await queryUsersByUids(candidateUids);
-
-    // Nếu UID truyền từ state chưa khớp doc nào trên Firestore -> bắt buộc đọc lại document truyện gốc trên Firestore
-    if (matchedDocsMap.size === 0 && novelId && !fetchedNovelDoc) {
-      await loadOwnerFieldsFromNovelDoc();
-      const newUids = candidateUids.filter((u) => !queriedUids.has(u));
-      if (newUids.length > 0) {
-        await queryUsersByUids(newUids);
+        console.error('Lỗi tra cứu UID người đăng từ document truyện:', novelLookupErr);
       }
     }
 
-    // Nếu đã tìm thấy doc theo UID và có email -> bổ sung email để quét đủ các mirror doc cùng tài khoản
-    if (!resolvedAuthorEmail && matchedDocsMap.size > 0) {
-      for (const item of matchedDocsMap.values()) {
-        const em = String(item.data?.email || '').trim();
-        if (em) {
-          rawAuthorEmail = em;
-          resolvedAuthorEmail = em.toLowerCase();
-          break;
+    let authorDocRef: any = null;
+    let authorData: (UserProfile & { uid?: string }) | null = null;
+
+    if (resolvedUploaderUid) {
+      const snap = await getDoc(doc(db, 'users', resolvedUploaderUid));
+      if (snap.exists()) {
+        authorDocRef = snap.ref;
+        authorData = snap.data() as UserProfile & { uid?: string };
+      } else {
+        const qByUid = query(collection(db, 'users'), where('uid', '==', resolvedUploaderUid));
+        const uidSnap = await getDocs(qByUid);
+        if (!uidSnap.empty) {
+          authorDocRef = uidSnap.docs[0].ref;
+          authorData = uidSnap.docs[0].data() as UserProfile & { uid?: string };
         }
       }
     }
 
-    if (resolvedAuthorEmail) {
-      const emailVariants = Array.from(
-        new Set([resolvedAuthorEmail, rawAuthorEmail].filter(Boolean))
-      );
-      for (const emailVal of emailVariants) {
-        const emailSnap = await getDocs(
-          query(collection(db, 'users'), where('email', '==', emailVal))
-        ).catch((err) => {
-          console.error('Lỗi cộng Xu/chuông cho người đăng (query users theo email):', err);
-          return null;
-        });
-        if (emailSnap && !emailSnap.empty) {
-          for (const d of emailSnap.docs) {
-            addMatchedDoc(d.ref, d.id, d.data());
-          }
-        }
-      }
-      const legacyId = `usr-${resolvedAuthorEmail.replace(/[^a-zA-Z0-9]/g, '_')}`;
-      if (!matchedDocsMap.has(legacyId)) {
-        const legacySnap = await getDoc(doc(db, 'users', legacyId)).catch(() => null);
-        if (legacySnap?.exists()) {
-          addMatchedDoc(legacySnap.ref, legacySnap.id, legacySnap.data());
-        }
-      }
-      // Fallback case-insensitive cho email nếu Firestore lưu chữ hoa/thường lẫn lộn
-      if (matchedDocsMap.size === 0) {
-        const allUsersForEmail = await getDocs(collection(db, 'users')).catch((err) => {
-          console.error('Lỗi cộng Xu/chuông cho người đăng (quét email không phân biệt hoa thường):', err);
-          return null;
-        });
-        if (allUsersForEmail) {
-          for (const d of allUsersForEmail.docs) {
-            const u = d.data() as UserProfile & { uid?: string };
-            const uEmail = String(u.email || '').trim().toLowerCase();
-            if (uEmail && uEmail === resolvedAuthorEmail) {
-              addMatchedDoc(d.ref, d.id, u);
-            }
-          }
-        }
+    if (!authorDocRef && resolvedAuthorEmail) {
+      const q = query(collection(db, 'users'), where('email', '==', resolvedAuthorEmail));
+      const snap = await getDocs(q);
+      if (!snap.empty) {
+        authorDocRef = snap.docs[0].ref;
+        authorData = snap.docs[0].data() as UserProfile & { uid?: string };
       }
     }
 
-    // Fallback cuối: chỉ tra cứu theo displayName nếu chưa tìm thấy doc nào bằng UID hoặc Email
-    if (matchedDocsMap.size === 0 && candidateNames.length > 0) {
-      for (const nameCandidate of candidateNames) {
-        const exactSnap = await getDocs(
-          query(collection(db, 'users'), where('displayName', '==', nameCandidate))
-        ).catch(() => null);
-        if (exactSnap && !exactSnap.empty) {
-          for (const d of exactSnap.docs) {
-            addMatchedDoc(d.ref, d.id, d.data());
-          }
-          break;
-        }
-      }
-
-      if (matchedDocsMap.size === 0) {
-        const lowerTargets = new Set(candidateNames.map((n) => n.toLowerCase()));
-        const allUsers = await getDocs(collection(db, 'users')).catch((err) => {
-          console.error('Lỗi cộng Xu/chuông cho người đăng (quét users theo tên hiển thị):', err);
-          return null;
-        });
-        if (allUsers) {
+    if (!authorDocRef && authorIdOrName && authorIdOrName !== 'creator' && authorIdOrName !== 'guest') {
+      const cleanName = authorIdOrName.replace(/^author-/, '').replace(/^creator-/, '').trim();
+      if (cleanName) {
+        const q = query(collection(db, 'users'), where('displayName', '==', cleanName));
+        const snap = await getDocs(q);
+        if (!snap.empty) {
+          authorDocRef = snap.docs[0].ref;
+          authorData = snap.docs[0].data() as UserProfile & { uid?: string };
+        } else {
+          const allUsers = await getDocs(collection(db, 'users'));
           for (const d of allUsers.docs) {
             const u = d.data() as UserProfile & { uid?: string };
-            const dn = String(u.displayName || '').trim().toLowerCase();
-            if (dn && lowerTargets.has(dn)) {
-              addMatchedDoc(d.ref, d.id, u);
+            if (u.displayName?.trim().toLowerCase() === cleanName.toLowerCase()) {
+              authorDocRef = d.ref;
+              authorData = u;
+              break;
             }
           }
         }
       }
     }
 
-    const matchedDocs = Array.from(matchedDocsMap.values());
-    // Chọn đúng doc chính mà AuthContext (pickPrimaryUserDoc) đang lắng nghe realtime onSnapshot
-    matchedDocs.sort((a, b) => {
-      const da = (a.data || {}) as Record<string, any>;
-      const dbData = (b.data || {}) as Record<string, any>;
-
-      const aMerged = da.mergedInto ? 1 : 0;
-      const bMerged = dbData.mergedInto ? 1 : 0;
-      if (aMerged !== bMerged) return aMerged - bMerged;
-
-      const aLocked = Boolean(da.isLocked === true || da.isBanned === true || da.status === 'banned' || da.status === 'Bị khóa');
-      const bLocked = Boolean(dbData.isLocked === true || dbData.isBanned === true || dbData.status === 'banned' || dbData.status === 'Bị khóa');
-      if (aLocked !== bLocked) return aLocked ? 1 : -1;
-
-      const aTx = getLatestTransactionTimestamp(da);
-      const bTx = getLatestTransactionTimestamp(dbData);
-      if (aTx !== bTx) return bTx - aTx;
-
-      const aIsFirebaseUid = !a.id.startsWith('usr-') && !a.id.startsWith('g-');
-      const bIsFirebaseUid = !b.id.startsWith('usr-') && !b.id.startsWith('g-');
-      if (aIsFirebaseUid !== bIsFirebaseUid) return aIsFirebaseUid ? -1 : 1;
-
-      const aLast = parseNumericValue(da.lastLogin) || parseNumericValue(da.updatedAt) || 0;
-      const bLast = parseNumericValue(dbData.lastLogin) || parseNumericValue(dbData.updatedAt) || 0;
-      if (aLast !== bLast) return bLast - aLast;
-
-      const aBal = extractXuBalances(da).authorEarnedXu + extractXuBalances(da).xuBalance;
-      const bBal = extractXuBalances(dbData).authorEarnedXu + extractXuBalances(dbData).xuBalance;
-      return bBal - aBal;
-    });
-
-    const primaryDoc = matchedDocs[0] || null;
-    const authorDocRef = primaryDoc?.ref || null;
-    const authorData = primaryDoc?.data || null;
-
-    const authorAuthUid =
-      String(authorData?.uid || '').trim() ||
-      (primaryDoc?.id && !primaryDoc.id.startsWith('usr-') ? primaryDoc.id : '') ||
-      candidateUids.find((u) => !u.startsWith('usr-')) ||
-      '';
-
     const recipientUid =
-      authorAuthUid ||
-      String(primaryDoc?.id || '').trim() ||
-      candidateUids[0] ||
-      '';
-
-    if (!recipientUid) {
-      console.error('Lỗi cộng Xu/chuông cho người đăng:', {
-        reason: 'Không tìm thấy authorUid hợp lệ trong collection users',
-        novelId,
-        novelTitle,
-        uploaderUid,
-        authorEmail: resolvedAuthorEmail || authorEmail,
-        authorIdOrName,
-      });
-      return null;
-    }
-
-    // Kiểm tra chống tự thông báo (nếu người mua chính là người đăng truyện -> bỏ qua cộng Xu & thông báo bên tác giả)
-    const buyerIdSet = new Set(
-      [buyerUid, buyerAuthUid, currentUser.uid]
-        .map((v) => String(v || '').trim())
-        .filter(Boolean)
-    );
-    const authorIdSet = new Set(
-      [
-        recipientUid,
-        authorAuthUid,
-        primaryDoc?.id,
-        ...matchedDocs.map((d) => d.id),
-        ...matchedDocs.map((d) => String(d.data?.uid || '').trim()),
-      ]
-        .map((v) => String(v || '').trim())
-        .filter(Boolean)
-    );
-    const isSelfPurchase = Array.from(authorIdSet).some((id) => buyerIdSet.has(id));
-    if (isSelfPurchase) {
-      return null;
-    }
+      String(authorData?.uid || '').trim() ||
+      resolvedUploaderUid ||
+      (authorDocRef?.id && !String(authorDocRef.id).startsWith('usr-') ? String(authorDocRef.id) : '') ||
+      String(authorDocRef?.id || '').trim();
 
     const notifDocRef = doc(collection(db, 'notifications'));
     const now = Date.now();
@@ -9283,127 +8654,109 @@ export async function creditAuthorRoyaltyAndNotify(params: {
 
     const notif: UserNotification = {
       id: notifDocRef.id,
-      userId: recipientUid,
+      userId: recipientUid || undefined,
       title: 'Có độc giả vừa mua truyện của bạn',
-      message: `Độc giả ${buyerDisplay} vừa mua ${itemLabel} truyện "${novelTitle}". Bạn nhận được +${formatXu(displayEarned)} Xu nhuận bút.`,
+      message: `Độc giả ${buyerDisplay} vừa mua ${itemLabel} truyện "${novelTitle}". Bạn nhận được +${displayEarned} Xu nhuận bút.`,
       novelId: novelId || '',
       type: 'purchase',
       isRead: false,
       createdAt: now,
     };
 
-    // 1. BẮT BUỘC ghi 1 document mới vào collection 'notifications' với userId = authorUid
-    try {
-      await setDoc(notifDocRef, {
-        id: notifDocRef.id,
-        userId: recipientUid,
-        targetDocId: primaryDoc?.id || recipientUid,
-        title: notif.title,
-        message: notif.message,
-        novelId: novelId || '',
-        type: 'purchase',
-        isRead: false,
-        createdAt: now,
-      });
-    } catch (notifErr) {
-      console.error('Lỗi cộng Xu/chuông cho người đăng:', notifErr);
-    }
-
-    // 2. Xác định chính xác Document ID thật trong collection 'users' trước khi updateDoc
-    const updatedDocIds = new Set<string>();
-    const authorEmailFinal = String(authorData?.email || resolvedAuthorEmail || '').trim().toLowerCase();
-    let realAuthorDocId = String(authorDocRef?.id || '').trim();
-
-    if (!realAuthorDocId && isPlausibleUid(recipientUid)) {
-      const directCheck = await getDoc(doc(db, 'users', recipientUid)).catch((err) => {
-        console.error('LOI_CONG_XU_TAC_GIA:', err);
-        return null;
-      });
-      if (directCheck?.exists()) {
-        realAuthorDocId = directCheck.id;
-      } else {
-        const byUidSnap = await getDocs(
-          query(collection(db, 'users'), where('uid', '==', recipientUid))
-        ).catch((err) => {
-          console.error('LOI_CONG_XU_TAC_GIA:', err);
-          return null;
-        });
-        if (byUidSnap && !byUidSnap.empty) {
-          realAuthorDocId = byUidSnap.docs[0].id;
-        }
-      }
-    }
-
-    if (!realAuthorDocId && authorEmailFinal) {
-      const emailVariants = Array.from(new Set([authorEmailFinal, rawAuthorEmail].filter(Boolean)));
-      for (const emailVal of emailVariants) {
-        const byEmailSnap = await getDocs(
-          query(collection(db, 'users'), where('email', '==', emailVal))
-        ).catch((err) => {
-          console.error('LOI_CONG_XU_TAC_GIA:', err);
-          return null;
-        });
-        if (byEmailSnap && !byEmailSnap.empty) {
-          realAuthorDocId = byEmailSnap.docs[0].id;
-          break;
-        }
-      }
-    }
-
-    // 3. CHỈ ghi đúng 3 trường xuBalance, authorEarnedXu, unreadNotifCount để khớp 100% với firestore.rules
-    if (realAuthorDocId) {
-      const currentEarned = authorData
-        ? extractXuBalances(authorData as Record<string, any>).authorEarnedXu
-        : 0;
-      const nextEarned = parseFloat((currentEarned + Math.max(0, earnedXu)).toFixed(2));
-      const safeEarnedXu = Math.max(0, Number(earnedXu) || 0);
-
+    // 1. BẮT BUỘC ghi 1 document mới vào collection 'notifications' đúng chuẩn schema
+    if (recipientUid) {
       try {
-        await updateDoc(doc(db, 'users', realAuthorDocId), {
-          xuBalance: increment(safeEarnedXu),
-          authorEarnedXu: increment(safeEarnedXu),
-          unreadNotifCount: increment(1),
+        await setDoc(notifDocRef, {
+          id: notifDocRef.id,
+          userId: recipientUid,
+          title: notif.title,
+          message: notif.message,
+          novelId: novelId || '',
+          type: 'purchase',
+          isRead: false,
+          createdAt: now,
         });
-        updatedDocIds.add(realAuthorDocId);
-      } catch (err) {
-        console.error('LOI_CONG_XU_TAC_GIA:', err);
+      } catch (notifErr) {
+        console.error('Lỗi ghi document thông báo vào collection notifications:', notifErr);
       }
-
-      // Đồng bộ chỉ trường unreadNotifCount (+1) cho các mirror doc khác của cùng tác giả (KHÔNG cộng đúp Xu)
-      for (const extraDoc of matchedDocs) {
-        if (updatedDocIds.has(extraDoc.id)) continue;
-        try {
-          await updateDoc(doc(db, 'users', extraDoc.id), {
-            unreadNotifCount: increment(1),
-          });
-          updatedDocIds.add(extraDoc.id);
-        } catch (mirrorErr: any) {
-          if (mirrorErr?.code !== 'not-found') {
-            console.error('LOI_CONG_XU_TAC_GIA:', mirrorErr);
-          }
-        }
-      }
-
-      if (authorAuthUid && !updatedDocIds.has(authorAuthUid)) {
-        await syncAlternateUnreadNotifCount(realAuthorDocId, authorAuthUid, 1, authorEmailFinal);
-      } else if (authorEmailFinal) {
-        const legacyEmailDocId = `usr-${authorEmailFinal.replace(/[^a-zA-Z0-9]/g, '_')}`;
-        if (!updatedDocIds.has(legacyEmailDocId)) {
-          await syncAlternateUnreadNotifCount(realAuthorDocId, null, 1, authorEmailFinal);
-        }
-      }
-
-      return { authorNextXu: nextEarned, notif, recipientUid };
     } else {
-      console.error(
-        'LOI_CONG_XU_TAC_GIA:',
-        new Error(`Không tìm thấy document users thật cho tác giả (recipientUid=${recipientUid}, email=${authorEmailFinal})`)
-      );
+      console.error('Không xác định được UID người đăng truyện để ghi thông báo mua truyện:', {
+        novelId,
+        novelTitle,
+        authorIdOrName,
+        uploaderUid,
+      });
+    }
+
+    // 2. Cộng nhuận bút, tăng unreadNotifCount (+1) và đồng bộ thông báo vào hồ sơ tác giả
+    if (authorDocRef && authorData) {
+      const currentEarned = extractXuBalances(authorData as Record<string, any>).authorEarnedXu;
+      const nextEarned = currentEarned + Math.max(0, earnedXu);
+      try {
+        const authorUpdate: Record<string, any> = {
+          notifications: arrayUnion(notif),
+          unreadNotifCount: increment(1),
+        };
+        if (earnedXu > 0) {
+          authorUpdate.authorEarnedXu = increment(earnedXu);
+        }
+        await updateDoc(authorDocRef, authorUpdate);
+        if (recipientUid && authorDocRef.id !== recipientUid) {
+          await updateDoc(doc(db, 'users', recipientUid), {
+            unreadNotifCount: increment(1),
+          }).catch(() => {});
+        }
+      } catch (authorUpdateErr) {
+        console.error('Lỗi cập nhật nhuận bút và mảng notifications trên user doc tác giả:', authorUpdateErr);
+      }
+      return { authorNextXu: nextEarned, notif, recipientUid };
+    } else if (recipientUid) {
+      const cleanName = authorIdOrName.replace(/^author-/, '').replace(/^creator-/, '').trim();
+      const targetUserRef = doc(db, 'users', recipientUid);
+      try {
+        return await runTransaction(db, async (transaction) => {
+          const checkSnap = await transaction.get(targetUserRef);
+          if (checkSnap.exists()) {
+            const existingData = checkSnap.data() as Record<string, any>;
+            const currentEarned = extractXuBalances(existingData).authorEarnedXu;
+            const nextEarned = currentEarned + Math.max(0, earnedXu);
+            const txUpdate: Record<string, any> = {
+              notifications: arrayUnion(notif),
+              unreadNotifCount: increment(1),
+            };
+            if (earnedXu > 0) {
+              txUpdate.authorEarnedXu = increment(earnedXu);
+            }
+            transaction.update(targetUserRef, txUpdate);
+            return { authorNextXu: nextEarned, notif, recipientUid };
+          }
+          transaction.set(
+            targetUserRef,
+            {
+              id: recipientUid,
+              uid: recipientUid,
+              displayName: cleanName || 'Tác giả',
+              email: resolvedAuthorEmail || '',
+              role: 'author',
+              xuBalance: 0,
+              authorEarnedXu: Math.max(0, earnedXu),
+              purchasedChapters: [],
+              notifications: [notif],
+              unreadNotifCount: 1,
+              createdAt: now,
+            },
+            { merge: true }
+          );
+          return { authorNextXu: Math.max(0, earnedXu), notif, recipientUid };
+        });
+      } catch (txErr) {
+        console.error('Lỗi cập nhật nhuận bút fallback trên users doc:', txErr);
+      }
     }
 
     return { authorNextXu: Math.max(0, earnedXu), notif, recipientUid };
   } catch (err) {
-    console.error('LOI_CONG_XU_TAC_GIA:', err);
+    console.error('Lỗi creditAuthorRoyaltyAndNotify:', err);
   }
   return null;
 }

@@ -80,7 +80,6 @@ import { WithdrawModal } from './components/WithdrawModal';
 import { BatchUploadChaptersPage } from './components/BatchUploadChaptersPage';
 import { PublishChapterPage } from './components/PublishChapterPage';
 import { PWAInstallPrompt } from './components/PWAInstallPrompt';
-import { InAppBrowserBanner } from './components/InAppBrowserBanner';
 import { SearchBar } from './components/SearchBar';
 import { ContinueReadingBanner } from './components/ContinueReadingBanner';
 import { EdgeTTSFloatingAudioBar } from './components/EdgeTTSFloatingAudioBar';
@@ -567,7 +566,6 @@ function DaoTamApp() {
           xuBalance: nextBalance,
           authorEarnedXu: nextEarned,
           notifications: newNotifs,
-          unreadNotifCount: Math.max(0, Number(prev.unreadNotifCount ?? 0)) + (isSelf ? 2 : 1),
         };
       });
 
@@ -694,7 +692,6 @@ function DaoTamApp() {
 
   // Lắng nghe biến động số dư Xu Realtime từ đúng 1 User Doc trong AuthContext
   const prevXuBalanceRef = useRef<number | null>(null);
-  const prevAuthorEarnedXuRef = useRef<number | null>(null);
   const prevBalanceUserIdRef = useRef<string | null>(null);
   const [topUpSuccessToast, setTopUpSuccessToast] = useState<{
     text: string;
@@ -703,20 +700,14 @@ function DaoTamApp() {
 
   useEffect(() => {
     if (!activeUser) return;
-    const currentEarned = typeof activeUser.authorEarnedXu === 'number' ? activeUser.authorEarnedXu : 0;
     if (prevBalanceUserIdRef.current !== activeUser.id) {
       prevBalanceUserIdRef.current = activeUser.id;
       prevXuBalanceRef.current = typeof activeUser.xuBalance === 'number' ? activeUser.xuBalance : null;
-      prevAuthorEarnedXuRef.current = currentEarned;
       return;
     }
 
-    const earnedIncreased =
-      prevAuthorEarnedXuRef.current !== null && currentEarned > prevAuthorEarnedXuRef.current;
-
     if (typeof activeUser.xuBalance === 'number') {
       if (
-        !earnedIncreased &&
         prevXuBalanceRef.current !== null &&
         activeUser.xuBalance > prevXuBalanceRef.current &&
         activeUser.id !== 'guest'
@@ -730,8 +721,7 @@ function DaoTamApp() {
       }
       prevXuBalanceRef.current = activeUser.xuBalance;
     }
-    prevAuthorEarnedXuRef.current = currentEarned;
-  }, [activeUser?.xuBalance, activeUser?.authorEarnedXu, activeUser?.id]);
+  }, [activeUser?.xuBalance, activeUser?.id]);
 
   // Kiểm tra 1 lần (getDocs + cache sessionStorage 5 phút) số lượng tin nhắn chưa đọc, không gọi lặp khi reload trang
   useEffect(() => {
@@ -1718,7 +1708,6 @@ function DaoTamApp() {
               },
               ...(u.notifications || []),
             ],
-            unreadNotifCount: Math.max(0, Number(u.unreadNotifCount ?? 0)) + 1,
           };
         });
         await refreshUserData().catch(() => {});
@@ -1983,7 +1972,6 @@ function DaoTamApp() {
               sentNotif,
               ...(prev.notifications || []).filter((n) => n.id !== sentNotif.id),
             ],
-            unreadNotifCount: Math.max(0, Number(prev.unreadNotifCount ?? 0)) + 1,
           };
         });
       }
@@ -2065,7 +2053,6 @@ function DaoTamApp() {
             ...prev,
             authorEarnedXu: (prev.authorEarnedXu || 0) + req.amountXu,
             notifications: [refundNotif, ...(prev.notifications || [])],
-            unreadNotifCount: Math.max(0, Number(prev.unreadNotifCount ?? 0)) + 1,
           };
         });
         refreshUserData().catch(() => {});
@@ -2482,12 +2469,11 @@ function DaoTamApp() {
     const updated = (user.notifications || []).map((n) => ({ ...n, isRead: true }));
     setUser((prev) => (prev ? { ...prev, notifications: updated, unreadNotifCount: 0 } : null));
     const targetUid = auth.currentUser?.uid || user.id;
-    const alternateDocId = user.id !== targetUid ? user.id : undefined;
     try {
       await Promise.all([
         updateUserState(user.id, { notifications: updated, unreadNotifCount: 0 }),
-        markNotificationsCollectionAsRead(targetUid, alternateDocId),
-        resetUserUnreadNotifCount(user.id, auth.currentUser?.uid, user.email),
+        markNotificationsCollectionAsRead(targetUid),
+        resetUserUnreadNotifCount(user.id, auth.currentUser?.uid),
       ]);
     } catch (err) {
       console.error('Lỗi cập nhật đã đọc thông báo lên Firestore:', err);
@@ -2679,7 +2665,6 @@ function DaoTamApp() {
               },
               ...(prev.notifications || []),
             ],
-            unreadNotifCount: Math.max(0, Number(prev.unreadNotifCount ?? 0)) + 1,
           };
           return updated;
         });
@@ -2730,7 +2715,6 @@ function DaoTamApp() {
               },
               ...(prev.notifications || []),
             ],
-            unreadNotifCount: Math.max(0, Number(prev.unreadNotifCount ?? 0)) + 1,
           };
         });
       }
@@ -2974,7 +2958,7 @@ function DaoTamApp() {
     setEditingChapterPool(sorted);
     if (savedChapter) {
       setEditingChapterTarget(savedChapter);
-      if (typeof savedChapter.content === 'string' && savedChapter.content.trim().length > 0) {
+      if (typeof savedChapter.content === 'string') {
         const chapPayload = JSON.stringify({
           content: savedChapter.content,
           wordCount: savedChapter.wordCount || 0,
@@ -4512,7 +4496,6 @@ function DaoTamApp() {
           ? [txResult.purchaseRecord, ...(prev.purchases || [])]
           : (prev.purchases || []),
         notifications: [txResult.notification, ...(prev.notifications || [])],
-        unreadNotifCount: Math.max(0, Number(prev.unreadNotifCount ?? 0)) + 1,
       };
     });
 
@@ -4536,53 +4519,30 @@ function DaoTamApp() {
     const earnedXu = Math.max(0.01, parseFloat((price * royaltyRate).toFixed(2)));
     const rawNovel = novel as any;
     const uploaderUid = String(
-      rawNovel?.authorId ||
-        rawNovel?.uploaderId ||
+      rawNovel?.uploaderId ||
+        rawNovel?.authorId ||
         rawNovel?.userId ||
         rawNovel?.createdBy ||
         rawNovel?.creatorId ||
         novel.submittedBy?.userId ||
         ''
     ).trim();
-    const authorTargetIdOrName = uploaderUid || novel.editor || novel.author || 'creator';
-    const authorTargetEmail = String(
-      rawNovel?.authorEmail ||
-        rawNovel?.uploaderEmail ||
-        rawNovel?.creatorEmail ||
-        novel.submittedBy?.userEmail ||
-        rawNovel?.email ||
-        ''
-    ).trim();
-    const uploaderDisplayName = String(
-      rawNovel?.uploaderName ||
-        rawNovel?.creatorName ||
-        novel.submittedBy?.userName ||
-        rawNovel?.posterName ||
-        rawNovel?.teamName ||
-        ''
-    ).trim();
+    const authorTargetIdOrName = uploaderUid || novel.author || novel.editor || 'creator';
+    const authorTargetEmail = rawNovel?.uploaderEmail || rawNovel?.authorEmail || novel.submittedBy?.userEmail;
 
-    try {
-      await creditAuthorRoyaltyAndNotify({
-        authorIdOrName: authorTargetIdOrName,
-        uploaderUid,
-        authorEmail: authorTargetEmail,
-        editorName: novel.editor,
-        uploaderName: uploaderDisplayName,
-        novelId: novel.id,
-        novelTitle: novel.title,
-        type,
-        chapterNumber: chapter?.number,
-        pricePaid: price,
-        earnedXu,
-        buyerName: targetUser.displayName || targetUser.email || 'Độc giả',
-        buyerEmail: targetUser.email || '',
-        buyerUid: targetUser.id,
-        buyerAuthUid: auth.currentUser?.uid || '',
-      });
-    } catch (err) {
-      console.error('LOI_CONG_XU_TAC_GIA:', err);
-    }
+    creditAuthorRoyaltyAndNotify({
+      authorIdOrName: authorTargetIdOrName,
+      uploaderUid,
+      authorEmail: authorTargetEmail,
+      novelId: novel.id,
+      novelTitle: novel.title,
+      type,
+      chapterNumber: chapter?.number,
+      pricePaid: price,
+      earnedXu,
+      buyerName: targetUser.displayName || targetUser.email || 'Độc giả',
+      buyerEmail: targetUser.email || '',
+    }).catch((err) => console.error('Lỗi ghi nhận nhuận bút và thông báo tác giả:', err));
 
     // Đồng bộ server background
     unlockVipItemOnServer({
@@ -6128,7 +6088,6 @@ function DaoTamApp() {
 
       {/* PWA Mobile Install Prompt & Yellow Alert Banner */}
       <PWAInstallPrompt />
-      <InAppBrowserBanner />
 
       {/* THANH NỔI AUDIO MICROSOFT EDGE TTS (CHUẨN HÌNH 1, HỖ TRỢ NGHE KHI TẮT MÀN HÌNH & MEDIA SESSION LOCKSCREEN) */}
       <EdgeTTSFloatingAudioBar

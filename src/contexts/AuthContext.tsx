@@ -283,10 +283,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const refreshNotifications = useCallback(async (): Promise<UserNotification[]> => {
     const currentUser = auth.currentUser;
     if (!currentUser) return [];
-    const docId = userRef.current?.id && userRef.current.id !== 'guest' ? userRef.current.id : currentUser.uid;
-    const alternateDocId = docId !== currentUser.uid ? docId : undefined;
     try {
-      const freshCollectionNotifs = await fetchUserNotificationsFromCollection(currentUser.uid, alternateDocId);
+      const freshCollectionNotifs = await fetchUserNotificationsFromCollection(currentUser.uid);
       let mergedResult: UserNotification[] = freshCollectionNotifs;
       setUser((prev) => {
         if (!prev || !prev.isLoggedIn) return prev;
@@ -309,7 +307,6 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     if (!currentUser) return [];
     const docId = userRef.current?.id && userRef.current.id !== 'guest' ? userRef.current.id : currentUser.uid;
     const targetUid = currentUser.uid;
-    const alternateDocId = docId !== targetUid ? docId : undefined;
 
     setUser((prev) => {
       if (!prev || !prev.isLoggedIn) return prev;
@@ -319,10 +316,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       };
     });
 
-    resetUserUnreadNotifCount(docId, currentUser.uid, userRef.current?.email || currentUser.email).catch(() => {});
+    resetUserUnreadNotifCount(docId, currentUser.uid).catch(() => {});
 
     try {
-      const freshCollectionNotifs = await fetchUserNotificationsFromCollection(targetUid, alternateDocId);
+      const freshCollectionNotifs = await fetchUserNotificationsFromCollection(targetUid);
       let mergedResult: UserNotification[] = freshCollectionNotifs;
       setUser((prev) => {
         if (!prev || !prev.isLoggedIn) return prev;

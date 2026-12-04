@@ -201,7 +201,7 @@ export const UserInfoModal: React.FC<UserInfoModalProps> = ({
               <div className="flex items-center gap-4 text-xs font-semibold mt-2 text-slate-700 dark:text-slate-300">
                 <span className="flex items-center gap-1 text-blue-600 dark:text-cyan-400">
                   <Coins className="w-3.5 h-3.5" />
-                  {Number(((user.xuBalance || 0) + (user.authorEarnedXu || 0)).toFixed(2))} Xu
+                  {Number(user.xuBalance.toFixed(2))} Xu
                 </span>
                 <span>🌸 {user.flowerBalance || 0} Hoa đề cử</span>
               </div>

@@ -481,7 +481,7 @@ export const AccountModal: React.FC<AccountModalProps> = ({
                     Số Dư Xu
                   </div>
                   <div className="text-xl font-extrabold text-sky-300">
-                    {formatXu((user.xuBalance || 0) + (user.authorEarnedXu || 0))} Xu
+                    {formatXu(user.xuBalance)} Xu
                   </div>
                   <button
                     onClick={() => {
