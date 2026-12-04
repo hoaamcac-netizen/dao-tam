@@ -2959,7 +2959,7 @@ function DaoTamApp() {
     setEditingChapterPool(sorted);
     if (savedChapter) {
       setEditingChapterTarget(savedChapter);
-      if (typeof savedChapter.content === 'string') {
+      if (typeof savedChapter.content === 'string' && savedChapter.content.trim().length > 0) {
         const chapPayload = JSON.stringify({
           content: savedChapter.content,
           wordCount: savedChapter.wordCount || 0,

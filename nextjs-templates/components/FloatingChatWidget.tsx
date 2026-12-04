@@ -5,12 +5,14 @@ import {
   collection, 
   doc, 
   getDoc, 
+  getDocs,
   setDoc, 
   updateDoc, 
   writeBatch,
   query, 
   where, 
   orderBy, 
+  limit,
   onSnapshot 
 } from 'firebase/firestore';
 import { initializeApp, getApps, getApp } from 'firebase/app';
@@ -135,35 +137,72 @@ export default function FloatingChatWidget({
 
   const isLoggedIn = Boolean(currentUser?.isLoggedIn && currentUser?.id && currentUser?.id !== 'guest');
 
-  // Lắng nghe danh sách cuộc trò chuyện
+  // Tải 1 lần bằng getDocs có cache sessionStorage (limit 20, KHÔNG dùng onSnapshot cho danh sách hội thoại)
   useEffect(() => {
     if (!isLoggedIn || !isOpen) return;
 
-    const convCol = collection(db, 'conversations');
-    const q = query(convCol, where('participants', 'array-contains', currentUser.id));
+    const CACHE_KEY = `daotam_next_user_convs_${currentUser.id}`;
+    const CACHE_TTL_MS = 60 * 1000;
 
-    const unsub = onSnapshot(q, (snap) => {
-      const items: any[] = [];
-      (snap?.docs || []).forEach((d) => {
-        const raw = d.data() || {};
-        items.push({
-          id: d.id,
-          ...raw,
-          participants: Array.isArray(raw.participants) ? raw.participants : [],
-          messages: Array.isArray(raw.messages) ? raw.messages : [],
-        });
-      });
-      items.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
-      setConversations(items);
-
-      if (activeConversation) {
-        const found = (items || []).find((c) => c.id === activeConversation.id);
-        if (found) setActiveConversation(found);
+    try {
+      const raw = window.sessionStorage.getItem(CACHE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as { ts?: number; items?: any[] };
+        if (
+          Array.isArray(parsed?.items) &&
+          typeof parsed.ts === 'number' &&
+          Date.now() - parsed.ts < CACHE_TTL_MS
+        ) {
+          setConversations(parsed.items);
+          if (activeConvRef.current) {
+            const found = parsed.items.find((c) => c.id === activeConvRef.current?.id);
+            if (found) setActiveConversation(found);
+          }
+          return;
+        }
       }
-    });
+    } catch {}
 
-    return () => unsub();
-  }, [isLoggedIn, isOpen, currentUser?.id, db, activeConversation?.id]);
+    let isActive = true;
+    const convCol = collection(db, 'conversations');
+    const q = query(convCol, where('participants', 'array-contains', currentUser.id), limit(20));
+
+    getDocs(q)
+      .then((snap) => {
+        if (!isActive) return;
+        const items: any[] = [];
+        (snap?.docs || []).forEach((d) => {
+          const raw = d.data() || {};
+          items.push({
+            id: d.id,
+            ...raw,
+            participants: Array.isArray(raw.participants) ? raw.participants : [],
+            messages: Array.isArray(raw.messages) ? raw.messages : [],
+          });
+        });
+        items.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+        setConversations(items);
+
+        try {
+          window.sessionStorage.setItem(
+            CACHE_KEY,
+            JSON.stringify({ ts: Date.now(), items })
+          );
+        } catch {}
+
+        if (activeConvRef.current) {
+          const found = items.find((c) => c.id === activeConvRef.current?.id);
+          if (found) setActiveConversation(found);
+        }
+      })
+      .catch((err) => {
+        console.warn('[FloatingChatWidget] Lỗi tải danh sách cuộc hội thoại:', err);
+      });
+
+    return () => {
+      isActive = false;
+    };
+  }, [isLoggedIn, isOpen, currentUser?.id, db]);
 
   // Khởi tạo chat trực tiếp với initialTargetUser
   useEffect(() => {
@@ -239,10 +278,12 @@ export default function FloatingChatWidget({
     startChat();
   }, [isOpen, initialTargetUser?.id, isLoggedIn, currentUser?.id, db]);
 
-  // Lắng nghe tin nhắn & Gom nhóm đánh dấu đã đọc (writeBatch + Debounce 300ms + Guard chống lặp)
+  // CHỈ bật onSnapshot tin nhắn khi khung Live Chat thực sự đang mở & không thu nhỏ (giới hạn limit 30)
   useEffect(() => {
-    if (!isOpen || !activeConversation?.id) {
-      setMessages([]);
+    if (!isOpen || isMinimized || !activeConversation?.id) {
+      if (!isOpen || !activeConversation?.id) {
+        setMessages([]);
+      }
       return;
     }
 
@@ -299,13 +340,14 @@ export default function FloatingChatWidget({
     };
 
     const msgsCol = collection(db, 'conversations', convId, 'messages');
-    const q = query(msgsCol, orderBy('createdAt', 'asc'));
+    const q = query(msgsCol, orderBy('createdAt', 'desc'), limit(30));
 
     const unsub = onSnapshot(q, (snap) => {
       const msgs: any[] = [];
       (snap?.docs || []).forEach((d) => msgs.push({ id: d.id, ...(d.data() || {}) }));
-      setMessages(msgs || []);
-      scheduleBatchMarkAsRead(msgs);
+      const chronological = msgs.reverse();
+      setMessages(chronological);
+      scheduleBatchMarkAsRead(chronological);
     });
 
     return () => {
@@ -315,7 +357,7 @@ export default function FloatingChatWidget({
       }
       unsub();
     };
-  }, [isOpen, activeConversation?.id, isLoggedIn, currentUser?.id, currentUser?.email, db]);
+  }, [isOpen, isMinimized, activeConversation?.id, isLoggedIn, currentUser?.id, currentUser?.email, db]);
 
   useEffect(() => {
     if (messagesEndRef.current && !isMinimized) {

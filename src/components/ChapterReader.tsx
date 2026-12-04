@@ -19,6 +19,7 @@ import {
   fetchFullChapterContent,
   fetchSingleChapterMetadata,
   fetchChaptersPageForNovel,
+  clearSingleChapterCache,
 } from '../firebase/services';
 import {
   safeSetItem,
@@ -67,7 +68,8 @@ import {
   AlertTriangle,
   Share2,
   Check,
-  Clock
+  Clock,
+  RefreshCw
 } from 'lucide-react';
 
 /**
@@ -205,42 +207,70 @@ export const ChapterReader: React.FC<ChapterReaderProps> = ({
     hasInitialRealContent ? getCleanChapterContent(chapter.content) : ''
   );
   const [isLoadingFullContent, setIsLoadingFullContent] = useState<boolean>(!hasInitialRealContent);
+  const [contentLoadError, setContentLoadError] = useState<string | null>(null);
+  const [manualRetryTick, setManualRetryTick] = useState<number>(0);
   const [chapterAudioMetaTick, setChapterAudioMetaTick] = useState<number>(0);
 
   const lastFetchedChapterKeyRef = useRef<string>('');
   const lastSyncedAudioKeyRef = useRef<string>('');
+  const visibilityRecoveredKeyRef = useRef<string>('');
+  const novelRef = useRef(novel);
+  const chapterRef = useRef(chapter);
+  novelRef.current = novel;
+  chapterRef.current = chapter;
+
+  const currentChapterKey = `${novel?.id || ''}::${chapter?.id || ''}::${chapter?.number ?? ''}::${isAccessBlocked ? 'blocked' : 'open'}`;
+
+  const handleManualRetryContent = useCallback(() => {
+    const curNovel = novelRef.current;
+    const curChapter = chapterRef.current;
+    if (curNovel?.id && (curChapter?.id || curChapter?.number !== undefined)) {
+      clearSingleChapterCache(curNovel.id, curChapter.id, curChapter.number);
+    }
+    lastFetchedChapterKeyRef.current = '';
+    visibilityRecoveredKeyRef.current = '';
+    setContentLoadError(null);
+    setIsLoadingFullContent(true);
+    setManualRetryTick((prev) => prev + 1);
+  }, []);
 
   useEffect(() => {
+    const curNovel = novelRef.current;
+    const curChapter = chapterRef.current;
+
     if (isAccessBlocked) {
       setFullContent('');
+      setContentLoadError(null);
       setIsLoadingFullContent(false);
       return;
     }
 
-    const fetchKey = `${novel?.id || ''}::${chapter?.id || ''}::${chapter?.number ?? ''}`;
+    const fetchKey = `${curNovel?.id || ''}::${curChapter?.id || ''}::${curChapter?.number ?? ''}`;
+    const isManualRetry = manualRetryTick > 0;
     const ctxActiveChap = audioContextRef.current?.activeChapter;
     const isSameCtxChap = Boolean(
       ctxActiveChap &&
-        audioContextRef.current?.activeNovel?.id === novel?.id &&
-        (ctxActiveChap.id === chapter?.id ||
-          Number(ctxActiveChap.number) === Number(chapter?.number))
+        audioContextRef.current?.activeNovel?.id === curNovel?.id &&
+        (ctxActiveChap.id === curChapter?.id ||
+          Number(ctxActiveChap.number) === Number(curChapter?.number))
     );
     const ctxRealContent =
       isSameCtxChap && ctxActiveChap?.content && ctxActiveChap.content.trim().length > 0
         ? getCleanChapterContent(ctxActiveChap.content)
         : '';
     const propRealContent =
-      chapter?.content && chapter.content.trim().length > 0
-        ? getCleanChapterContent(chapter.content)
+      curChapter?.content && curChapter.content.trim().length > 0
+        ? getCleanChapterContent(curChapter.content)
         : '';
-    const bestImmediateContent = propRealContent || ctxRealContent;
+    const bestImmediateContent = isManualRetry ? '' : propRealContent || ctxRealContent;
 
-    if (lastFetchedChapterKeyRef.current === fetchKey) {
-      if (bestImmediateContent && !fullContent) {
-        setFullContent(bestImmediateContent);
-        if (!chapter.content && ctxRealContent) {
-          chapter.content = ctxRealContent;
+    if (!isManualRetry && lastFetchedChapterKeyRef.current === fetchKey) {
+      if (bestImmediateContent) {
+        setFullContent((prev) => prev || bestImmediateContent);
+        if (!curChapter.content && ctxRealContent) {
+          curChapter.content = ctxRealContent;
         }
+        setContentLoadError(null);
         setIsLoadingFullContent(false);
       }
       return;
@@ -250,23 +280,32 @@ export const ChapterReader: React.FC<ChapterReaderProps> = ({
     const initialIsReal = Boolean(bestImmediateContent);
     if (initialIsReal) {
       setFullContent(bestImmediateContent);
-      if (!chapter.content && ctxRealContent) {
-        chapter.content = ctxRealContent;
+      if (!curChapter.content && ctxRealContent) {
+        curChapter.content = ctxRealContent;
       }
+      setContentLoadError(null);
       setIsLoadingFullContent(false);
     } else {
       setFullContent('');
+      setContentLoadError(null);
       setIsLoadingFullContent(true);
     }
 
     let isCancelled = false;
-    if (novel?.id && (chapter?.id || chapter?.number !== undefined)) {
-      fetchFullChapterContent(novel.id, chapter.id, chapter.number, novel.updatedAt)
+    let didFinish = false;
+
+    if (curNovel?.id && (curChapter?.id || curChapter?.number !== undefined)) {
+      fetchFullChapterContent(curNovel.id, curChapter.id, curChapter.number, curNovel.updatedAt, {
+        bypassCache: isManualRetry,
+        maxRetries: 2,
+        retryDelayMs: 1000,
+      })
         .then((res) => {
+          didFinish = true;
           if (isCancelled) return;
           if (!res) {
             if (!initialIsReal) {
-              lastFetchedChapterKeyRef.current = '';
+              setFullContent('');
             }
             return;
           }
@@ -283,9 +322,9 @@ export const ChapterReader: React.FC<ChapterReaderProps> = ({
           ] as const;
           for (const key of audioKeys) {
             const incoming = typeof res[key] === 'string' ? res[key]!.trim() : '';
-            const existing = typeof chapter[key] === 'string' ? chapter[key]!.trim() : '';
+            const existing = typeof curChapter[key] === 'string' ? curChapter[key]!.trim() : '';
             if (incoming && incoming !== existing) {
-              chapter[key] = incoming;
+              curChapter[key] = incoming;
               foundAudioMeta = true;
             }
           }
@@ -295,72 +334,96 @@ export const ChapterReader: React.FC<ChapterReaderProps> = ({
           const cleanFetched = getCleanChapterContent(res.content);
           if (cleanFetched) {
             setFullContent(cleanFetched);
-            chapter.content = cleanFetched;
+            setContentLoadError(null);
+            curChapter.content = cleanFetched;
             if (res.wordCount) {
-              chapter.wordCount = res.wordCount;
+              curChapter.wordCount = res.wordCount;
             } else {
-              chapter.wordCount = cleanFetched.split(/\s+/).filter(Boolean)?.length || 0;
+              curChapter.wordCount = cleanFetched.split(/\s+/).filter(Boolean)?.length || 0;
             }
           } else if (!initialIsReal) {
             setFullContent('');
-            lastFetchedChapterKeyRef.current = '';
           }
         })
         .catch((err) => {
-          console.warn('Lỗi fetchFullChapterContent:', err);
+          didFinish = true;
+          console.warn('Lỗi fetchFullChapterContent (đã dừng sau tối đa 2 lần thử lại):', err);
           if (!isCancelled && !initialIsReal) {
-            lastFetchedChapterKeyRef.current = '';
+            setContentLoadError(
+              'Không thể tải nội dung chương do lỗi kết nối mạng. Vui lòng nhấn "Thử lại".'
+            );
           }
         })
         .finally(() => {
           if (!isCancelled) setIsLoadingFullContent(false);
         });
     } else {
+      didFinish = true;
       setIsLoadingFullContent(false);
     }
 
     return () => {
       isCancelled = true;
+      if (!didFinish && lastFetchedChapterKeyRef.current === fetchKey) {
+        lastFetchedChapterKeyRef.current = '';
+      }
     };
-  }, [novel?.id, chapter?.id, chapter?.number, chapter?.content, isAccessBlocked]);
+  }, [currentChapterKey, manualRetryTick]);
 
-  // Nếu màn hình bị tắt trong lúc chuyển chương khiến lần fetch nền trước bị rớt -> tự tải lại ngay khi bật màn hình
+  // Nếu màn hình bị tắt trong lúc chuyển chương khiến lần fetch nền trước bị rớt -> tự tải lại tối đa 1 lần khi bật màn hình
   useEffect(() => {
     if (typeof document === 'undefined') return;
     const handleVisibilityRecovery = () => {
       if (document.visibilityState !== 'visible') return;
-      if (isAccessBlocked || !novel?.id || (!chapter?.id && chapter?.number === undefined)) return;
+      const curNovel = novelRef.current;
+      const curChapter = chapterRef.current;
+      if (isAccessBlocked || !curNovel?.id || (!curChapter?.id && curChapter?.number === undefined)) return;
       if (fullContent && fullContent.trim().length > 0) return;
-      if (chapter?.content && chapter.content.trim().length > 0) {
-        setFullContent(getCleanChapterContent(chapter.content));
+      if (curChapter?.content && curChapter.content.trim().length > 0) {
+        setFullContent(getCleanChapterContent(curChapter.content));
+        setContentLoadError(null);
         setIsLoadingFullContent(false);
         return;
       }
       const ctxChap = audioContextRef.current?.activeChapter;
       if (
         ctxChap &&
-        audioContextRef.current?.activeNovel?.id === novel.id &&
-        (ctxChap.id === chapter.id || Number(ctxChap.number) === Number(chapter.number)) &&
+        audioContextRef.current?.activeNovel?.id === curNovel.id &&
+        (ctxChap.id === curChapter.id || Number(ctxChap.number) === Number(curChapter.number)) &&
         ctxChap.content &&
         ctxChap.content.trim().length > 0
       ) {
         const cleanCtx = getCleanChapterContent(ctxChap.content);
-        chapter.content = cleanCtx;
+        curChapter.content = cleanCtx;
         setFullContent(cleanCtx);
+        setContentLoadError(null);
         setIsLoadingFullContent(false);
         return;
       }
+      const recoveryKey = `${curNovel.id}::${curChapter.id || curChapter.number}`;
+      if (visibilityRecoveredKeyRef.current === recoveryKey) return;
+      visibilityRecoveredKeyRef.current = recoveryKey;
+
       setIsLoadingFullContent(true);
-      fetchFullChapterContent(novel.id, chapter.id, chapter.number, novel.updatedAt)
+      setContentLoadError(null);
+      fetchFullChapterContent(curNovel.id, curChapter.id, curChapter.number, curNovel.updatedAt, {
+        maxRetries: 2,
+        retryDelayMs: 1000,
+      })
         .then((res) => {
           const cleanFetched = getCleanChapterContent(res?.content);
           if (cleanFetched) {
-            chapter.content = cleanFetched;
-            if (res?.wordCount) chapter.wordCount = res.wordCount;
+            curChapter.content = cleanFetched;
+            if (res?.wordCount) curChapter.wordCount = res.wordCount;
             setFullContent(cleanFetched);
+            setContentLoadError(null);
           }
         })
-        .catch(() => {})
+        .catch(() => {
+          setContentLoadError(
+            'Không thể tải nội dung chương do lỗi kết nối mạng. Vui lòng nhấn "Thử lại".'
+          );
+        })
         .finally(() => {
           setIsLoadingFullContent(false);
         });
@@ -369,7 +432,7 @@ export const ChapterReader: React.FC<ChapterReaderProps> = ({
     return () => {
       document.removeEventListener('visibilitychange', handleVisibilityRecovery);
     };
-  }, [novel?.id, novel?.updatedAt, chapter?.id, chapter?.number, fullContent, isAccessBlocked]);
+  }, [currentChapterKey, fullContent, isAccessBlocked]);
 
   useEffect(() => {
     const handleAudioCacheRefresh = (e: Event) => {
@@ -1930,8 +1993,20 @@ export const ChapterReader: React.FC<ChapterReaderProps> = ({
             ) : (
               <div className="py-16 text-center text-slate-500 dark:text-slate-400 bg-slate-50/50 dark:bg-slate-900/30 rounded-2xl border border-dashed border-slate-200 dark:border-slate-800 p-8 my-4">
                 <BookOpen className="w-10 h-10 text-slate-300 dark:text-slate-600 mx-auto mb-3" />
-                <p className="font-bold text-slate-700 dark:text-slate-300 text-sm">Chương này chưa có nội dung văn bản</p>
-                <p className="text-xs text-slate-500 mt-1">Nội dung đang được tác giả / người đăng cập nhật. Quý độc giả vui lòng quay lại sau.</p>
+                <p className="font-bold text-slate-700 dark:text-slate-300 text-sm">
+                  {contentLoadError ? 'Không thể tải nội dung chương' : 'Chương này chưa có nội dung văn bản'}
+                </p>
+                <p className="text-xs text-slate-500 mt-1 max-w-md mx-auto">
+                  {contentLoadError || 'Nội dung có thể chưa được tải về đầy đủ hoặc đang được tác giả cập nhật.'}
+                </p>
+                <button
+                  type="button"
+                  onClick={handleManualRetryContent}
+                  className="mt-4 inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold shadow-sm transition-colors cursor-pointer"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  Thử lại
+                </button>
               </div>
             )
           ) : (

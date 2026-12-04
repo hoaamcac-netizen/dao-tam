@@ -3167,6 +3167,7 @@ export async function fetchSingleChapterMetadata(
   const normalizeSingleDoc = (docId: string, data: Record<string, any>): Chapter => {
     const pubAt = getChapterPublishAt(data);
     const num = Number(data.number || chapterNumber || 0);
+    const rawContent = typeof data.content === 'string' ? data.content : '';
     const normalized: Chapter = {
       ...(data as Chapter),
       ...extractChapterAudioFields(data),
@@ -3174,7 +3175,7 @@ export async function fetchSingleChapterMetadata(
       number: num,
       title: String(data.title || `Chương ${num}`),
       slug: String(data.slug || `chuong-${num}`),
-      content: typeof data.content === 'string' ? data.content : '',
+      content: rawContent,
       wordCount: Number(data.wordCount || 0),
       publishedDate: String(data.publishedDate || ''),
       isVip: Boolean(data.isVip),
@@ -3194,6 +3195,21 @@ export async function fetchSingleChapterMetadata(
         chapter: normalized,
         cachedAt: cacheTs,
       });
+    }
+    if (rawContent.trim().length > 0 && !isGeneratedFallbackContent(rawContent)) {
+      const contentRecord = {
+        content: rawContent,
+        wordCount:
+          normalized.wordCount || rawContent.split(/\s+/).filter(Boolean)?.length || 0,
+        ...extractChapterAudioFields(data),
+        cachedAt: cacheTs,
+      };
+      if (docId) {
+        inMemoryChapterContentCache.set(`${primaryId}::id::${docId}`, contentRecord);
+      }
+      if (num > 0) {
+        inMemoryChapterContentCache.set(`${primaryId}::n::${num}`, contentRecord);
+      }
     }
     return normalized;
   };
@@ -3357,15 +3373,55 @@ export function repairTruncatedChapter(
 // Ghi nhớ quy tắc đặt ID document chương cho từng bộ truyện để lần đọc sau chỉ tốn ĐÚNG 1 lượt getDoc
 const novelChapterDocIdPattern = new Map<string, 'exact' | 'num' | 'c-num' | 'c-novel-num' | 'novel-cnum'>();
 
+export function clearSingleChapterCache(
+  novelId: string,
+  chapterId?: string,
+  chapterNumber?: number
+): void {
+  if (!novelId) return;
+  const candidateNovelIds = Array.from(
+    new Set([novelId.trim(), normalizeStoryId(novelId)].filter(Boolean))
+  );
+  for (const nId of candidateNovelIds) {
+    if (chapterNumber !== undefined) {
+      inMemoryChapterContentCache.delete(`${nId}::n::${chapterNumber}`);
+      singleChapterMemoryCache.delete(`${nId}::n::${chapterNumber}`);
+      safeRemoveItem(makeChapterCacheKey(nId, chapterNumber));
+      safeRemoveItem(makeChapterCacheTsKey(nId, chapterNumber));
+    }
+    if (chapterId) {
+      inMemoryChapterContentCache.delete(`${nId}::id::${chapterId}`);
+      singleChapterMemoryCache.delete(`${nId}::id::${chapterId}`);
+      safeRemoveItem(makeChapterCacheKey(nId, chapterId));
+      safeRemoveItem(makeChapterCacheTsKey(nId, chapterId));
+    }
+  }
+}
+
+function hasValidChapterTextContent(content: unknown): content is string {
+  return (
+    typeof content === 'string' &&
+    content.trim().length > 0 &&
+    !isGeneratedFallbackContent(content)
+  );
+}
+
 /**
- * Tải nội dung đầy đủ của ĐÚNG 1 chương truyện bằng getDoc + cache trình duyệt (RAM + localStorage).
- * Khi độc giả lùi/tới chương đã đọc sẽ lấy từ cache -> 0 lượt đọc Firebase.
+ * Tải nội dung đầy đủ của ĐÚNG 1 chương truyện bằng getDoc + cache trình duyệt (RAM + localStorage, TTL 10 phút).
+ * - TUYỆT ĐỐI KHÔNG lưu vào cache nếu kết quả lỗi, null, undefined, hoặc thiếu trường content.
+ * - Nếu cache bị thiếu content -> tự xóa cache lỗi và gọi getDoc lấy đầy đủ document chương đó.
+ * - Nếu lỗi mạng -> thử lại tối đa 2 lần (delay 1000ms mỗi lần), sau 2 lần vẫn lỗi thì dừng hẳn (không lặp vô hạn).
  */
 export async function fetchFullChapterContent(
   novelId: string,
   chapterId?: string,
   chapterNumber?: number,
-  expectedUpdatedAt?: number
+  expectedUpdatedAt?: number,
+  options?: {
+    bypassCache?: boolean;
+    maxRetries?: number;
+    retryDelayMs?: number;
+  }
 ): Promise<{
   content: string;
   wordCount?: number;
@@ -3379,6 +3435,11 @@ export async function fetchFullChapterContent(
   mp3Female?: string;
 } | null> {
   if (!novelId) return null;
+
+  const candidateNovelIds = Array.from(
+    new Set([novelId.trim(), normalizeStoryId(novelId)].filter(Boolean))
+  );
+  const primaryNovelId = candidateNovelIds[0] || novelId.trim();
 
   interface CachedChapterPayload {
     content: string;
@@ -3394,7 +3455,12 @@ export async function fetchFullChapterContent(
     cachedAt?: number;
   }
 
-  const saveChapterCache = (payload: CachedChapterPayload) => {
+  const saveChapterCache = (payload: CachedChapterPayload | null | undefined) => {
+    // Tuyệt đối KHÔNG lưu vào cache nếu kết quả null, undefined hoặc thiếu nội dung content thật
+    if (!payload || !hasValidChapterTextContent(payload.content)) {
+      return;
+    }
+
     const nowTs = Date.now();
     const record: CachedChapterPayload & { cachedAt: number } = {
       content: payload.content,
@@ -3405,21 +3471,21 @@ export async function fetchFullChapterContent(
     };
 
     if (chapterNumber !== undefined) {
-      inMemoryChapterContentCache.set(`${novelId}::n::${chapterNumber}`, record);
+      inMemoryChapterContentCache.set(`${primaryNovelId}::n::${chapterNumber}`, record);
     }
     if (chapterId) {
-      inMemoryChapterContentCache.set(`${novelId}::id::${chapterId}`, record);
+      inMemoryChapterContentCache.set(`${primaryNovelId}::id::${chapterId}`, record);
     }
 
     const serialized = JSON.stringify(record);
     const tsStr = String(nowTs);
     if (chapterNumber !== undefined) {
-      safeSetItem(makeChapterCacheKey(novelId, chapterNumber), serialized);
-      safeSetItem(makeChapterCacheTsKey(novelId, chapterNumber), tsStr);
+      safeSetItem(makeChapterCacheKey(primaryNovelId, chapterNumber), serialized);
+      safeSetItem(makeChapterCacheTsKey(primaryNovelId, chapterNumber), tsStr);
     }
     if (chapterId) {
-      safeSetItem(makeChapterCacheKey(novelId, chapterId), serialized);
-      safeSetItem(makeChapterCacheTsKey(novelId, chapterId), tsStr);
+      safeSetItem(makeChapterCacheKey(primaryNovelId, chapterId), serialized);
+      safeSetItem(makeChapterCacheTsKey(primaryNovelId, chapterId), tsStr);
     }
     trimChapterCacheEntries();
   };
@@ -3433,13 +3499,11 @@ export async function fetchFullChapterContent(
 
     if (raw.trim().startsWith('{')) {
       const parsed = safeJsonParse<CachedChapterPayload | null>(raw, null);
-      if (
-        parsed &&
-        typeof parsed.content === 'string' &&
-        parsed.content.trim().length > 0 &&
-        !isGeneratedFallbackContent(parsed.content)
-      ) {
+      if (parsed && hasValidChapterTextContent(parsed.content)) {
         const entryTs = Number(parsed.cachedAt || storedTs || 0);
+        if (entryTs > 0 && Date.now() - entryTs >= CHAPTER_PAGE_CACHE_TTL_MS) {
+          return null;
+        }
         if (expectedUpdatedAt && entryTs > 0 && expectedUpdatedAt > entryTs + 2000) {
           return null;
         }
@@ -3450,196 +3514,287 @@ export async function fetchFullChapterContent(
           ...extractChapterAudioFields(parsed),
         };
       }
+      // Cache cũ bị lỗi hoặc thiếu trường content -> dọn sạch ngay để gọi getDoc mới
+      safeRemoveItem(key);
+      safeRemoveItem(tsKey);
       return null;
     }
 
+    safeRemoveItem(key);
+    safeRemoveItem(tsKey);
     return null;
   };
 
-  // 0. Kiểm tra cache RAM siêu tốc (TTL 10 phút, 0 Reads)
-  const memHit =
-    (chapterNumber !== undefined
-      ? inMemoryChapterContentCache.get(`${novelId}::n::${chapterNumber}`)
-      : undefined) ||
-    (chapterId ? inMemoryChapterContentCache.get(`${novelId}::id::${chapterId}`) : undefined);
-  if (
-    memHit &&
-    memHit.content &&
-    Date.now() - memHit.cachedAt < CHAPTER_PAGE_CACHE_TTL_MS &&
-    (!expectedUpdatedAt || expectedUpdatedAt <= memHit.cachedAt + 2000)
-  ) {
-    return {
-      content: memHit.content,
-      wordCount: memHit.wordCount,
-      ...extractChapterAudioFields(memHit),
-    };
+  if (!options?.bypassCache) {
+    // 0. Kiểm tra cache RAM siêu tốc (TTL 10 phút, 0 Reads)
+    for (const nId of candidateNovelIds) {
+      const numMemKey = chapterNumber !== undefined ? `${nId}::n::${chapterNumber}` : '';
+      const idMemKey = chapterId ? `${nId}::id::${chapterId}` : '';
+      const memHit =
+        (numMemKey ? inMemoryChapterContentCache.get(numMemKey) : undefined) ||
+        (idMemKey ? inMemoryChapterContentCache.get(idMemKey) : undefined);
+      if (memHit) {
+        if (!hasValidChapterTextContent(memHit.content)) {
+          if (numMemKey) inMemoryChapterContentCache.delete(numMemKey);
+          if (idMemKey) inMemoryChapterContentCache.delete(idMemKey);
+          continue;
+        }
+        if (
+          Date.now() - memHit.cachedAt < CHAPTER_PAGE_CACHE_TTL_MS &&
+          (!expectedUpdatedAt || expectedUpdatedAt <= memHit.cachedAt + 2000)
+        ) {
+          return {
+            content: memHit.content,
+            wordCount: memHit.wordCount,
+            ...extractChapterAudioFields(memHit),
+          };
+        }
+      }
+    }
+
+    // 1. Kiểm tra cache localStorage _v4 (tốn 0 Reads khi tải lại / đọc lại / lùi-tới chương)
+    for (const nId of candidateNovelIds) {
+      if (chapterNumber !== undefined) {
+        const cachedByNum = readChapterCacheKey(
+          makeChapterCacheKey(nId, chapterNumber),
+          makeChapterCacheTsKey(nId, chapterNumber)
+        );
+        if (cachedByNum && hasValidChapterTextContent(cachedByNum.content)) {
+          inMemoryChapterContentCache.set(`${primaryNovelId}::n::${chapterNumber}`, {
+            ...cachedByNum,
+            cachedAt: Date.now(),
+          });
+          return cachedByNum;
+        }
+      }
+      if (chapterId) {
+        const cachedById = readChapterCacheKey(
+          makeChapterCacheKey(nId, chapterId),
+          makeChapterCacheTsKey(nId, chapterId)
+        );
+        if (cachedById && hasValidChapterTextContent(cachedById.content)) {
+          inMemoryChapterContentCache.set(`${primaryNovelId}::id::${chapterId}`, {
+            ...cachedById,
+            cachedAt: Date.now(),
+          });
+          return cachedById;
+        }
+      }
+    }
   }
 
-  // 1. Kiểm tra cache localStorage _v4 (tốn 0 Reads khi tải lại / đọc lại / lùi-tới chương)
-  if (chapterNumber !== undefined) {
-    const cachedByNum = readChapterCacheKey(
-      makeChapterCacheKey(novelId, chapterNumber),
-      makeChapterCacheTsKey(novelId, chapterNumber)
-    );
-    if (cachedByNum) {
-      inMemoryChapterContentCache.set(`${novelId}::n::${chapterNumber}`, {
-        ...cachedByNum,
-        cachedAt: Date.now(),
-      });
-      return cachedByNum;
-    }
-  }
-  if (chapterId) {
-    const cachedById = readChapterCacheKey(
-      makeChapterCacheKey(novelId, chapterId),
-      makeChapterCacheTsKey(novelId, chapterId)
-    );
-    if (cachedById) {
-      inMemoryChapterContentCache.set(`${novelId}::id::${chapterId}`, {
-        ...cachedById,
-        cachedAt: Date.now(),
-      });
-      return cachedById;
-    }
-  }
+  const maxRetries = Math.min(2, Math.max(0, options?.maxRetries ?? 2));
+  const retryDelayMs = Math.max(250, options?.retryDelayMs ?? 1000);
 
-  // 2. Ưu tiên đọc ĐÚNG 1 document theo chapterId thực tế hoặc pattern đã nhớ của truyện (tối đa 1 getDoc trong 99% trường hợp)
-  const candidateEntries: Array<{ id: string; pattern: 'exact' | 'num' | 'c-num' | 'c-novel-num' | 'novel-cnum' }> = [];
-  const pushCandidate = (
-    id: string | undefined,
-    pattern: 'exact' | 'num' | 'c-num' | 'c-novel-num' | 'novel-cnum'
-  ) => {
-    if (!id || !id.trim()) return;
-    if (!candidateEntries.some((x) => x.id === id)) {
-      candidateEntries.push({ id, pattern });
+  const attemptFetchFromFirestore = async (): Promise<{
+    result: {
+      content: string;
+      wordCount?: number;
+      audioUrl?: string;
+      audioUrlMale?: string;
+      audioUrlFemale?: string;
+      mp3Url?: string;
+      maleAudioUrl?: string;
+      audio?: string;
+      femaleAudioUrl?: string;
+      mp3Female?: string;
+    } | null;
+    audioOnlyFallback: ReturnType<typeof extractChapterAudioFields> | null;
+    lastError: unknown;
+  }> => {
+    let audioOnlyFallback: ReturnType<typeof extractChapterAudioFields> | null = null;
+    let lastError: unknown = null;
+
+    for (const targetNovelId of candidateNovelIds) {
+      // 2. Ưu tiên đọc ĐÚNG 1 document theo chapterId thực tế hoặc pattern đã nhớ của truyện
+      const candidateEntries: Array<{
+        id: string;
+        pattern: 'exact' | 'num' | 'c-num' | 'c-novel-num' | 'novel-cnum';
+      }> = [];
+      const pushCandidate = (
+        id: string | undefined,
+        pattern: 'exact' | 'num' | 'c-num' | 'c-novel-num' | 'novel-cnum'
+      ) => {
+        if (!id || !id.trim()) return;
+        if (!candidateEntries.some((x) => x.id === id)) {
+          candidateEntries.push({ id, pattern });
+        }
+      };
+
+      const preferredPattern = novelChapterDocIdPattern.get(targetNovelId);
+      if (preferredPattern === 'num' && chapterNumber !== undefined) {
+        pushCandidate(String(chapterNumber), 'num');
+      } else if (preferredPattern === 'c-num' && chapterNumber !== undefined) {
+        pushCandidate(`c-${chapterNumber}`, 'c-num');
+      } else if (preferredPattern === 'c-novel-num' && chapterNumber !== undefined) {
+        pushCandidate(`c-${targetNovelId}-${chapterNumber}`, 'c-novel-num');
+      } else if (preferredPattern === 'novel-cnum' && chapterNumber !== undefined) {
+        pushCandidate(`${targetNovelId}-c${chapterNumber}`, 'novel-cnum');
+      }
+
+      if (chapterId) {
+        pushCandidate(chapterId, 'exact');
+      }
+      if (chapterNumber !== undefined) {
+        pushCandidate(String(chapterNumber), 'num');
+        pushCandidate(`c-${chapterNumber}`, 'c-num');
+        pushCandidate(`c-${targetNovelId}-${chapterNumber}`, 'c-novel-num');
+        pushCandidate(`${targetNovelId}-c${chapterNumber}`, 'novel-cnum');
+      }
+
+      for (const entry of candidateEntries) {
+        try {
+          const snap = await getDoc(doc(db, 'novels', targetNovelId, 'chapters', entry.id));
+          if (snap.exists()) {
+            const data = snap.data() || {};
+            const audioFields = extractChapterAudioFields(data);
+            if (hasValidChapterTextContent(data.content)) {
+              novelChapterDocIdPattern.set(targetNovelId, entry.pattern);
+              const result = {
+                content: data.content,
+                wordCount: data.wordCount || data.content.split(/\s+/).filter(Boolean)?.length || 0,
+                ...audioFields,
+              };
+              saveChapterCache(result);
+              return { result, audioOnlyFallback: null, lastError: null };
+            } else if (
+              !audioOnlyFallback &&
+              (getChapterAudioUrl(data as Chapter, 'male') ||
+                getChapterAudioUrl(data as Chapter, 'female'))
+            ) {
+              audioOnlyFallback = audioFields;
+            }
+          }
+        } catch (err) {
+          lastError = err;
+        }
+      }
+
+      // 3. Fallback query subcollection 'novels/{targetNovelId}/chapters' theo number với limit(1)
+      if (chapterNumber !== undefined) {
+        try {
+          const chaptersCol = collection(db, 'novels', targetNovelId, 'chapters');
+          const snapNum = await getDocs(
+            query(chaptersCol, where('number', '==', Number(chapterNumber)), limit(1))
+          );
+          if (!snapNum.empty) {
+            const data = snapNum.docs[0].data() || {};
+            const audioFields = extractChapterAudioFields(data);
+            if (hasValidChapterTextContent(data.content)) {
+              const result = {
+                content: data.content,
+                wordCount: data.wordCount || data.content.split(/\s+/).filter(Boolean)?.length || 0,
+                ...audioFields,
+              };
+              saveChapterCache(result);
+              return { result, audioOnlyFallback: null, lastError: null };
+            } else if (
+              !audioOnlyFallback &&
+              (getChapterAudioUrl(data as Chapter, 'male') ||
+                getChapterAudioUrl(data as Chapter, 'female'))
+            ) {
+              audioOnlyFallback = audioFields;
+            }
+          }
+        } catch (err) {
+          lastError = err;
+        }
+      }
+
+      // 4. Fallback đọc từ root document 'novels/{targetNovelId}'
+      try {
+        const novelSnap = await getDoc(doc(db, 'novels', targetNovelId));
+        if (novelSnap.exists()) {
+          const nData = novelSnap.data() || {};
+          if (Array.isArray(nData.chapters)) {
+            const matched = nData.chapters.find(
+              (c: any) =>
+                (chapterId && c?.id === chapterId) ||
+                (chapterNumber !== undefined && Number(c?.number) === Number(chapterNumber))
+            );
+            if (matched && hasValidChapterTextContent(matched.content)) {
+              const text = String(matched.content);
+              const result = {
+                content: text,
+                wordCount: matched.wordCount || text.split(/\s+/).filter(Boolean)?.length || 0,
+                ...extractChapterAudioFields(matched),
+              };
+              saveChapterCache(result);
+              return { result, audioOnlyFallback: null, lastError: null };
+            } else if (
+              matched &&
+              !audioOnlyFallback &&
+              (getChapterAudioUrl(matched as Chapter, 'male') ||
+                getChapterAudioUrl(matched as Chapter, 'female'))
+            ) {
+              audioOnlyFallback = extractChapterAudioFields(matched);
+            }
+          }
+        }
+      } catch (err) {
+        lastError = err;
+      }
+
+      try {
+        const subSnap = await getDoc(doc(db, 'novel_submissions', targetNovelId));
+        if (subSnap.exists()) {
+          const sData = subSnap.data() || {};
+          if (Array.isArray(sData.chapters)) {
+            const matched = sData.chapters.find(
+              (c: any) =>
+                (chapterId && c?.id === chapterId) ||
+                (chapterNumber !== undefined && Number(c?.number) === Number(chapterNumber))
+            );
+            if (matched && hasValidChapterTextContent(matched.content)) {
+              const text = String(matched.content);
+              const result = {
+                content: text,
+                wordCount: matched.wordCount || text.split(/\s+/).filter(Boolean)?.length || 0,
+                ...extractChapterAudioFields(matched),
+              };
+              saveChapterCache(result);
+              return { result, audioOnlyFallback: null, lastError: null };
+            }
+          }
+        }
+      } catch (err) {
+        lastError = err;
+      }
     }
+
+    return { result: null, audioOnlyFallback, lastError };
   };
 
-  const preferredPattern = novelChapterDocIdPattern.get(novelId);
-  if (preferredPattern === 'num' && chapterNumber !== undefined) {
-    pushCandidate(String(chapterNumber), 'num');
-  } else if (preferredPattern === 'c-num' && chapterNumber !== undefined) {
-    pushCandidate(`c-${chapterNumber}`, 'c-num');
-  } else if (preferredPattern === 'c-novel-num' && chapterNumber !== undefined) {
-    pushCandidate(`c-${novelId}-${chapterNumber}`, 'c-novel-num');
-  } else if (preferredPattern === 'novel-cnum' && chapterNumber !== undefined) {
-    pushCandidate(`${novelId}-c${chapterNumber}`, 'novel-cnum');
-  }
+  let lastAudioOnlyFallback: ReturnType<typeof extractChapterAudioFields> | null = null;
+  let finalNetworkError: unknown = null;
 
-  // Luôn ưu tiên chapterId thật đã biết từ mục lục ngay đầu tiên!
-  if (chapterId) {
-    pushCandidate(chapterId, 'exact');
-  }
-  if (chapterNumber !== undefined) {
-    pushCandidate(String(chapterNumber), 'num');
-    pushCandidate(`c-${chapterNumber}`, 'c-num');
-    pushCandidate(`c-${novelId}-${chapterNumber}`, 'c-novel-num');
-    pushCandidate(`${novelId}-c${chapterNumber}`, 'novel-cnum');
-  }
-
-  let audioOnlyFallback: ReturnType<typeof extractChapterAudioFields> | null = null;
-
-  for (const entry of candidateEntries) {
-    try {
-      const snap = await getDoc(doc(db, 'novels', novelId, 'chapters', entry.id));
-      if (snap.exists()) {
-        const data = snap.data();
-        const audioFields = extractChapterAudioFields(data);
-        if (data.content && (data.content.trim()?.length || 0) > 0) {
-          novelChapterDocIdPattern.set(novelId, entry.pattern);
-          const result = {
-            content: data.content,
-            wordCount: data.wordCount || data.content.split(/\s+/).filter(Boolean)?.length || 0,
-            ...audioFields,
-          };
-          saveChapterCache(result);
-          return result;
-        } else if (!audioOnlyFallback && (getChapterAudioUrl(data as Chapter, 'male') || getChapterAudioUrl(data as Chapter, 'female'))) {
-          audioOnlyFallback = audioFields;
-        }
-      }
-    } catch {}
-  }
-
-  // 3. Fallback query subcollection 'novels/{novelId}/chapters' theo number với limit(1)
-  try {
-    if (chapterNumber !== undefined) {
-      const chaptersCol = collection(db, 'novels', novelId, 'chapters');
-      const snapNum = await getDocs(query(chaptersCol, where('number', '==', Number(chapterNumber)), limit(1)));
-      if (!snapNum.empty) {
-        const data = snapNum.docs[0].data();
-        const audioFields = extractChapterAudioFields(data);
-        if (data.content && (data.content.trim()?.length || 0) > 0) {
-          const result = {
-            content: data.content,
-            wordCount: data.wordCount || data.content.split(/\s+/).filter(Boolean)?.length || 0,
-            ...audioFields,
-          };
-          saveChapterCache(result);
-          return result;
-        } else if (!audioOnlyFallback && (getChapterAudioUrl(data as Chapter, 'male') || getChapterAudioUrl(data as Chapter, 'female'))) {
-          audioOnlyFallback = audioFields;
-        }
-      }
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    const { result, audioOnlyFallback, lastError } = await attemptFetchFromFirestore();
+    if (result && hasValidChapterTextContent(result.content)) {
+      return result;
     }
-  } catch {}
-
-  // 4. Fallback đọc từ root document 'novels/{novelId}'
-  try {
-    const novelSnap = await getDoc(doc(db, 'novels', novelId));
-    if (novelSnap.exists()) {
-      const nData = novelSnap.data();
-      if (Array.isArray(nData.chapters)) {
-        const matched = nData.chapters.find(
-          (c: any) =>
-            (chapterId && c?.id === chapterId) ||
-            (chapterNumber !== undefined && Number(c?.number) === Number(chapterNumber))
-        );
-        if (matched?.content && (String(matched.content).trim()?.length || 0) > 0) {
-          const text = String(matched.content);
-          const result = {
-            content: text,
-            wordCount: matched.wordCount || text.split(/\s+/).filter(Boolean)?.length || 0,
-            ...extractChapterAudioFields(matched),
-          };
-          saveChapterCache(result);
-          return result;
-        } else if (matched && !audioOnlyFallback && (getChapterAudioUrl(matched as Chapter, 'male') || getChapterAudioUrl(matched as Chapter, 'female'))) {
-          audioOnlyFallback = extractChapterAudioFields(matched);
-        }
-      }
+    if (audioOnlyFallback && !lastAudioOnlyFallback) {
+      lastAudioOnlyFallback = audioOnlyFallback;
     }
-  } catch {}
+    finalNetworkError = lastError;
 
-  try {
-    const subSnap = await getDoc(doc(db, 'novel_submissions', novelId));
-    if (subSnap.exists()) {
-      const sData = subSnap.data();
-      if (Array.isArray(sData.chapters)) {
-        const matched = sData.chapters.find(
-          (c: any) =>
-            (chapterId && c?.id === chapterId) ||
-            (chapterNumber !== undefined && Number(c?.number) === Number(chapterNumber))
-        );
-        if (matched?.content && (String(matched.content).trim()?.length || 0) > 0) {
-          const text = String(matched.content);
-          const result = {
-            content: text,
-            wordCount: matched.wordCount || text.split(/\s+/).filter(Boolean)?.length || 0,
-            ...extractChapterAudioFields(matched),
-          };
-          saveChapterCache(result);
-          return result;
-        }
-      }
+    // Chỉ thử lại khi thực sự có lỗi mạng/Firestore (tối đa 2 lần, delay 1 giây giữa mỗi lần)
+    if (!lastError || attempt >= maxRetries) {
+      break;
     }
-  } catch {}
-
-  if (audioOnlyFallback) {
-    return { content: '', wordCount: 0, ...audioOnlyFallback };
+    await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
   }
 
-  return { content: '', wordCount: 0 };
+  // Không bao giờ cache audioOnlyFallback thiếu content hay kết quả lỗi
+  if (lastAudioOnlyFallback) {
+    return { content: '', wordCount: 0, ...lastAudioOnlyFallback };
+  }
+
+  if (finalNetworkError) {
+    throw finalNetworkError;
+  }
+
+  return null;
 }
 
 function normalizeNovelDocMetadata(docSnap: { id: string; data: () => any }): Novel {

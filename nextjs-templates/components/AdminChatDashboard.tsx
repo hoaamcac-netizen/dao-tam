@@ -1,12 +1,13 @@
 'use client';
 
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import Link from 'next/link';
 import {
   collection,
   query,
   orderBy,
   limit,
+  getDocs,
   onSnapshot,
   doc,
   writeBatch,
@@ -29,6 +30,7 @@ import {
   X,
   Loader2,
   Camera,
+  RefreshCw,
 } from 'lucide-react';
 
 export interface SupportChatMessage {
@@ -69,6 +71,7 @@ export default function AdminChatDashboard() {
   const [previewImageUrl, setPreviewImageUrl] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [isRefreshingSessions, setIsRefreshingSessions] = useState(false);
 
   const sendingRef = useRef(false);
   const clearingUnreadChatRef = useRef<string | null>(null);
@@ -88,45 +91,77 @@ export default function AdminChatDashboard() {
 
   const isAuthorizedAdmin = checkIsAdmin(currentUser?.email);
 
-  // 2. Lắng nghe danh sách support_chats (chỉ đọc tối đa 100 phiên, luôn return unsubscribe)
-  useEffect(() => {
+  const SESSIONS_CACHE_KEY = 'daotam_next_admin_support_sessions_v1';
+  const SESSIONS_CACHE_TTL_MS = 60 * 1000;
+
+  const writeSessionsCache = useCallback((list: SupportChatSession[]) => {
+    try {
+      window.sessionStorage.setItem(
+        SESSIONS_CACHE_KEY,
+        JSON.stringify({ ts: Date.now(), items: list })
+      );
+    } catch {}
+  }, []);
+
+  // 2. Tải 1 lần bằng getDocs có cache sessionStorage (KHÔNG dùng onSnapshot cho danh sách support_chats)
+  const loadSessions = useCallback(async (forceRefresh = false) => {
     if (!isMounted || !isAuthorizedAdmin) return;
 
-    const sessionsQuery = query(collection(db, 'support_chats'), limit(100));
+    if (!forceRefresh) {
+      try {
+        const raw = window.sessionStorage.getItem(SESSIONS_CACHE_KEY);
+        if (raw) {
+          const parsed = JSON.parse(raw) as { ts?: number; items?: SupportChatSession[] };
+          if (
+            Array.isArray(parsed?.items) &&
+            typeof parsed.ts === 'number' &&
+            Date.now() - parsed.ts < SESSIONS_CACHE_TTL_MS
+          ) {
+            setSessions(parsed.items);
+            return;
+          }
+        }
+      } catch {}
+    }
 
-    const unsubscribe = onSnapshot(
-      sessionsQuery,
-      (snap) => {
-        const list: SupportChatSession[] = (snap?.docs || []).map((d) => {
-          const data = d.data() || {};
-          const time = Number(data.lastMessageTime || data.updatedAt || 0);
-          const unread =
-            typeof data.unreadCount === 'number'
-              ? data.unreadCount
-              : data.unreadByAdmin
-              ? 1
-              : 0;
-          return {
-            userId: d.id,
-            userName: String(data.userName || data.displayName || 'Độc giả Đạo Tâm'),
-            userEmail: String(data.userEmail || data.email || ''),
-            userAvatar: data.userAvatar ? String(data.userAvatar) : undefined,
-            lastMessage: String(data.lastMessage || ''),
-            lastMessageTime: time,
-            unreadCount: unread,
-          };
-        });
+    setIsRefreshingSessions(true);
+    try {
+      const sessionsQuery = query(collection(db, 'support_chats'), limit(40));
+      const snap = await getDocs(sessionsQuery);
+      const list: SupportChatSession[] = (snap?.docs || []).map((d) => {
+        const data = d.data() || {};
+        const time = Number(data.lastMessageTime || data.updatedAt || 0);
+        const unread =
+          typeof data.unreadCount === 'number'
+            ? data.unreadCount
+            : data.unreadByAdmin
+            ? 1
+            : 0;
+        return {
+          userId: d.id,
+          userName: String(data.userName || data.displayName || 'Độc giả Đạo Tâm'),
+          userEmail: String(data.userEmail || data.email || ''),
+          userAvatar: data.userAvatar ? String(data.userAvatar) : undefined,
+          lastMessage: String(data.lastMessage || ''),
+          lastMessageTime: time,
+          unreadCount: unread,
+        };
+      });
 
-        list.sort((a, b) => b.lastMessageTime - a.lastMessageTime);
-        setSessions(Array.isArray(list) ? list : []);
-      },
-      (err) => {
-        console.warn('[AdminChatDashboard] Lỗi lắng nghe support_chats:', err);
-      }
-    );
+      list.sort((a, b) => b.lastMessageTime - a.lastMessageTime);
+      const safeList = Array.isArray(list) ? list : [];
+      setSessions(safeList);
+      writeSessionsCache(safeList);
+    } catch (err) {
+      console.warn('[AdminChatDashboard] Lỗi tải danh sách support_chats:', err);
+    } finally {
+      setIsRefreshingSessions(false);
+    }
+  }, [isMounted, isAuthorizedAdmin, writeSessionsCache]);
 
-    return () => unsubscribe();
-  }, [isMounted, isAuthorizedAdmin]);
+  useEffect(() => {
+    loadSessions(false);
+  }, [loadSessions]);
 
   const activeSession =
     (sessions || []).find((s) => s.userId === selectedChatId) || null;
@@ -196,13 +231,23 @@ export default function AdminChatDashboard() {
       clearingUnreadChatRef.current = selectedChatId;
       updateDoc(doc(db, 'support_chats', selectedChatId), {
         unreadCount: 0,
-      }).catch(() => {
-        clearingUnreadChatRef.current = null;
-      });
+      })
+        .then(() => {
+          setSessions((prev) => {
+            const next = prev.map((s) =>
+              s.userId === selectedChatId ? { ...s, unreadCount: 0 } : s
+            );
+            writeSessionsCache(next);
+            return next;
+          });
+        })
+        .catch(() => {
+          clearingUnreadChatRef.current = null;
+        });
     }, 350);
 
     return () => clearTimeout(timer);
-  }, [selectedChatId, activeSession?.unreadCount]);
+  }, [selectedChatId, activeSession?.unreadCount, writeSessionsCache]);
 
   // Cuộn xuống tin nhắn mới nhất
   useEffect(() => {
@@ -315,6 +360,23 @@ export default function AdminChatDashboard() {
 
       await batch.commit();
 
+      setSessions((prev) => {
+        const next = prev
+          .map((s) =>
+            s.userId === selectedChatId
+              ? {
+                  ...s,
+                  lastMessage: text || '[Hình ảnh]',
+                  lastMessageTime: now,
+                  unreadCount: 0,
+                }
+              : s
+          )
+          .sort((a, b) => b.lastMessageTime - a.lastMessageTime);
+        writeSessionsCache(next);
+        return next;
+      });
+
       setReplyText('');
       setPendingImageUrl(null);
       setTimeout(() => {
@@ -332,6 +394,11 @@ export default function AdminChatDashboard() {
   const handleConfirmDelete = async (userId: string) => {
     try {
       await deleteDoc(doc(db, 'support_chats', userId));
+      setSessions((prev) => {
+        const next = prev.filter((s) => s.userId !== userId);
+        writeSessionsCache(next);
+        return next;
+      });
       setConfirmDeleteId(null);
       if (selectedChatId === userId) {
         setSelectedChatId(null);
@@ -401,14 +468,21 @@ export default function AdminChatDashboard() {
             }`}
           >
             <div className="p-4 border-b border-pink-100 dark:border-pink-950/60 bg-white dark:bg-slate-900 space-y-3 shrink-0">
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between gap-2">
                 <h2 className="text-sm font-black text-slate-900 dark:text-white flex items-center gap-2">
                   <ShieldCheck className="w-4 h-4 text-pink-600" />
                   <span>Hỗ Trợ Độc Giả ({sessions?.length || 0})</span>
                 </h2>
-                <span className="px-2.5 py-0.5 rounded-full bg-pink-100 dark:bg-pink-950 text-pink-700 dark:text-pink-300 text-[10px] font-bold">
-                  1-1 Live
-                </span>
+                <button
+                  type="button"
+                  onClick={() => loadSessions(true)}
+                  disabled={isRefreshingSessions}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-pink-100 hover:bg-pink-200 dark:bg-pink-950 dark:hover:bg-pink-900 text-pink-700 dark:text-pink-300 text-[10px] font-bold transition cursor-pointer disabled:opacity-50"
+                  title="Tải lại danh sách hỗ trợ"
+                >
+                  <RefreshCw className={`w-3 h-3 ${isRefreshingSessions ? 'animate-spin' : ''}`} />
+                  <span>Làm mới</span>
+                </button>
               </div>
 
               <div className="relative">
