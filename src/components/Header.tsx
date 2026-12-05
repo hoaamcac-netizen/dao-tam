@@ -26,11 +26,13 @@ import { UserProfile, MainCategory, UserRole, GenreItem, AppNotification, Novel 
 import { DaoTamLogo } from './DaoTamLogo';
 import { UserDropdown } from './UserDropdown';
 import { INITIAL_HOT_GENRES } from '../data/genres';
-import { checkIsAdmin } from '../firebase/config';
+import { auth, checkIsAdmin } from '../firebase/config';
+import { resetUserUnreadNotifCount } from '../firebase/services';
 import { PWAHeaderInstallButton } from './PWAInstallPrompt';
 import { FilterMenu } from './FilterMenu';
 import type { CategoryFilterId } from '../data/genreConfig';
 import { removeVietnameseTones, isNovelPubliclyVisible } from '../utils/rulesAndVoices';
+import { useAuth } from '../contexts/AuthContext';
 
 interface HeaderProps {
   currentTab: 'home' | 'completed' | 'latest';
@@ -142,6 +144,7 @@ export const Header: React.FC<HeaderProps> = ({
   onOpenChat,
   unreadChatCount = 0,
 }) => {
+  const { user: authCurrentUser, setUser: setAuthUser, refreshNotifications: refreshAuthNotifications } = useAuth();
   const [isDropdownOpen, setIsDropdownOpen] = useState(false);
   const [isGenreDropdownOpen, setIsGenreDropdownOpen] = useState(false);
   const [isNotifDropdownOpen, setIsNotifDropdownOpen] = useState(false);
@@ -228,8 +231,13 @@ export const Header: React.FC<HeaderProps> = ({
   }, []);
 
   const activeGenreList = Array.isArray(genres) && (genres?.length || 0) > 0 ? genres : (INITIAL_HOT_GENRES || []);
-  const notifications: AppNotification[] = Array.isArray(user?.notifications) ? user.notifications : [];
-  const unreadNotifCount = user?.isLoggedIn ? Math.max(0, Number(user?.unreadNotifCount ?? 0)) : 0;
+  const currentUser = authCurrentUser && authCurrentUser.id !== 'guest' ? authCurrentUser : user;
+  const notifications: AppNotification[] = Array.isArray(currentUser?.notifications) ? currentUser.notifications : [];
+  // Số đỏ trên biểu tượng chuông đọc trực tiếp từ currentUser.unreadNotifCount (AuthContext realtime), KHÔNG đếm mảng notifications cục bộ
+  const unreadNotifCount =
+    currentUser && currentUser.id !== 'guest'
+      ? Math.max(0, Number(currentUser.unreadNotifCount ?? 0))
+      : 0;
   const hasUnreadItemsInList = (notifications || []).some((n) => !n?.isRead);
 
   const activeCategoryId: CategoryFilterId = isShortStoryActive
@@ -446,11 +454,21 @@ export const Header: React.FC<HeaderProps> = ({
                 const nextOpen = !isNotifDropdownOpen;
                 setIsNotifDropdownOpen(nextOpen);
                 if (nextOpen) {
-                  const openHandler = onOpenNotificationsBell || onRefreshNotifications;
-                  if (openHandler) {
+                  if (currentUser && currentUser.id !== 'guest') {
+                    setAuthUser((prev) =>
+                      prev && prev.isLoggedIn ? { ...prev, unreadNotifCount: 0 } : prev
+                    );
+                    resetUserUnreadNotifCount(
+                      currentUser.id,
+                      auth.currentUser?.uid,
+                      currentUser.email
+                    ).catch(() => {});
+                  }
+                  const fetchHandler = onRefreshNotifications || refreshAuthNotifications || onOpenNotificationsBell;
+                  if (fetchHandler) {
                     setIsNotifLoading(true);
                     try {
-                      await openHandler();
+                      await fetchHandler();
                     } finally {
                       setIsNotifLoading(false);
                     }
@@ -462,8 +480,8 @@ export const Header: React.FC<HeaderProps> = ({
             >
               <Bell className="w-4 h-4" />
               {unreadNotifCount > 0 && (
-                <span className="absolute -top-1 -right-1 w-4 h-4 rounded-full bg-rose-500 text-white text-[9px] font-black flex items-center justify-center animate-pulse">
-                  {unreadNotifCount > 9 ? '9+' : unreadNotifCount}
+                <span className="absolute -top-1 -right-1 min-w-[16px] h-4 px-1 rounded-full bg-red-600 text-white text-[9px] font-black leading-none flex items-center justify-center shadow-sm ring-2 ring-white dark:ring-slate-900">
+                  {unreadNotifCount > 99 ? '99+' : unreadNotifCount}
                 </span>
               )}
             </button>

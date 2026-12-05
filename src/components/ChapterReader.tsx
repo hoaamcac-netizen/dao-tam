@@ -19,6 +19,7 @@ import {
   fetchFullChapterContent,
   fetchSingleChapterMetadata,
   fetchChaptersPageForNovel,
+  clearSingleChapterCache,
 } from '../firebase/services';
 import {
   safeSetItem,
@@ -67,7 +68,8 @@ import {
   AlertTriangle,
   Share2,
   Check,
-  Clock
+  Clock,
+  RefreshCw
 } from 'lucide-react';
 
 /**
@@ -205,42 +207,70 @@ export const ChapterReader: React.FC<ChapterReaderProps> = ({
     hasInitialRealContent ? getCleanChapterContent(chapter.content) : ''
   );
   const [isLoadingFullContent, setIsLoadingFullContent] = useState<boolean>(!hasInitialRealContent);
+  const [contentLoadError, setContentLoadError] = useState<string | null>(null);
+  const [manualRetryTick, setManualRetryTick] = useState<number>(0);
   const [chapterAudioMetaTick, setChapterAudioMetaTick] = useState<number>(0);
 
   const lastFetchedChapterKeyRef = useRef<string>('');
   const lastSyncedAudioKeyRef = useRef<string>('');
+  const visibilityRecoveredKeyRef = useRef<string>('');
+  const novelRef = useRef(novel);
+  const chapterRef = useRef(chapter);
+  novelRef.current = novel;
+  chapterRef.current = chapter;
+
+  const currentChapterKey = `${novel?.id || ''}::${chapter?.id || ''}::${chapter?.number ?? ''}::${isAccessBlocked ? 'blocked' : 'open'}`;
+
+  const handleManualRetryContent = useCallback(() => {
+    const curNovel = novelRef.current;
+    const curChapter = chapterRef.current;
+    if (curNovel?.id && (curChapter?.id || curChapter?.number !== undefined)) {
+      clearSingleChapterCache(curNovel.id, curChapter.id, curChapter.number);
+    }
+    lastFetchedChapterKeyRef.current = '';
+    visibilityRecoveredKeyRef.current = '';
+    setContentLoadError(null);
+    setIsLoadingFullContent(true);
+    setManualRetryTick((prev) => prev + 1);
+  }, []);
 
   useEffect(() => {
+    const curNovel = novelRef.current;
+    const curChapter = chapterRef.current;
+
     if (isAccessBlocked) {
       setFullContent('');
+      setContentLoadError(null);
       setIsLoadingFullContent(false);
       return;
     }
 
-    const fetchKey = `${novel?.id || ''}::${chapter?.id || ''}::${chapter?.number ?? ''}`;
+    const fetchKey = `${curNovel?.id || ''}::${curChapter?.id || ''}::${curChapter?.number ?? ''}`;
+    const isManualRetry = manualRetryTick > 0;
     const ctxActiveChap = audioContextRef.current?.activeChapter;
     const isSameCtxChap = Boolean(
       ctxActiveChap &&
-        audioContextRef.current?.activeNovel?.id === novel?.id &&
-        (ctxActiveChap.id === chapter?.id ||
-          Number(ctxActiveChap.number) === Number(chapter?.number))
+        audioContextRef.current?.activeNovel?.id === curNovel?.id &&
+        (ctxActiveChap.id === curChapter?.id ||
+          Number(ctxActiveChap.number) === Number(curChapter?.number))
     );
     const ctxRealContent =
       isSameCtxChap && ctxActiveChap?.content && ctxActiveChap.content.trim().length > 0
         ? getCleanChapterContent(ctxActiveChap.content)
         : '';
     const propRealContent =
-      chapter?.content && chapter.content.trim().length > 0
-        ? getCleanChapterContent(chapter.content)
+      curChapter?.content && curChapter.content.trim().length > 0
+        ? getCleanChapterContent(curChapter.content)
         : '';
-    const bestImmediateContent = propRealContent || ctxRealContent;
+    const bestImmediateContent = isManualRetry ? '' : propRealContent || ctxRealContent;
 
-    if (lastFetchedChapterKeyRef.current === fetchKey) {
-      if (bestImmediateContent && !fullContent) {
-        setFullContent(bestImmediateContent);
-        if (!chapter.content && ctxRealContent) {
-          chapter.content = ctxRealContent;
+    if (!isManualRetry && lastFetchedChapterKeyRef.current === fetchKey) {
+      if (bestImmediateContent) {
+        setFullContent((prev) => prev || bestImmediateContent);
+        if (!curChapter.content && ctxRealContent) {
+          curChapter.content = ctxRealContent;
         }
+        setContentLoadError(null);
         setIsLoadingFullContent(false);
       }
       return;
@@ -250,23 +280,32 @@ export const ChapterReader: React.FC<ChapterReaderProps> = ({
     const initialIsReal = Boolean(bestImmediateContent);
     if (initialIsReal) {
       setFullContent(bestImmediateContent);
-      if (!chapter.content && ctxRealContent) {
-        chapter.content = ctxRealContent;
+      if (!curChapter.content && ctxRealContent) {
+        curChapter.content = ctxRealContent;
       }
+      setContentLoadError(null);
       setIsLoadingFullContent(false);
     } else {
       setFullContent('');
+      setContentLoadError(null);
       setIsLoadingFullContent(true);
     }
 
     let isCancelled = false;
-    if (novel?.id && (chapter?.id || chapter?.number !== undefined)) {
-      fetchFullChapterContent(novel.id, chapter.id, chapter.number, novel.updatedAt)
+    let didFinish = false;
+
+    if (curNovel?.id && (curChapter?.id || curChapter?.number !== undefined)) {
+      fetchFullChapterContent(curNovel.id, curChapter.id, curChapter.number, curNovel.updatedAt, {
+        bypassCache: isManualRetry,
+        maxRetries: 2,
+        retryDelayMs: 1000,
+      })
         .then((res) => {
+          didFinish = true;
           if (isCancelled) return;
           if (!res) {
             if (!initialIsReal) {
-              lastFetchedChapterKeyRef.current = '';
+              setFullContent('');
             }
             return;
           }
@@ -283,9 +322,9 @@ export const ChapterReader: React.FC<ChapterReaderProps> = ({
           ] as const;
           for (const key of audioKeys) {
             const incoming = typeof res[key] === 'string' ? res[key]!.trim() : '';
-            const existing = typeof chapter[key] === 'string' ? chapter[key]!.trim() : '';
+            const existing = typeof curChapter[key] === 'string' ? curChapter[key]!.trim() : '';
             if (incoming && incoming !== existing) {
-              chapter[key] = incoming;
+              curChapter[key] = incoming;
               foundAudioMeta = true;
             }
           }
@@ -295,72 +334,96 @@ export const ChapterReader: React.FC<ChapterReaderProps> = ({
           const cleanFetched = getCleanChapterContent(res.content);
           if (cleanFetched) {
             setFullContent(cleanFetched);
-            chapter.content = cleanFetched;
+            setContentLoadError(null);
+            curChapter.content = cleanFetched;
             if (res.wordCount) {
-              chapter.wordCount = res.wordCount;
+              curChapter.wordCount = res.wordCount;
             } else {
-              chapter.wordCount = cleanFetched.split(/\s+/).filter(Boolean)?.length || 0;
+              curChapter.wordCount = cleanFetched.split(/\s+/).filter(Boolean)?.length || 0;
             }
           } else if (!initialIsReal) {
             setFullContent('');
-            lastFetchedChapterKeyRef.current = '';
           }
         })
         .catch((err) => {
-          console.warn('Lỗi fetchFullChapterContent:', err);
+          didFinish = true;
+          console.warn('Lỗi fetchFullChapterContent (đã dừng sau tối đa 2 lần thử lại):', err);
           if (!isCancelled && !initialIsReal) {
-            lastFetchedChapterKeyRef.current = '';
+            setContentLoadError(
+              'Không thể tải nội dung chương do lỗi kết nối mạng. Vui lòng nhấn "Thử lại".'
+            );
           }
         })
         .finally(() => {
           if (!isCancelled) setIsLoadingFullContent(false);
         });
     } else {
+      didFinish = true;
       setIsLoadingFullContent(false);
     }
 
     return () => {
       isCancelled = true;
+      if (!didFinish && lastFetchedChapterKeyRef.current === fetchKey) {
+        lastFetchedChapterKeyRef.current = '';
+      }
     };
-  }, [novel?.id, chapter?.id, chapter?.number, chapter?.content, isAccessBlocked]);
+  }, [currentChapterKey, manualRetryTick]);
 
-  // Nếu màn hình bị tắt trong lúc chuyển chương khiến lần fetch nền trước bị rớt -> tự tải lại ngay khi bật màn hình
+  // Nếu màn hình bị tắt trong lúc chuyển chương khiến lần fetch nền trước bị rớt -> tự tải lại tối đa 1 lần khi bật màn hình
   useEffect(() => {
     if (typeof document === 'undefined') return;
     const handleVisibilityRecovery = () => {
       if (document.visibilityState !== 'visible') return;
-      if (isAccessBlocked || !novel?.id || (!chapter?.id && chapter?.number === undefined)) return;
+      const curNovel = novelRef.current;
+      const curChapter = chapterRef.current;
+      if (isAccessBlocked || !curNovel?.id || (!curChapter?.id && curChapter?.number === undefined)) return;
       if (fullContent && fullContent.trim().length > 0) return;
-      if (chapter?.content && chapter.content.trim().length > 0) {
-        setFullContent(getCleanChapterContent(chapter.content));
+      if (curChapter?.content && curChapter.content.trim().length > 0) {
+        setFullContent(getCleanChapterContent(curChapter.content));
+        setContentLoadError(null);
         setIsLoadingFullContent(false);
         return;
       }
       const ctxChap = audioContextRef.current?.activeChapter;
       if (
         ctxChap &&
-        audioContextRef.current?.activeNovel?.id === novel.id &&
-        (ctxChap.id === chapter.id || Number(ctxChap.number) === Number(chapter.number)) &&
+        audioContextRef.current?.activeNovel?.id === curNovel.id &&
+        (ctxChap.id === curChapter.id || Number(ctxChap.number) === Number(curChapter.number)) &&
         ctxChap.content &&
         ctxChap.content.trim().length > 0
       ) {
         const cleanCtx = getCleanChapterContent(ctxChap.content);
-        chapter.content = cleanCtx;
+        curChapter.content = cleanCtx;
         setFullContent(cleanCtx);
+        setContentLoadError(null);
         setIsLoadingFullContent(false);
         return;
       }
+      const recoveryKey = `${curNovel.id}::${curChapter.id || curChapter.number}`;
+      if (visibilityRecoveredKeyRef.current === recoveryKey) return;
+      visibilityRecoveredKeyRef.current = recoveryKey;
+
       setIsLoadingFullContent(true);
-      fetchFullChapterContent(novel.id, chapter.id, chapter.number, novel.updatedAt)
+      setContentLoadError(null);
+      fetchFullChapterContent(curNovel.id, curChapter.id, curChapter.number, curNovel.updatedAt, {
+        maxRetries: 2,
+        retryDelayMs: 1000,
+      })
         .then((res) => {
           const cleanFetched = getCleanChapterContent(res?.content);
           if (cleanFetched) {
-            chapter.content = cleanFetched;
-            if (res?.wordCount) chapter.wordCount = res.wordCount;
+            curChapter.content = cleanFetched;
+            if (res?.wordCount) curChapter.wordCount = res.wordCount;
             setFullContent(cleanFetched);
+            setContentLoadError(null);
           }
         })
-        .catch(() => {})
+        .catch(() => {
+          setContentLoadError(
+            'Không thể tải nội dung chương do lỗi kết nối mạng. Vui lòng nhấn "Thử lại".'
+          );
+        })
         .finally(() => {
           setIsLoadingFullContent(false);
         });
@@ -369,7 +432,7 @@ export const ChapterReader: React.FC<ChapterReaderProps> = ({
     return () => {
       document.removeEventListener('visibilitychange', handleVisibilityRecovery);
     };
-  }, [novel?.id, novel?.updatedAt, chapter?.id, chapter?.number, fullContent, isAccessBlocked]);
+  }, [currentChapterKey, fullContent, isAccessBlocked]);
 
   useEffect(() => {
     const handleAudioCacheRefresh = (e: Event) => {
@@ -1748,7 +1811,7 @@ export const ChapterReader: React.FC<ChapterReaderProps> = ({
       {/* Xóa bỏ thanh audio trùng lặp: Toàn bộ điều khiển audio tập trung vào AudioPlayerBar duy nhất */}
 
       {/* Main Chapter Content Body (Sans-serif flat layout) */}
-      <article className="max-w-3xl mx-auto px-4 sm:px-8 py-4 sm:py-8 relative select-none">
+      <article className="max-w-3xl mx-auto px-4 sm:px-8 pt-4 sm:pt-8 pb-24 relative select-none">
         {isOwnerOrAdmin && isScheduledPending && chapterPublishAt && (
           <div className="light-yellow-notice mb-4 px-4 py-3 rounded-2xl bg-amber-100 dark:bg-amber-100 border border-amber-300 text-amber-900 dark:text-amber-900 text-xs font-bold flex items-center justify-center gap-2 text-center">
             <Clock className="w-4 h-4 text-amber-900 shrink-0" />
@@ -1930,8 +1993,20 @@ export const ChapterReader: React.FC<ChapterReaderProps> = ({
             ) : (
               <div className="py-16 text-center text-slate-500 dark:text-slate-400 bg-slate-50/50 dark:bg-slate-900/30 rounded-2xl border border-dashed border-slate-200 dark:border-slate-800 p-8 my-4">
                 <BookOpen className="w-10 h-10 text-slate-300 dark:text-slate-600 mx-auto mb-3" />
-                <p className="font-bold text-slate-700 dark:text-slate-300 text-sm">Chương này chưa có nội dung văn bản</p>
-                <p className="text-xs text-slate-500 mt-1">Nội dung đang được tác giả / người đăng cập nhật. Quý độc giả vui lòng quay lại sau.</p>
+                <p className="font-bold text-slate-700 dark:text-slate-300 text-sm">
+                  {contentLoadError ? 'Không thể tải nội dung chương' : 'Chương này chưa có nội dung văn bản'}
+                </p>
+                <p className="text-xs text-slate-500 mt-1 max-w-md mx-auto">
+                  {contentLoadError || 'Nội dung có thể chưa được tải về đầy đủ hoặc đang được tác giả cập nhật.'}
+                </p>
+                <button
+                  type="button"
+                  onClick={handleManualRetryContent}
+                  className="mt-4 inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold shadow-sm transition-colors cursor-pointer"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  Thử lại
+                </button>
               </div>
             )
           ) : (
@@ -1950,14 +2025,18 @@ export const ChapterReader: React.FC<ChapterReaderProps> = ({
               </div>
 
               {/* KHỐI TRÌNH BÀY CHƯƠNG VIP: Thoáng đãng, rõ ràng, không dính chùm, chuẩn Dark & Light mode */}
-              <div className="p-6 sm:p-8 rounded-3xl bg-white dark:bg-slate-800/90 border-2 border-pink-200 dark:border-pink-900/50 shadow-xl text-center space-y-6 text-slate-900 dark:text-white">
+              {(() => {
+                const isLightOrSepiaReader =
+                  resolvedReaderTheme === 'light' || resolvedReaderTheme === 'sepia';
+                return (
+              <div className="locked-vip-card p-6 sm:p-8 rounded-3xl bg-white dark:bg-slate-800/90 border-2 border-pink-200 dark:border-pink-900/50 shadow-xl text-center space-y-6 text-slate-900 dark:text-white">
                 
                 {/* Huy hiệu khóa VIP nổi bật */}
                 <div className="flex flex-col items-center">
                   <div className="w-16 h-16 rounded-3xl bg-gradient-to-tr from-pink-500 via-rose-500 to-pink-600 text-white flex items-center justify-center shadow-lg shadow-pink-500/25 mb-3 ring-4 ring-pink-100 dark:ring-pink-950/50">
                     <Lock className="w-8 h-8 text-white" />
                   </div>
-                  <div className="inline-flex items-center gap-1.5 px-3.5 py-1 rounded-full bg-pink-100 dark:bg-pink-950/70 text-pink-700 dark:text-pink-300 text-xs font-black uppercase tracking-wider">
+                  <div className={`inline-flex items-center gap-1.5 px-3.5 py-1 rounded-full bg-pink-100 dark:bg-pink-950/70 text-xs font-black uppercase tracking-wider ${isLightOrSepiaReader ? 'text-pink-700 dark:!text-pink-200' : 'text-pink-700 dark:text-pink-300'}`}>
                     <Sparkles className="w-3.5 h-3.5" />
                     Chương VIP • Bản Quyền Đạo Tâm
                   </div>
@@ -1965,10 +2044,10 @@ export const ChapterReader: React.FC<ChapterReaderProps> = ({
 
                 {/* Tiêu đề chương & Lời giới thiệu */}
                 <div className="space-y-2">
-                  <h3 className="text-xl sm:text-2xl font-bold font-serif text-slate-900 dark:text-white" style={{ color: undefined }}>
+                  <h3 className={`text-xl sm:text-2xl font-bold font-serif ${isLightOrSepiaReader ? 'text-slate-900 dark:!text-white' : 'text-slate-900 dark:text-white'}`} style={{ color: undefined }}>
                     Chương {chapter.number}: {chapter.title.replace(/^Chương\s*\d+[:.]*\s*/i, '')}
                   </h3>
-                  <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-400 max-w-md mx-auto leading-relaxed">
+                  <p className={`text-xs sm:text-sm max-w-md mx-auto leading-relaxed ${isLightOrSepiaReader ? 'text-slate-600 dark:!text-slate-300' : 'text-slate-600 dark:text-slate-400'}`}>
                     Nội dung chương này đã được bảo hộ bản quyền. Mở khóa để đọc toàn bộ tác phẩm và trải nghiệm giọng đọc Audio mượt mà.
                   </p>
                 </div>
@@ -1976,15 +2055,15 @@ export const ChapterReader: React.FC<ChapterReaderProps> = ({
                 {/* Hộp thông tin giá chương & số dư ví khả dụng rõ ràng */}
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5 max-w-md mx-auto text-left">
                   <div className="p-4 rounded-2xl bg-pink-50/80 dark:bg-slate-700/60 border border-pink-200 dark:border-slate-600">
-                    <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">Giá mở khóa chương:</div>
-                    <div className="text-lg font-black text-pink-600 dark:text-pink-400 flex items-center gap-1 mt-0.5">
+                    <div className={`text-[11px] font-semibold ${isLightOrSepiaReader ? 'text-slate-500 dark:!text-slate-300' : 'text-slate-500 dark:text-slate-400'}`}>Giá mở khóa chương:</div>
+                    <div className={`text-lg font-black flex items-center gap-1 mt-0.5 ${isLightOrSepiaReader ? 'text-pink-600 dark:!text-white' : 'text-pink-600 dark:text-pink-400'}`}>
                       <Coins className="w-5 h-5 text-pink-500" />
                       {formatXu(chapterPrice)} Xu
                     </div>
                   </div>
                   <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-700/60 border border-slate-200 dark:border-slate-600">
-                    <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">Số dư ví khả dụng:</div>
-                    <div className="text-lg font-black text-slate-900 dark:text-white flex items-center gap-1 mt-0.5">
+                    <div className={`text-[11px] font-semibold ${isLightOrSepiaReader ? 'text-slate-500 dark:!text-slate-300' : 'text-slate-500 dark:text-slate-400'}`}>Số dư ví khả dụng:</div>
+                    <div className={`text-lg font-black flex items-center gap-1 mt-0.5 ${isLightOrSepiaReader ? 'text-slate-900 dark:!text-white' : 'text-slate-900 dark:text-white'}`}>
                       <Coins className="w-5 h-5 text-amber-500" />
                       {formatXu(totalSpendableXu)} Xu
                     </div>
@@ -1993,14 +2072,14 @@ export const ChapterReader: React.FC<ChapterReaderProps> = ({
 
                 {/* Banner trạng thái số dư ví */}
                 {totalSpendableXu >= chapterPrice ? (
-                  <div className="p-3 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300 text-xs font-bold flex items-center justify-center gap-2 max-w-md mx-auto">
-                    <CheckCircle2 className="w-4 h-4 text-emerald-600 flex-shrink-0" />
-                    <span>Số dư ví của bạn đủ để mở khóa chương này ngay lập tức.</span>
+                  <div className={`p-3 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-xs font-bold flex items-center justify-center gap-2 max-w-md mx-auto ${isLightOrSepiaReader ? 'text-emerald-700 dark:!text-emerald-300' : 'text-emerald-700 dark:text-emerald-300'}`}>
+                    <CheckCircle2 className={`w-4 h-4 flex-shrink-0 ${isLightOrSepiaReader ? 'text-emerald-600 dark:!text-emerald-300' : 'text-emerald-600'}`} />
+                    <span className={isLightOrSepiaReader ? 'text-emerald-700 dark:!text-emerald-300' : undefined}>Số dư ví của bạn đủ để mở khóa chương này ngay lập tức.</span>
                   </div>
                 ) : (
-                  <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300 text-xs font-bold flex items-center justify-center gap-2 max-w-md mx-auto">
-                    <AlertCircle className="w-4 h-4 text-rose-600 flex-shrink-0" />
-                    <span>Số dư ví chưa đủ (Cần thêm {formatXu(chapterPrice - totalSpendableXu)} Xu để mở khóa).</span>
+                  <div className={`p-3 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-xs font-bold flex items-center justify-center gap-2 max-w-md mx-auto ${isLightOrSepiaReader ? 'text-rose-700 dark:!text-rose-300' : 'text-rose-700 dark:text-rose-300'}`}>
+                    <AlertCircle className={`w-4 h-4 flex-shrink-0 ${isLightOrSepiaReader ? 'text-rose-600 dark:!text-rose-300' : 'text-rose-600'}`} />
+                    <span className={isLightOrSepiaReader ? 'text-rose-700 dark:!text-rose-300' : undefined}>Số dư ví chưa đủ (Cần thêm {formatXu(chapterPrice - totalSpendableXu)} Xu để mở khóa).</span>
                   </div>
                 )}
 
@@ -2010,7 +2089,7 @@ export const ChapterReader: React.FC<ChapterReaderProps> = ({
                     <button
                       onClick={handleQuickUnlockChapter}
                       disabled={isUnlockingDirectly}
-                      className="w-full sm:flex-1 min-h-[44px] py-3.5 px-5 rounded-2xl bg-gradient-to-r from-pink-500 via-rose-500 to-pink-600 hover:from-pink-600 hover:to-rose-700 text-white font-black text-xs sm:text-sm shadow-lg shadow-pink-500/25 flex items-center justify-center gap-2 transition-all hover:scale-[1.02] cursor-pointer disabled:opacity-50"
+                      className={`w-full sm:flex-1 min-h-[44px] py-3.5 px-5 rounded-2xl bg-gradient-to-r from-pink-500 via-rose-500 to-pink-600 hover:from-pink-600 hover:to-rose-700 font-black text-xs sm:text-sm shadow-lg shadow-pink-500/25 flex items-center justify-center gap-2 transition-all hover:scale-[1.02] cursor-pointer disabled:opacity-50 ${isLightOrSepiaReader ? '!text-white' : 'text-white'}`}
                     >
                       <Coins className="w-4 h-4 text-pink-100" />
                       <span>
@@ -2020,7 +2099,7 @@ export const ChapterReader: React.FC<ChapterReaderProps> = ({
                   ) : (
                     <button
                       onClick={onOpenTopUp}
-                      className="w-full sm:flex-1 min-h-[44px] py-3.5 px-5 rounded-2xl bg-gradient-to-r from-rose-600 via-pink-600 to-rose-700 hover:from-rose-500 hover:to-pink-500 text-white font-black text-xs sm:text-sm shadow-lg shadow-rose-600/25 flex items-center justify-center gap-2 transition-all hover:scale-[1.02] cursor-pointer"
+                      className={`w-full sm:flex-1 min-h-[44px] py-3.5 px-5 rounded-2xl bg-gradient-to-r from-rose-600 via-pink-600 to-rose-700 hover:from-rose-500 hover:to-pink-500 font-black text-xs sm:text-sm shadow-lg shadow-rose-600/25 flex items-center justify-center gap-2 transition-all hover:scale-[1.02] cursor-pointer ${isLightOrSepiaReader ? '!text-white' : 'text-white'}`}
                     >
                       <Coins className="w-4 h-4 text-amber-200" />
                       <span>Nạp Thêm Xu Vào Ví Ngay</span>
@@ -2029,23 +2108,25 @@ export const ChapterReader: React.FC<ChapterReaderProps> = ({
 
                   <button
                     onClick={() => onOpenVipPurchase(novel, chapter, 'full_book_only')}
-                    className="w-full sm:w-auto min-h-[44px] py-3.5 px-5 rounded-2xl bg-white dark:bg-slate-800 hover:bg-pink-50 dark:hover:bg-slate-700 border-2 border-pink-400 dark:border-pink-500 text-pink-600 dark:text-pink-400 font-extrabold text-xs sm:text-sm transition-all cursor-pointer whitespace-nowrap shadow-xs hover:scale-[1.02]"
+                    className={`w-full sm:w-auto min-h-[44px] py-3.5 px-5 rounded-2xl bg-white dark:bg-slate-800 hover:bg-pink-50 dark:hover:bg-slate-700 border-2 border-pink-400 dark:border-pink-500 font-extrabold text-xs sm:text-sm transition-all cursor-pointer whitespace-nowrap shadow-xs hover:scale-[1.02] ${isLightOrSepiaReader ? 'text-pink-600 dark:!text-white' : 'text-pink-600 dark:text-pink-400'}`}
                   >
                     Chốt Đơn Trọn Bộ &rarr;
                   </button>
                 </div>
 
                 {/* Hướng dẫn nạp xu phụ */}
-                <div className="pt-1 text-xs text-slate-500 dark:text-slate-400 flex items-center justify-center gap-2">
-                  <span>Cần nạp thêm xu vào ví?</span>
+                <div className={`pt-1 text-xs flex items-center justify-center gap-2 ${isLightOrSepiaReader ? 'text-slate-500 dark:!text-slate-300' : 'text-slate-500 dark:text-slate-400'}`}>
+                  <span className={isLightOrSepiaReader ? 'text-slate-500 dark:!text-slate-300' : undefined}>Cần nạp thêm xu vào ví?</span>
                   <button
                     onClick={onOpenTopUp}
-                    className="text-pink-600 dark:text-pink-400 hover:underline font-bold cursor-pointer"
+                    className={`hover:underline font-bold cursor-pointer ${isLightOrSepiaReader ? 'text-pink-600 dark:!text-white' : 'text-pink-600 dark:text-pink-400'}`}
                   >
                     Nạp Xu Ngay
                   </button>
                 </div>
               </div>
+                );
+              })()}
             </div>
           )}
         </div>

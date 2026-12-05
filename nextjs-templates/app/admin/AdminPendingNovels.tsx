@@ -1,12 +1,12 @@
 "use client";
 
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useCallback } from "react";
 import { 
   collection, 
   query, 
   where, 
   orderBy, 
-  onSnapshot, 
+  limit,
   doc, 
   updateDoc, 
   deleteDoc,
@@ -25,6 +25,7 @@ import {
   FileText, 
   Clock, 
   BookOpen, 
+  RefreshCw,
   X 
 } from "lucide-react";
 
@@ -70,13 +71,40 @@ export interface AdminPendingNovelsProps {
  * COMPONENT: HIỂN THỊ DANH SÁCH TRUYỆN CHỜ DUYỆT (NEXT.JS CLIENT COMPONENT)
  * 
  * ĐÁP ỨNG ĐẦY ĐỦ CÁC TIÊU CHUẨN KỸ THUẬT:
- * 1. Đồng bộ Real-time (onSnapshot): Thay thế getDocs(), chỉ lấy truyện có status == 'pending'
- * 2. Cập nhật tức thì: Khi admin A bấm Từ chối / Xóa / Ẩn, admin B tự động thấy truyện biến mất
- * 3. Tối ưu Quota Spark: BẮT BUỘC có hàm cleanup unsubscribe() trong useEffect, chỉ đọc metadata
- * 4. Phân quyền: Chỉ 2 email (hoaamcac@gmail.com, meoyeutien22@gmail.com) mới được mount onSnapshot
- * 5. Báo lỗi bằng Banner nền VÀNG (tuyệt đối không dùng màu đỏ). Nút thao tác giữ tone HỒNG chủ đạo
+ * 1. Tối ưu Quota Spark: Sử dụng getDocs() kết hợp cache sessionStorage (TTL 60s), KHÔNG dùng onSnapshot
+ * 2. Chỉ lấy truyện có status == 'pending' và metadata cơ bản (không kéo nội dung chương)
+ * 3. Phân quyền: Chỉ 2 email (hoaamcac@gmail.com, meoyeutien22@gmail.com) mới được tải dữ liệu kiểm duyệt
+ * 4. Báo lỗi bằng Banner nền VÀNG (tuyệt đối không dùng màu đỏ). Nút thao tác giữ tone HỒNG chủ đạo
  * ==============================================================================
  */
+const PENDING_NOVELS_CACHE_KEY = "daotam_next_admin_pending_novels_v1";
+const PENDING_NOVELS_CACHE_TTL_MS = 60 * 1000;
+
+function writePendingNovelsCache(items: AdminNovelItem[]) {
+  try {
+    window.sessionStorage.setItem(
+      PENDING_NOVELS_CACHE_KEY,
+      JSON.stringify({ ts: Date.now(), items })
+    );
+  } catch {}
+}
+
+function readPendingNovelsCache(): AdminNovelItem[] | null {
+  try {
+    const raw = window.sessionStorage.getItem(PENDING_NOVELS_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { ts?: number; items?: AdminNovelItem[] };
+    if (
+      Array.isArray(parsed?.items) &&
+      typeof parsed.ts === "number" &&
+      Date.now() - parsed.ts < PENDING_NOVELS_CACHE_TTL_MS
+    ) {
+      return parsed.items;
+    }
+  } catch {}
+  return null;
+}
+
 export default function AdminPendingNovels({
   currentUserEmail,
   onApproveSuccess,
@@ -99,69 +127,64 @@ export default function AdminPendingNovels({
   const cleanEmail = currentUserEmail?.toLowerCase().trim() || "";
   const isAuthorized = AUTHORIZED_ADMIN_EMAILS.includes(cleanEmail);
 
-  useEffect(() => {
-    // 1. KIỂM TRA BẢO MẬT: Chỉ 2 email admin được phép mount onSnapshot
+  const fetchPendingNovels = useCallback(async (forceRefresh = false) => {
+    // 1. KIỂM TRA BẢO MẬT: Chỉ 2 email admin được phép tải dữ liệu kiểm duyệt
     if (!isAuthorized) {
       setIsLoading(false);
       setWarningMessage(
-        `Cảnh báo phân quyền: Tài khoản "${cleanEmail || "Khách"}" không được phép mount dữ liệu kiểm duyệt. Chỉ tài khoản Quản trị viên (${AUTHORIZED_ADMIN_EMAILS.join(", ")}) mới có quyền truy cập.`
+        `Cảnh báo phân quyền: Tài khoản "${cleanEmail || "Khách"}" không được phép xem dữ liệu kiểm duyệt. Chỉ tài khoản Quản trị viên (${AUTHORIZED_ADMIN_EMAILS.join(", ")}) mới có quyền truy cập.`
       );
       return;
+    }
+
+    if (!forceRefresh) {
+      const cached = readPendingNovelsCache();
+      if (cached) {
+        setNovels(cached);
+        setWarningMessage(null);
+        setIsLoading(false);
+        return;
+      }
     }
 
     setWarningMessage(null);
     setIsLoading(true);
 
     try {
-      // 2. QUERY CHỈ LẤY TRUYỆN STATUS == 'PENDING' & METADATA CƠ BẢN
+      // 2. QUERY CHỈ LẤY TRUYỆN STATUS == 'PENDING' & METADATA CƠ BẢN BẰNG getDocs (CÓ CACHE)
       const colRef = collection(db, "novel_submissions");
       const q = query(
         colRef,
         where("status", "==", "pending"),
-        orderBy("submittedAt", "desc")
+        orderBy("submittedAt", "desc"),
+        limit(50)
       );
 
-      // Bắt đầu lắng nghe thời gian thực onSnapshot
-      const unsubscribe = onSnapshot(
-        q,
-        (snapshot) => {
-          const list: AdminNovelItem[] = (snapshot?.docs || []).map((d) => {
-            const raw = (d.data() || {}) as Partial<AdminNovelItem>;
-            return {
-              ...(raw as AdminNovelItem),
-              id: d.id,
-              categories: Array.isArray(raw.categories) ? raw.categories : [],
-            };
-          });
-          setNovels(list);
-          setIsLoading(false);
-          setWarningMessage(null);
-        },
-        (error) => {
-          console.warn("[AdminPendingNovels] Lỗi Firestore onSnapshot:", error);
-          // Thông báo lỗi bằng BANNER NỀN MÀU VÀNG (tuyệt đối không dùng màu đỏ)
-          setWarningMessage(
-            `Cảnh báo đường truyền Firebase: ${error.message || "Không thể đồng bộ thời gian thực. Vui lòng kiểm tra lại kết nối mạng."}`
-          );
-          setIsLoading(false);
-        }
-      );
-
-      // 3. TỐI ƯU QUOTA ĐỌC (READS) CHO GÓI SPARK:
-      // BẮT BUỘC hàm dọn dẹp (cleanup function) ngắt onSnapshot ngay khi component unmount
-      return () => {
-        if (typeof unsubscribe === "function") {
-          unsubscribe();
-        }
-      };
+      const snapshot = await getDocs(q);
+      const list: AdminNovelItem[] = (snapshot?.docs || []).map((d) => {
+        const raw = (d.data() || {}) as Partial<AdminNovelItem>;
+        return {
+          ...(raw as AdminNovelItem),
+          id: d.id,
+          categories: Array.isArray(raw.categories) ? raw.categories : [],
+        };
+      });
+      setNovels(list);
+      writePendingNovelsCache(list);
+      setWarningMessage(null);
     } catch (err: any) {
-      console.error("Lỗi khởi tạo onSnapshot:", err);
+      console.warn("[AdminPendingNovels] Lỗi Firestore getDocs:", err);
       setWarningMessage(
-        `Cảnh báo hệ thống: ${err?.message || "Không thể khởi tạo bộ lắng nghe Firestore."}`
+        `Cảnh báo đường truyền Firebase: ${err?.message || "Không thể tải danh sách truyện chờ duyệt. Vui lòng thử lại."}`
       );
+    } finally {
       setIsLoading(false);
     }
   }, [cleanEmail, isAuthorized]);
+
+  useEffect(() => {
+    fetchPendingNovels(false);
+  }, [fetchPendingNovels]);
 
   // THAO TÁC 1: DUYỆT TRUYỆN (Tone màu hồng chủ đạo)
   const handleApprove = async (novel: AdminNovelItem) => {
@@ -169,8 +192,12 @@ export default function AdminPendingNovels({
     setProcessingId(novel.id);
     setWarningMessage(null);
 
-    // Cập nhật giao diện lập tức (Optimistic UI)
-    setNovels((prev) => prev.filter((n) => n.id !== novel.id));
+    // Cập nhật giao diện lập tức (Optimistic UI) & đồng bộ cache
+    setNovels((prev) => {
+      const next = prev.filter((n) => n.id !== novel.id);
+      writePendingNovelsCache(next);
+      return next;
+    });
 
     try {
       // Cập nhật status trên Firestore thành 'approved'
@@ -204,8 +231,12 @@ export default function AdminPendingNovels({
     setWarningMessage(null);
 
     const target = novels.find((n) => n.id === novelId);
-    // Gỡ khỏi state lập tức để giao diện Admin phản hồi ngay
-    setNovels((prev) => prev.filter((n) => n.id !== novelId));
+    // Gỡ khỏi state lập tức để giao diện Admin phản hồi ngay & đồng bộ cache
+    setNovels((prev) => {
+      const next = prev.filter((n) => n.id !== novelId);
+      writePendingNovelsCache(next);
+      return next;
+    });
     setRejectingId(null);
     setRejectReason("");
 
@@ -222,7 +253,13 @@ export default function AdminPendingNovels({
       setWarningMessage(
         `Cảnh báo từ chối thất bại: ${err?.message || "Không thể cập nhật Firestore."}`
       );
-      if (target) setNovels((prev) => [target, ...prev]);
+      if (target) {
+        setNovels((prev) => {
+          const next = [target, ...prev];
+          writePendingNovelsCache(next);
+          return next;
+        });
+      }
     } finally {
       setProcessingId(null);
     }
@@ -235,7 +272,11 @@ export default function AdminPendingNovels({
     setWarningMessage(null);
 
     const target = novels.find((n) => n.id === novelId);
-    setNovels((prev) => prev.filter((n) => n.id !== novelId));
+    setNovels((prev) => {
+      const next = prev.filter((n) => n.id !== novelId);
+      writePendingNovelsCache(next);
+      return next;
+    });
 
     try {
       const docRef = doc(db, "novel_submissions", novelId);
@@ -248,7 +289,13 @@ export default function AdminPendingNovels({
       setWarningMessage(
         `Cảnh báo ẩn truyện thất bại: ${err?.message || "Không thể cập nhật."}`
       );
-      if (target) setNovels((prev) => [target, ...prev]);
+      if (target) {
+        setNovels((prev) => {
+          const next = [target, ...prev];
+          writePendingNovelsCache(next);
+          return next;
+        });
+      }
     } finally {
       setProcessingId(null);
     }
@@ -265,7 +312,11 @@ export default function AdminPendingNovels({
     setWarningMessage(null);
 
     const target = novels.find((n) => n.id === novelId);
-    setNovels((prev) => prev.filter((n) => n.id !== novelId));
+    setNovels((prev) => {
+      const next = prev.filter((n) => n.id !== novelId);
+      writePendingNovelsCache(next);
+      return next;
+    });
 
     try {
       const docRef = doc(db, "novel_submissions", novelId);
@@ -275,7 +326,13 @@ export default function AdminPendingNovels({
       setWarningMessage(
         `Cảnh báo xóa thất bại: ${err?.message || "Không thể xóa document trên Firestore."}`
       );
-      if (target) setNovels((prev) => [target, ...prev]);
+      if (target) {
+        setNovels((prev) => {
+          const next = [target, ...prev];
+          writePendingNovelsCache(next);
+          return next;
+        });
+      }
     } finally {
       setProcessingId(null);
     }
@@ -327,15 +384,26 @@ export default function AdminPendingNovels({
       {/* Header thanh kiểm duyệt */}
       <div className="flex items-center justify-between gap-3 p-4 rounded-2xl bg-pink-50/80 border border-pink-200 text-xs text-slate-700 shadow-2xs flex-wrap">
         <div className="flex items-center gap-2">
-          <div className="w-2.5 h-2.5 rounded-full bg-emerald-500 animate-pulse" />
-          <span className="font-bold text-slate-900">Kênh Realtime onSnapshot:</span>
+          <div className="w-2.5 h-2.5 rounded-full bg-emerald-500" />
+          <span className="font-bold text-slate-900">Chế độ tối ưu Quota (getDocs + Cache):</span>
           <span className="text-pink-700 font-semibold">
-            Đồng bộ thời gian thực giữa các tài khoản Admin • Tự động ngắt kết nối khi rời trang
+            Tải theo yêu cầu, tiết kiệm lượt đọc Firestore
           </span>
         </div>
-        <span className="px-3 py-1 rounded-full text-xs font-black bg-pink-600 text-white shadow-xs">
-          {novels?.length || 0} truyện chờ duyệt
-        </span>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => fetchPendingNovels(true)}
+            disabled={isLoading}
+            className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold bg-white hover:bg-pink-100 text-pink-700 border border-pink-200 transition cursor-pointer disabled:opacity-50"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? "animate-spin" : ""}`} />
+            <span>Làm mới</span>
+          </button>
+          <span className="px-3 py-1 rounded-full text-xs font-black bg-pink-600 text-white shadow-xs">
+            {novels?.length || 0} truyện chờ duyệt
+          </span>
+        </div>
       </div>
 
       {/* Trạng thái tải */}

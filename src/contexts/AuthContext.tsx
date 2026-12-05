@@ -283,8 +283,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const refreshNotifications = useCallback(async (): Promise<UserNotification[]> => {
     const currentUser = auth.currentUser;
     if (!currentUser) return [];
+    const docId = userRef.current?.id && userRef.current.id !== 'guest' ? userRef.current.id : currentUser.uid;
+    const alternateDocId = docId !== currentUser.uid ? docId : undefined;
     try {
-      const freshCollectionNotifs = await fetchUserNotificationsFromCollection(currentUser.uid);
+      const freshCollectionNotifs = await fetchUserNotificationsFromCollection(currentUser.uid, alternateDocId);
       let mergedResult: UserNotification[] = freshCollectionNotifs;
       setUser((prev) => {
         if (!prev || !prev.isLoggedIn) return prev;
@@ -307,6 +309,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     if (!currentUser) return [];
     const docId = userRef.current?.id && userRef.current.id !== 'guest' ? userRef.current.id : currentUser.uid;
     const targetUid = currentUser.uid;
+    const alternateDocId = docId !== targetUid ? docId : undefined;
 
     setUser((prev) => {
       if (!prev || !prev.isLoggedIn) return prev;
@@ -316,10 +319,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       };
     });
 
-    resetUserUnreadNotifCount(docId, currentUser.uid).catch(() => {});
+    resetUserUnreadNotifCount(docId, currentUser.uid, userRef.current?.email || currentUser.email).catch(() => {});
 
     try {
-      const freshCollectionNotifs = await fetchUserNotificationsFromCollection(targetUid);
+      const freshCollectionNotifs = await fetchUserNotificationsFromCollection(targetUid, alternateDocId);
       let mergedResult: UserNotification[] = freshCollectionNotifs;
       setUser((prev) => {
         if (!prev || !prev.isLoggedIn) return prev;
@@ -373,9 +376,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   }, [setUser]);
 
-  // Lắng nghe tức thì trường unreadNotifCount trên 1 document users/{currentUser.uid} (KHÔNG onSnapshot trên notifications)
-  const [liveAuthUid, setLiveAuthUid] = useState<string>('');
-  const [liveDocId, setLiveDocId] = useState<string>('');
+  // Lấy đúng Document ID chính thức (profile.id) sau khi syncUserProfile hoàn tất
+  const profileId =
+    user && user.isLoggedIn && user.id && user.id !== 'guest' ? user.id : '';
 
   useEffect(() => {
     setIsMounted(true);
@@ -394,14 +397,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       if (!effectiveFbUser) {
         clearSessionCachedProfile();
         userRef.current = null;
-        setLiveAuthUid('');
-        setLiveDocId('');
         setUserState(null);
         setLoading(false);
         return;
       }
-
-      setLiveAuthUid(effectiveFbUser.uid);
 
       // Ưu tiên dùng cache trong sessionStorage nếu còn hạn 10 phút (KHÔNG gọi getDocs notifications khi tải lại trang)
       const sessionCached = readSessionCachedProfile(effectiveFbUser.uid);
@@ -420,7 +419,6 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           clearLocalBanFlags();
         }
         userRef.current = normalizedCached;
-        setLiveDocId(normalizedCached.id);
         setUserState(normalizedCached);
         setLoading(false);
         return;
@@ -450,13 +448,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
         writeSessionCachedProfile(effectiveFbUser.uid, profile);
         userRef.current = profile;
-        setLiveDocId(profile.id);
         setUserState(profile);
       } catch (err) {
         console.error('Lỗi lấy profile từ Firestore trong onAuthStateChanged:', err);
         if (isActive) {
           userRef.current = null;
-          setLiveDocId('');
           setUserState(null);
         }
       } finally {
@@ -470,24 +466,22 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     };
   }, []);
 
-  // Theo dõi tức thì ĐÚNG 1 doc duy nhất trong users để cập nhật chấm đỏ unreadNotifCount (0 Reads trên collection notifications)
+  // Gắn DUY NHẤT 1 onSnapshot trên đúng document users/{profile.id} (0 Reads trên collection notifications)
+  // BẮT BUỘC: chỉ phụ thuộc [profileId], KHÔNG đưa currentUser vào dependency array, KHÔNG gọi updateDoc/setDoc trong callback
   useEffect(() => {
-    const currentUser = auth.currentUser;
-    if (!currentUser) return;
-    const targetDocId = liveDocId && liveDocId !== 'guest' ? liveDocId : liveAuthUid || currentUser.uid;
-    if (!targetDocId || targetDocId === 'guest') return;
+    if (!profileId) return;
 
     const unsubscribe = onSnapshot(
-      doc(db, 'users', targetDocId),
+      doc(db, 'users', profileId),
       (snap) => {
         if (!snap.exists()) return;
         const data = (snap.data() || {}) as Record<string, any>;
-        const nextUnread = Math.max(0, parseNumericValue(data.unreadNotifCount));
         const balances = extractXuBalances(data);
+        const nextUnread = Math.max(0, Number(data.unreadNotifCount || 0));
 
-        setUser((prev) => {
+        setUserState((prev) => {
           if (!prev || !prev.isLoggedIn) return prev;
-          const prevUnread = Math.max(0, Number(prev.unreadNotifCount ?? 0));
+          const prevUnread = Math.max(0, Number(prev.unreadNotifCount || 0));
           if (
             prevUnread === nextUnread &&
             prev.xuBalance === balances.xuBalance &&
@@ -495,23 +489,29 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           ) {
             return prev;
           }
-          return {
+          const updated: UserProfile = {
             ...prev,
-            unreadNotifCount: nextUnread,
             xuBalance: balances.xuBalance,
             authorEarnedXu: balances.authorEarnedXu,
+            unreadNotifCount: nextUnread,
           };
+          userRef.current = updated;
+          const fbUid = auth.currentUser?.uid;
+          if (fbUid) {
+            writeSessionCachedProfile(fbUid, updated);
+          }
+          return updated;
         });
       },
       (err) => {
-        console.warn(`Lỗi listener unreadNotifCount trên users/${targetDocId}:`, err?.message || err);
+        console.warn(`Lỗi listener onSnapshot trên users/${profileId}:`, err?.message || err);
       }
     );
 
     return () => {
       unsubscribe();
     };
-  }, [liveAuthUid, liveDocId, setUser]);
+  }, [profileId]);
 
   if (loading) {
     return (

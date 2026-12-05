@@ -5,7 +5,8 @@ import {
   updateNovelSubmissionStatusInFirestore, 
   deleteNovelSubmissionFromFirestore,
   fetchSubmissionChaptersFromFirestore,
-  upgradeAuthorAndSendNotification
+  upgradeAuthorAndSendNotification,
+  rejectNovelSubmissionAndNotify
 } from '../firebase/services';
 import { checkIsAdmin, ADMIN_EMAILS } from '../firebase/config';
 import {
@@ -115,10 +116,10 @@ export const AdminPendingNovelsList: React.FC<AdminPendingNovelsListProps> = ({
         await onApproveSubmission(sub.id);
       } else {
         await updateNovelSubmissionStatusInFirestore(sub.id, 'approved');
-        if (sub.submittedBy?.userId) {
+        if (sub.submittedBy?.userId || sub.submittedBy?.userEmail) {
           await upgradeAuthorAndSendNotification(
-            sub.submittedBy.userId,
-            sub.submittedBy.userEmail,
+            sub.submittedBy?.userId || '',
+            sub.submittedBy?.userEmail || '',
             sub.title,
             sub.id,
             sub.bankInfo
@@ -152,6 +153,14 @@ export const AdminPendingNovelsList: React.FC<AdminPendingNovelsListProps> = ({
     try {
       if (onRejectSubmission) {
         await onRejectSubmission(subId, finalReason);
+      } else if (targetSub && (targetSub.submittedBy?.userId || targetSub.submittedBy?.userEmail)) {
+        await rejectNovelSubmissionAndNotify(
+          subId,
+          targetSub.submittedBy?.userId || '',
+          targetSub.submittedBy?.userEmail || '',
+          targetSub.title,
+          finalReason
+        );
       } else {
         await updateNovelSubmissionStatusInFirestore(subId, 'rejected', finalReason);
       }

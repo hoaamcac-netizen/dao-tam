@@ -655,13 +655,14 @@ export const ClientLiveChat: React.FC<ClientLiveChatProps> = ({
           type="button"
           onClick={handleOpenChat}
           aria-label="Mở khung chat hỗ trợ Admin"
-          className="fixed bottom-4 right-4 sm:bottom-6 sm:right-6 z-[45] min-h-[44px] bg-pink-600 hover:bg-pink-700 text-white px-4 py-2.5 rounded-full shadow-xl shadow-pink-600/35 flex items-center justify-center gap-2 transition-all duration-200 hover:scale-105 active:scale-95 cursor-pointer border border-pink-400/40"
+          title="Hỗ trợ trực tuyến"
+          className="fixed bottom-4 right-4 sm:bottom-6 sm:right-6 z-[45] w-12 h-12 p-0 sm:w-auto sm:h-auto sm:min-h-[44px] bg-pink-600 hover:bg-pink-700 text-white sm:px-4 sm:py-2.5 rounded-full shadow-xl shadow-pink-600/35 flex items-center justify-center gap-2 transition-all duration-200 hover:scale-105 active:scale-95 cursor-pointer border border-pink-400/40"
         >
           <span className="relative flex items-center justify-center">
             <MessageSquare className="w-5 h-5 fill-current" />
             <span className="absolute -top-1 -right-1 w-2.5 h-2.5 rounded-full bg-emerald-400 ring-2 ring-pink-600" />
           </span>
-          <span className="text-xs font-bold whitespace-nowrap">
+          <span className="hidden sm:inline text-xs font-bold whitespace-nowrap">
             Hỗ trợ trực tuyến
           </span>
           {unreadAdminCount > 0 && (
