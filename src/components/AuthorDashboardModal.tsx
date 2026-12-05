@@ -116,8 +116,8 @@ export const AuthorDashboardModal: React.FC<AuthorDashboardModalProps> = ({
 
   // Rút tiền State
   const currentEarnedXu = user?.authorEarnedXu || 0;
-  const isEligible = currentEarnedXu >= 1000; // ĐỦ TRÊN 1000 XU MỚI ĐƯỢC RÚT
-  const [withdrawAmountXu, setWithdrawAmountXu] = useState<number>(() => Math.max(1000, Math.min(currentEarnedXu, 1000)));
+  const isEligible = currentEarnedXu >= 100000; // ĐỦ TỪ 100.000 XU MỚI ĐƯỢC RÚT
+  const [withdrawAmountXu, setWithdrawAmountXu] = useState<number>(100000);
   const [bankName, setBankName] = useState(user?.bankInfo?.bankName || '');
   const [accountNumber, setAccountNumber] = useState(user?.bankInfo?.accountNumber || '');
   const [accountHolder, setAccountHolder] = useState(user?.bankInfo?.accountHolder || '');
@@ -196,13 +196,13 @@ export const AuthorDashboardModal: React.FC<AuthorDashboardModalProps> = ({
       return;
     }
 
-    if (currentEarnedXu < 1000) {
-      setWithdrawErrMsg('Số dư nhuận bút của bạn cần đạt tối thiểu 1000 Xu để được quyền rút tiền.');
+    if (currentEarnedXu < 100000) {
+      setWithdrawErrMsg('Số dư nhuận bút của bạn cần đạt tối thiểu 100.000 Xu để được quyền rút tiền.');
       return;
     }
 
-    if (withdrawAmountXu < 1000) {
-      setWithdrawErrMsg('Số xu rút tối thiểu là 1000 Xu.');
+    if (!Number.isFinite(withdrawAmountXu) || withdrawAmountXu < 100000) {
+      setWithdrawErrMsg('Số xu rút tối thiểu là 100.000 Xu.');
       return;
     }
 
@@ -836,7 +836,7 @@ export const AuthorDashboardModal: React.FC<AuthorDashboardModalProps> = ({
                         ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
                         : 'bg-amber-500/20 text-amber-300 border-amber-500/40'
                     }`}>
-                      {isEligible ? '✅ Đủ điều kiện rút tiền' : `⚠️ Còn thiếu ${formatXu(1000 - currentEarnedXu)} Xu để rút`}
+                      {isEligible ? '✅ Đủ điều kiện rút tiền' : `⚠️ Còn thiếu ${formatXu(Math.max(0, 100000 - currentEarnedXu))} Xu để rút`}
                     </span>
                   </div>
                 </div>
@@ -849,7 +849,7 @@ export const AuthorDashboardModal: React.FC<AuthorDashboardModalProps> = ({
                 )}
 
                 {withdrawErrMsg && (
-                  <div className="p-3 rounded-xl bg-rose-500/20 border border-rose-500/40 text-rose-300 text-xs font-semibold flex items-center gap-2">
+                  <div className="p-3.5 rounded-xl bg-rose-500/20 border border-rose-500/40 text-rose-300 text-xs font-semibold flex items-center gap-2">
                     <AlertCircle className="w-4 h-4 text-rose-400" />
                     <span>{withdrawErrMsg}</span>
                   </div>
@@ -858,17 +858,17 @@ export const AuthorDashboardModal: React.FC<AuthorDashboardModalProps> = ({
                 {!isEligible ? (
                   <div className="p-4 rounded-xl bg-amber-950/20 border border-amber-500/30 text-xs text-amber-200/90 space-y-2">
                     <p>
-                      📌 <strong>Chính sách đầu tháng rút xu:</strong> Đầu tháng sau, tác giả và editor nhận xu từ các chương VIP độc giả mở khóa. Khi tích lũy đủ trên 1000 xu, bạn sẽ được quyền tạo lệnh rút xu.
+                      📌 <strong>Chính sách đầu tháng rút xu:</strong> Đầu tháng sau, tác giả và editor nhận xu từ các chương VIP độc giả mở khóa. Khi tích lũy đủ từ 100.000 Xu, bạn sẽ được quyền tạo lệnh rút xu.
                     </p>
                     <div className="w-full bg-slate-800 rounded-full h-2 overflow-hidden">
                       <div 
                         className="bg-amber-500 h-full rounded-full transition-all duration-300"
-                        style={{ width: `${Math.min(100, (currentEarnedXu / 1000) * 100)}%` }}
+                        style={{ width: `${Math.min(100, (currentEarnedXu / 100000) * 100)}%` }}
                       />
                     </div>
                     <div className="flex justify-between text-[11px] text-slate-400">
                       <span>Hiện tại: {formatXu(currentEarnedXu)} Xu</span>
-                      <span>Mục tiêu tối thiểu: 1.000 Xu</span>
+                      <span>Mục tiêu tối thiểu: 100.000 Xu</span>
                     </div>
                   </div>
                 ) : (
@@ -876,11 +876,11 @@ export const AuthorDashboardModal: React.FC<AuthorDashboardModalProps> = ({
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                       <div>
                         <label className="block text-xs font-bold text-slate-300 mb-1.5">
-                          Số Xu muốn rút (tối thiểu 1.000 Xu):
+                          Số Xu muốn rút (tối thiểu 100.000 Xu):
                         </label>
                         <input
                           type="number"
-                          min="1000"
+                          min="100000"
                           max={currentEarnedXu}
                           value={withdrawAmountXu}
                           onChange={(e) => setWithdrawAmountXu(Number(e.target.value))}

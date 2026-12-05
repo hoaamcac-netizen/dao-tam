@@ -61,11 +61,12 @@ export const WithdrawModal: React.FC<WithdrawModalProps> = ({
   withdrawalRequests = [],
   onSubmitWithdrawal,
 }) => {
+  const MIN_WITHDRAW_XU = 100000;
   const authorXu = user.authorEarnedXu || 0;
   const walletXu = user.xuBalance || 0;
   // Số xu khả dụng của người đăng truyện
   const currentEarnedXu = Math.max(authorXu, walletXu, authorXu + walletXu);
-  const isEligible = currentEarnedXu >= 1000;
+  const isEligible = currentEarnedXu >= MIN_WITHDRAW_XU;
 
   // Lọc lịch sử các yêu cầu rút tiền của tài khoản này
   const userWithdrawals = useMemo(() => {
@@ -87,7 +88,7 @@ export const WithdrawModal: React.FC<WithdrawModalProps> = ({
   // Tab: 'request' (Tạo lệnh rút) | 'history' (Lịch sử rút)
   const [activeTab, setActiveTab] = useState<'request' | 'history'>('request');
 
-  const [amountXu, setAmountXu] = useState<number>(() => Math.max(1000, Math.min(currentEarnedXu >= 1000 ? 1000 : currentEarnedXu, 1000)));
+  const [amountXu, setAmountXu] = useState<number>(MIN_WITHDRAW_XU);
   const [bankName, setBankName] = useState<string>(user.bankInfo?.bankName || '');
   const [accountNumber, setAccountNumber] = useState<string>(user.bankInfo?.accountNumber || '');
   const [accountHolder, setAccountHolder] = useState<string>(user.bankInfo?.accountHolder || '');
@@ -112,8 +113,8 @@ export const WithdrawModal: React.FC<WithdrawModalProps> = ({
       } else {
         setActiveTab('request');
       }
-      if (currentEarnedXu >= 1000 && amountXu < 1000) {
-        setAmountXu(1000);
+      if (amountXu < MIN_WITHDRAW_XU) {
+        setAmountXu(MIN_WITHDRAW_XU);
       }
     }
   }, [isOpen, hasPendingWithdrawal]);
@@ -136,12 +137,12 @@ export const WithdrawModal: React.FC<WithdrawModalProps> = ({
     }
 
     if (!isEligible) {
-      setErrorMessage('Số dư cần đạt tối thiểu 1000 Xu để tạo lệnh rút tiền.');
+      setErrorMessage('Số dư cần đạt tối thiểu 100.000 Xu để tạo lệnh rút tiền.');
       return;
     }
 
-    if (amountXu < 1000) {
-      setErrorMessage('Số xu rút tối thiểu là 1000 Xu.');
+    if (!Number.isFinite(amountXu) || amountXu < MIN_WITHDRAW_XU) {
+      setErrorMessage('Số xu rút tối thiểu là 100.000 Xu.');
       return;
     }
 
@@ -184,7 +185,7 @@ export const WithdrawModal: React.FC<WithdrawModalProps> = ({
                 Rút Xu Người Đăng Truyện
               </h3>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                Tối thiểu 1000 Xu • Tỷ lệ quy đổi: 1 Xu = 1 VNĐ
+                Tối thiểu 100.000 Xu • Tỷ lệ quy đổi: 1 Xu = 1 VNĐ
               </p>
             </div>
           </div>
@@ -264,7 +265,7 @@ export const WithdrawModal: React.FC<WithdrawModalProps> = ({
 
                 <div className="text-right">
                   <span className="inline-block text-[11px] font-bold px-2.5 py-1 rounded-full bg-pink-100 text-pink-800 dark:bg-pink-900/40 dark:text-pink-300 border border-pink-200 dark:border-pink-700/50">
-                    {isEligible ? '✅ Đủ điều kiện rút' : '⚠️ Cần tối thiểu 1000 Xu'}
+                    {isEligible ? '✅ Đủ điều kiện rút' : '⚠️ Cần tối thiểu 100.000 Xu'}
                   </span>
                 </div>
               </div>
@@ -295,13 +296,13 @@ export const WithdrawModal: React.FC<WithdrawModalProps> = ({
                 <div className="light-yellow-notice bg-amber-100 dark:bg-amber-100 border border-amber-300 rounded-2xl p-5 text-center space-y-3 text-amber-900 dark:text-amber-900">
                   <AlertCircle className="w-10 h-10 text-amber-900 mx-auto" />
                   <h4 className="text-base font-bold text-amber-900 dark:text-amber-900">
-                    Chưa Đạt Hạn Mức Tối Thiểu 1000 Xu
+                    Chưa Đạt Hạn Mức Tối Thiểu 100.000 Xu
                   </h4>
                   <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed max-w-md mx-auto">
-                    Theo quy định sàn Đạo Tâm, tác giả và editor cần tích lũy tối thiểu <strong>1000 Xu</strong> từ độc giả mua chương truyện VIP trước khi có thể yêu cầu rút tiền về tài khoản ngân hàng.
+                    Theo quy định sàn Đạo Tâm, tác giả và editor cần tích lũy tối thiểu <strong>100.000 Xu</strong> từ độc giả mua chương truyện VIP trước khi có thể yêu cầu rút tiền về tài khoản ngân hàng.
                   </p>
                   <div className="pt-2 text-xs font-semibold text-slate-500">
-                    Hiện bạn có: <span className="text-amber-600 font-bold">{currentEarnedXu.toLocaleString('vi-VN')} Xu</span> (còn thiếu {Math.max(0, 1000 - currentEarnedXu).toLocaleString('vi-VN')} Xu nữa).
+                    Hiện bạn có: <span className="text-amber-600 font-bold">{currentEarnedXu.toLocaleString('vi-VN')} Xu</span> (còn thiếu {Math.max(0, MIN_WITHDRAW_XU - currentEarnedXu).toLocaleString('vi-VN')} Xu nữa).
                   </div>
                   <button
                     type="button"
@@ -324,12 +325,12 @@ export const WithdrawModal: React.FC<WithdrawModalProps> = ({
                   {/* Amount to Withdraw */}
                   <div>
                     <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1.5">
-                      Số Xu Yêu Cầu Rút (Tối thiểu 1000 Xu):
+                      Số Xu Yêu Cầu Rút (Tối thiểu 100.000 Xu):
                     </label>
                     <div className="relative">
                       <input
                         type="number"
-                        min="1000"
+                        min={MIN_WITHDRAW_XU}
                         max={currentEarnedXu}
                         step="1"
                         value={amountXu}
@@ -343,32 +344,30 @@ export const WithdrawModal: React.FC<WithdrawModalProps> = ({
                     </div>
 
                     {/* Quick Select Buttons */}
-                    <div className="flex items-center gap-2 mt-2">
+                    <div className="flex flex-wrap items-center gap-2 mt-2">
                       <button
                         type="button"
-                        onClick={() => setAmountXu(1000)}
+                        onClick={() => setAmountXu(100000)}
                         className="px-2.5 py-1 text-[11px] font-semibold rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 cursor-pointer"
                       >
-                        1.000 Xu (1.000đ)
+                        100.000 Xu (100.000đ)
                       </button>
-                      {currentEarnedXu >= 10000 && (
-                        <button
-                          type="button"
-                          onClick={() => setAmountXu(10000)}
-                          className="px-2.5 py-1 text-[11px] font-semibold rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 cursor-pointer"
-                        >
-                          10.000 Xu (10.000đ)
-                        </button>
-                      )}
-                      {currentEarnedXu >= 50000 && (
-                        <button
-                          type="button"
-                          onClick={() => setAmountXu(50000)}
-                          className="px-2.5 py-1 text-[11px] font-semibold rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 cursor-pointer"
-                        >
-                          50.000 Xu (50.000đ)
-                        </button>
-                      )}
+                      <button
+                        type="button"
+                        disabled={currentEarnedXu < 200000}
+                        onClick={() => setAmountXu(200000)}
+                        className="px-2.5 py-1 text-[11px] font-semibold rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                      >
+                        200.000 Xu (200.000đ)
+                      </button>
+                      <button
+                        type="button"
+                        disabled={currentEarnedXu < 500000}
+                        onClick={() => setAmountXu(500000)}
+                        className="px-2.5 py-1 text-[11px] font-semibold rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                      >
+                        500.000 Xu (500.000đ)
+                      </button>
                       <button
                         type="button"
                         onClick={() => setAmountXu(currentEarnedXu)}
@@ -484,7 +483,7 @@ export const WithdrawModal: React.FC<WithdrawModalProps> = ({
                   <div className="pt-3">
                     <button
                       type="submit"
-                      disabled={!isBankInfoComplete || amountXu < 1000 || amountXu > currentEarnedXu || hasPendingWithdrawal}
+                      disabled={!isBankInfoComplete || amountXu < MIN_WITHDRAW_XU || amountXu > currentEarnedXu || hasPendingWithdrawal}
                       className="w-full py-3.5 rounded-2xl bg-gradient-to-r from-pink-600 via-rose-600 to-pink-500 hover:from-pink-500 hover:to-rose-400 text-white font-black text-sm shadow-lg shadow-pink-600/30 flex items-center justify-center gap-2 cursor-pointer transition-all hover:scale-101 disabled:opacity-50 disabled:cursor-not-allowed"
                     >
                       <Coins className="w-4 h-4" />

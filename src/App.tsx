@@ -525,6 +525,9 @@ function DaoTamApp() {
       setIsAccountModalOpen(true);
       return false;
     }
+    if (!Number.isFinite(amountXu) || amountXu < 5000 || amountXu > 100000) {
+      return false;
+    }
     if ((user.xuBalance || 0) < amountXu) {
       setIsTopUpOpen(true);
       return false;
@@ -1865,6 +1868,16 @@ function DaoTamApp() {
 
     if (!user.isLoggedIn || !user.id || user.id === 'guest') {
       setIsAccountModalOpen(true);
+      return;
+    }
+
+    if (!Number.isFinite(data.amountXu) || data.amountXu < 100000) {
+      setGlobalBanner({
+        id: `banner-${Date.now()}`,
+        type: 'error',
+        message: 'Số xu rút tối thiểu là 100.000 Xu.',
+      });
+      setTimeout(() => setGlobalBanner(null), 5000);
       return;
     }
 

@@ -1,5 +1,5 @@
-import React, { useState } from 'react';
-import { X, DollarSign, Heart, Sparkles, Coins, CheckCircle2 } from 'lucide-react';
+import React, { useState, useEffect } from 'react';
+import { X, DollarSign, Sparkles, Coins, CheckCircle2, AlertCircle } from 'lucide-react';
 import { Novel, UserProfile } from '../types';
 import { CreatorProfileData } from './CreatorProfile';
 import { formatXu } from '../utils/rulesAndVoices';
@@ -14,7 +14,9 @@ interface DonateModalProps {
   onOpenTopUp: () => void;
 }
 
-const PRESET_AMOUNTS = [10, 20, 50, 100, 200];
+const MIN_DONATE_XU = 5000;
+const MAX_DONATE_XU = 100000;
+const PRESET_AMOUNTS = [5000, 10000, 20000, 50000, 100000];
 
 export const DonateModal: React.FC<DonateModalProps> = ({
   isOpen,
@@ -25,21 +27,52 @@ export const DonateModal: React.FC<DonateModalProps> = ({
   onDonateXu,
   onOpenTopUp,
 }) => {
-  const [selectedAmount, setSelectedAmount] = useState<number>(20);
+  const [selectedAmount, setSelectedAmount] = useState<number>(MIN_DONATE_XU);
   const [customAmount, setCustomAmount] = useState<string>('');
   const [isCustom, setIsCustom] = useState(false);
   const [message, setMessage] = useState('Ủng hộ người đăng / tác giả ra chương đều tay và nhiều kiệt tác mới nhé!');
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (isOpen) {
+      setSelectedAmount(MIN_DONATE_XU);
+      setCustomAmount('');
+      setIsCustom(false);
+      setErrorMessage(null);
+      setSuccessMessage(null);
+    }
+  }, [isOpen]);
 
   if (!isOpen || !creator) return null;
 
-  const actualAmount = isCustom ? Number(customAmount) || 0 : selectedAmount;
-  const hasEnoughXu = user.xuBalance >= actualAmount;
+  const parsedCustom = Number(customAmount);
+  const actualAmount = isCustom ? (Number.isFinite(parsedCustom) ? parsedCustom : 0) : selectedAmount;
+  const isAmountValid = Number.isFinite(actualAmount) && actualAmount >= MIN_DONATE_XU && actualAmount <= MAX_DONATE_XU;
+  const liveRangeError =
+    isCustom && customAmount.trim() !== ''
+      ? actualAmount < MIN_DONATE_XU
+        ? 'Số Xu ủng hộ tối thiểu là 5.000 Xu.'
+        : actualAmount > MAX_DONATE_XU
+        ? 'Số Xu ủng hộ tối đa là 100.000 Xu mỗi lần.'
+        : null
+      : null;
+  const displayedError = errorMessage || liveRangeError;
+  const hasEnoughXu = (user.xuBalance || 0) >= actualAmount;
 
   const handleConfirmDonate = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (actualAmount <= 0) return;
+    setErrorMessage(null);
+
+    if (!Number.isFinite(actualAmount) || actualAmount < MIN_DONATE_XU) {
+      setErrorMessage('Số Xu ủng hộ tối thiểu là 5.000 Xu. Vui lòng nhập từ 5.000 đến 100.000 Xu.');
+      return;
+    }
+    if (actualAmount > MAX_DONATE_XU) {
+      setErrorMessage('Số Xu ủng hộ tối đa là 100.000 Xu mỗi lần. Vui lòng nhập từ 5.000 đến 100.000 Xu.');
+      return;
+    }
     if (!hasEnoughXu) {
       onOpenTopUp();
       return;
@@ -109,7 +142,7 @@ export const DonateModal: React.FC<DonateModalProps> = ({
               </p>
             </div>
           ) : (
-            <form onSubmit={handleConfirmDonate} className="space-y-4">
+            <form onSubmit={handleConfirmDonate} noValidate className="space-y-4">
               {/* Wallet Balance Display */}
               <div className="p-3 rounded-2xl bg-slate-50 dark:bg-slate-800 flex items-center justify-between text-xs">
                 <span className="text-slate-600 dark:text-slate-400 font-medium">Số dư ví của bạn:</span>
@@ -124,7 +157,7 @@ export const DonateModal: React.FC<DonateModalProps> = ({
                 <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-2">
                   Chọn mức Xu ủng hộ:
                 </label>
-                <div className="grid grid-cols-5 gap-2">
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
                   {(PRESET_AMOUNTS || []).map((amt) => {
                     const active = !isCustom && selectedAmount === amt;
                     return (
@@ -134,8 +167,9 @@ export const DonateModal: React.FC<DonateModalProps> = ({
                         onClick={() => {
                           setSelectedAmount(amt);
                           setIsCustom(false);
+                          setErrorMessage(null);
                         }}
-                        className={`py-2 rounded-xl text-xs font-bold transition-all cursor-pointer ${
+                        className={`py-2 px-2 rounded-xl text-xs font-bold transition-all cursor-pointer whitespace-nowrap ${
                           active
                             ? 'bg-rose-600 text-white shadow-md shadow-rose-600/30 ring-2 ring-rose-500'
                             : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
@@ -151,25 +185,38 @@ export const DonateModal: React.FC<DonateModalProps> = ({
               {/* Custom Amount Field */}
               <div>
                 <label className="block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1">
-                  Hoặc nhập số Xu tùy chọn:
+                  Hoặc nhập số Xu tùy chọn (từ 5.000 đến 100.000 Xu):
                 </label>
                 <div className="relative">
                   <input
                     type="number"
-                    min="1"
-                    placeholder="Số Xu khác..."
+                    min={MIN_DONATE_XU}
+                    max={MAX_DONATE_XU}
+                    step="1000"
+                    placeholder="Nhập từ 5.000 đến 100.000 Xu..."
                     value={customAmount}
                     onChange={(e) => {
                       setCustomAmount(e.target.value);
                       setIsCustom(true);
+                      setErrorMessage(null);
                     }}
                     onFocus={() => setIsCustom(true)}
-                    className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-xs text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-rose-500"
+                    className={`w-full bg-slate-50 dark:bg-slate-800 border rounded-xl px-3 py-2 pr-10 text-xs text-slate-900 dark:text-white focus:outline-none focus:ring-2 ${
+                      displayedError
+                        ? 'border-rose-500 focus:ring-rose-500'
+                        : 'border-slate-200 dark:border-slate-700 focus:ring-rose-500'
+                    }`}
                   />
                   <span className="absolute right-3 top-1/2 -translate-y-1/2 text-xs text-slate-400 font-semibold">
                     Xu
                   </span>
                 </div>
+                {displayedError && (
+                  <div className="mt-1.5 flex items-center gap-1.5 text-[11px] font-semibold text-rose-600 dark:text-rose-400">
+                    <AlertCircle className="w-3.5 h-3.5 flex-shrink-0" />
+                    <span>{displayedError}</span>
+                  </div>
+                )}
               </div>
 
               {/* Message to Creator */}
@@ -188,10 +235,18 @@ export const DonateModal: React.FC<DonateModalProps> = ({
 
               {/* Action Buttons */}
               <div className="pt-2">
-                {hasEnoughXu ? (
+                {!isAmountValid ? (
                   <button
                     type="submit"
-                    disabled={isSubmitting || actualAmount <= 0}
+                    className="w-full py-2.5 rounded-xl bg-gradient-to-r from-rose-600 to-pink-600 hover:from-rose-500 hover:to-pink-500 text-white font-bold text-xs shadow-md shadow-rose-600/30 flex items-center justify-center gap-2 cursor-pointer transition-all opacity-75"
+                  >
+                    <DollarSign className="w-4 h-4 stroke-[2.5]" />
+                    <span>Xác Nhận Ủng Hộ (Tối thiểu 5.000 - Tối đa 100.000 Xu)</span>
+                  </button>
+                ) : hasEnoughXu ? (
+                  <button
+                    type="submit"
+                    disabled={isSubmitting}
                     className="w-full py-2.5 rounded-xl bg-gradient-to-r from-rose-600 to-pink-600 hover:from-rose-500 hover:to-pink-500 text-white font-bold text-xs shadow-md shadow-rose-600/30 flex items-center justify-center gap-2 cursor-pointer transition-all disabled:opacity-50"
                   >
                     <DollarSign className="w-4 h-4 stroke-[2.5]" />

@@ -2494,6 +2494,9 @@ export async function createWithdrawalWithTransaction(params: {
     throw new Error('Vui lòng đăng nhập để thực hiện lệnh rút Xu.');
   }
   const { userId, amountXu, bankInfo } = params;
+  if (!Number.isFinite(amountXu) || amountXu < 100000) {
+    throw new Error('Số xu rút tối thiểu là 100.000 Xu.');
+  }
   const userRef = doc(db, 'users', userId);
   return await runTransaction(db, async (transaction) => {
     const snap = await transaction.get(userRef);
@@ -2503,6 +2506,9 @@ export async function createWithdrawalWithTransaction(params: {
     const data = snap.data() as Record<string, any>;
     const balances = extractXuBalances(data);
     const total = balances.authorEarnedXu + balances.xuBalance;
+    if (total < 100000) {
+      throw new Error('Số dư khả dụng cần đạt tối thiểu 100.000 Xu để tạo lệnh rút.');
+    }
     if (total < amountXu) {
       throw new Error('Số dư Xu không đủ để thực hiện lệnh rút này.');
     }
@@ -7720,6 +7726,9 @@ export async function updateCreatorApplicationStatusInFirestore(
 export async function createWithdrawalRequestInFirestore(
   requestData: Omit<WithdrawalRequest, 'id' | 'createdAt' | 'status'>
 ): Promise<WithdrawalRequest> {
+  if (!Number.isFinite(requestData.amountXu) || requestData.amountXu < 100000) {
+    throw new Error('Số xu rút tối thiểu là 100.000 Xu.');
+  }
   const path = 'withdrawal_requests';
   try {
     const newDocRef = doc(collection(db, path));
@@ -8621,75 +8630,185 @@ export async function processDonationInFirestore(params: {
     message,
   } = params;
 
-  // 1. Chuẩn bị thông báo & tìm chính xác tài khoản tác giả / người đăng truyện trước khi chạy transaction
+  if (!Number.isFinite(amountXu) || amountXu < 5000 || amountXu > 100000) {
+    throw new Error('Số Xu ủng hộ phải từ 5.000 Xu đến tối đa 100.000 Xu.');
+  }
+
+  // 1. Chuẩn bị thông báo & tìm chính xác tài khoản chính của tác giả / người đăng truyện bằng cùng logic selectCanonicalUserDoc
   const donorRef = doc(db, 'users', donorUserId);
   const targetLabel = novelTitle ? `cho người đăng truyện "${novelTitle}" (${creatorName})` : `cho tác giả/người đăng "${creatorName}"`;
   const donorNotif: UserNotification = {
     id: `donate-sent-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-    title: `🎁 Đã ủng hộ -${amountXu} Xu`,
-    message: `Bạn vừa gửi tặng ${amountXu} Xu ${targetLabel}. Lời nhắn: "${message}".`,
+    title: `🎁 Đã ủng hộ -${formatXu(amountXu)} Xu`,
+    message: `Bạn vừa gửi tặng ${formatXu(amountXu)} Xu ${targetLabel}. Lời nhắn: "${message}".`,
     type: 'payout',
     createdAt: Date.now(),
     isRead: false,
     novelId,
   };
 
-  let creatorDocRef: any = null;
-  let targetCreatorUid: string | null = null;
+  const matchedCreatorDocsMap = new Map<string, { ref: any; id: string; data: Record<string, any> }>();
+  const addMatchedCreatorDoc = (ref: any, id: string, data: any) => {
+    if (!id || !data) return;
+    if (!matchedCreatorDocsMap.has(id)) {
+      matchedCreatorDocsMap.set(id, { ref, id, data: data as Record<string, any> });
+    }
+  };
 
-  const candidateIds = [
-    uploaderUserId,
-    creatorId && !creatorId.startsWith('creator-') && !creatorId.startsWith('author-') ? creatorId : null,
-  ].filter(Boolean) as string[];
+  const candidateIds: string[] = [];
+  const addCandidateId = (val?: string | null) => {
+    const clean = String(val || '').trim();
+    if (
+      clean &&
+      !clean.includes(' ') &&
+      clean.toLowerCase() !== 'guest' &&
+      clean.toLowerCase() !== 'creator' &&
+      clean.toLowerCase() !== 'author' &&
+      !clean.toLowerCase().startsWith('creator-') &&
+      !clean.toLowerCase().startsWith('author-') &&
+      !candidateIds.includes(clean)
+    ) {
+      candidateIds.push(clean);
+    }
+  };
+
+  addCandidateId(uploaderUserId);
+  addCandidateId(creatorId);
+
+  const rawEmails: string[] = [];
+  const addCandidateEmail = (val?: string | null) => {
+    const clean = String(val || '').trim();
+    if (clean && clean.includes('@') && !rawEmails.includes(clean)) {
+      rawEmails.push(clean);
+    }
+  };
+  addCandidateEmail(uploaderEmail);
+  addCandidateEmail(creatorEmail);
+
+  // Nếu thiếu UID hoặc Email và có novelId -> tra cứu trực tiếp document truyện trên Firestore
+  if (novelId && (candidateIds.length === 0 || rawEmails.length === 0)) {
+    try {
+      let novelSnap = await getDoc(doc(db, 'novels', novelId));
+      if (!novelSnap.exists()) {
+        novelSnap = await getDoc(doc(db, 'stories', novelId));
+      }
+      if (novelSnap.exists()) {
+        const nd = novelSnap.data() as Record<string, any>;
+        addCandidateId(nd.authorId);
+        addCandidateId(nd.uploaderId);
+        addCandidateId(nd.userId);
+        addCandidateId(nd.createdBy);
+        addCandidateId(nd.creatorId);
+        addCandidateId(nd.submittedBy?.userId);
+        addCandidateEmail(nd.authorEmail);
+        addCandidateEmail(nd.uploaderEmail);
+        addCandidateEmail(nd.creatorEmail);
+        addCandidateEmail(nd.submittedBy?.userEmail);
+        addCandidateEmail(nd.email);
+      }
+    } catch {}
+  }
 
   for (const cid of candidateIds) {
     try {
       const snap = await getDoc(doc(db, 'users', cid));
       if (snap.exists()) {
-        creatorDocRef = snap.ref;
-        targetCreatorUid = cid;
-        break;
+        addMatchedCreatorDoc(snap.ref, snap.id, snap.data());
       }
-    } catch (e) {}
+      const uidSnap = await getDocs(query(collection(db, 'users'), where('uid', '==', cid)));
+      uidSnap.docs.forEach((d) => addMatchedCreatorDoc(d.ref, d.id, d.data()));
+    } catch {}
   }
 
-  const candidateEmails = [uploaderEmail, creatorEmail].filter(Boolean).map((e) => e!.trim().toLowerCase());
-  if (!creatorDocRef && (candidateEmails?.length || 0) > 0) {
-    for (const em of candidateEmails) {
-      try {
-        const qEmail = query(collection(db, 'users'), where('email', '==', em));
-        const snapEmail = await getDocs(qEmail);
-        if (!snapEmail.empty) {
-          creatorDocRef = snapEmail.docs[0].ref;
-          targetCreatorUid = snapEmail.docs[0].id;
-          break;
+  // Bổ sung email từ các doc đã khớp UID để gom đầy đủ toàn bộ doc cùng email trước khi chọn doc chính
+  for (const item of matchedCreatorDocsMap.values()) {
+    addCandidateEmail(item.data?.email);
+  }
+
+  const normalizedEmails = Array.from(
+    new Set(
+      rawEmails.flatMap((em) => [em.toLowerCase(), em]).filter(Boolean)
+    )
+  );
+  for (const em of normalizedEmails) {
+    try {
+      const snapEmail = await getDocs(query(collection(db, 'users'), where('email', '==', em)));
+      snapEmail.docs.forEach((d) => addMatchedCreatorDoc(d.ref, d.id, d.data()));
+      const lowerEm = em.toLowerCase();
+      const legacyId = `usr-${lowerEm.replace(/[^a-zA-Z0-9]/g, '_')}`;
+      if (!matchedCreatorDocsMap.has(legacyId)) {
+        const legacySnap = await getDoc(doc(db, 'users', legacyId));
+        if (legacySnap.exists()) {
+          addMatchedCreatorDoc(legacySnap.ref, legacySnap.id, legacySnap.data());
         }
-      } catch (e) {}
-    }
+      }
+    } catch {}
   }
 
-  if (!creatorDocRef && creatorName) {
+  if (matchedCreatorDocsMap.size === 0 && creatorName) {
     try {
       const qName = query(collection(db, 'users'), where('displayName', '==', creatorName.trim()));
       const snapName = await getDocs(qName);
       if (!snapName.empty) {
-        creatorDocRef = snapName.docs[0].ref;
-        targetCreatorUid = snapName.docs[0].id;
+        snapName.docs.forEach((d) => addMatchedCreatorDoc(d.ref, d.id, d.data()));
       } else {
         const allUsers = await getDocs(collection(db, 'users'));
+        const target = creatorName.trim().toLowerCase();
         for (const d of allUsers.docs) {
-          const u = d.data() as UserProfile;
-          const uName = (u.displayName || '').trim().toLowerCase();
-          const target = creatorName.trim().toLowerCase();
+          const u = d.data() as Record<string, any>;
+          const uName = String(u.displayName || '').trim().toLowerCase();
           if (uName && target && (uName === target || target.includes(uName) || uName.includes(target))) {
-            creatorDocRef = d.ref;
-            targetCreatorUid = d.id;
-            break;
+            addMatchedCreatorDoc(d.ref, d.id, u);
           }
         }
       }
-    } catch (e) {}
+      // Nếu tìm thấy theo displayName và có email -> quét thêm các doc cùng email
+      for (const item of matchedCreatorDocsMap.values()) {
+        const em = String(item.data?.email || '').trim().toLowerCase();
+        if (em && !normalizedEmails.includes(em)) {
+          const snapEmail = await getDocs(query(collection(db, 'users'), where('email', '==', em)));
+          snapEmail.docs.forEach((d) => addMatchedCreatorDoc(d.ref, d.id, d.data()));
+        }
+      }
+    } catch {}
   }
+
+  const matchedCreatorDocs = Array.from(matchedCreatorDocsMap.values());
+  // Bỏ qua các doc có mergedInto, isLocked: true, isBanned: true nếu còn doc hoạt động hợp lệ, sau đó dùng selectCanonicalUserDoc
+  const activeCreatorDocs = matchedCreatorDocs.filter((item) => {
+    const d = item.data || {};
+    const isMerged = Boolean(d.mergedInto);
+    const isLocked = Boolean(
+      d.isLocked === true || d.isBanned === true || d.status === 'banned' || d.status === 'Bị khóa'
+    );
+    return !isMerged && !isLocked;
+  });
+  const canonicalPool = activeCreatorDocs.length > 0 ? activeCreatorDocs : matchedCreatorDocs;
+
+  const preferredCreatorFirebaseUid =
+    canonicalPool
+      .map((d) => String(d.data?.uid || '').trim())
+      .find((u) => u && !u.startsWith('usr-') && !u.startsWith('g-')) ||
+    canonicalPool
+      .map((d) => d.id)
+      .find((id) => id && !id.startsWith('usr-') && !id.startsWith('g-')) ||
+    candidateIds.find((u) => u && !u.startsWith('usr-') && !u.startsWith('g-')) ||
+    undefined;
+
+  const canonicalCreator =
+    canonicalPool.length > 0
+      ? selectCanonicalUserDoc(
+          canonicalPool.map((m) => ({
+            id: m.id,
+            ref: m.ref,
+            data: () => m.data,
+          })),
+          preferredCreatorFirebaseUid
+        )
+      : null;
+
+  let creatorDocRef: any = canonicalCreator ? canonicalCreator.ref : null;
+  let targetCreatorUid: string | null = canonicalCreator ? canonicalCreator.id : null;
 
   if (!creatorDocRef) {
     const newUid = uploaderUserId || (creatorId && !creatorId.startsWith('creator-') ? creatorId : `usr-${creatorName.toLowerCase().replace(/[^a-z0-9]/g, '_')}`);
@@ -8699,8 +8818,8 @@ export async function processDonationInFirestore(params: {
 
   const creatorNotif: UserNotification = {
     id: `donate-rec-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-    title: `🎉 Bạn nhận được +${amountXu} Xu donate!`,
-    message: `Độc giả "${donorName || 'Ẩn danh'}" vừa gửi tặng bạn +${amountXu} Xu${novelTitle ? ` cho truyện "${novelTitle}"` : ''}. Lời nhắn: "${message}".`,
+    title: `🎉 Bạn nhận được +${formatXu(amountXu)} Xu donate!`,
+    message: `Độc giả "${donorName || 'Ẩn danh'}" vừa gửi tặng bạn +${formatXu(amountXu)} Xu${novelTitle ? ` cho truyện "${novelTitle}"` : ''}. Lời nhắn: "${message}".`,
     type: 'payout',
     createdAt: Date.now(),
     isRead: false,
@@ -8718,21 +8837,25 @@ export async function processDonationInFirestore(params: {
     const donorData = donorSnap.data() as Record<string, any>;
     const currentDonorXu = extractXuBalances(donorData).xuBalance;
     if (currentDonorXu < amountXu) {
-      throw new Error(`Số dư Xu không đủ để gửi tặng (Hiện có ${currentDonorXu} Xu, cần ${amountXu} Xu).`);
+      throw new Error(`Số dư Xu không đủ để gửi tặng (Hiện có ${formatXu(currentDonorXu)} Xu, cần ${formatXu(amountXu)} Xu).`);
     }
 
     const creatorSnap = isSelfDonation ? donorSnap : await transaction.get(creatorDocRef);
 
     const donorNextXu = parseFloat((currentDonorXu - amountXu).toFixed(2));
-    donorNotif.message = `Bạn vừa gửi tặng ${amountXu} Xu ${targetLabel}. Lời nhắn: "${message}". Số dư ví còn lại: ${donorNextXu} Xu.`;
+    donorNotif.message = `Bạn vừa gửi tặng ${formatXu(amountXu)} Xu ${targetLabel}. Lời nhắn: "${message}". Số dư ví còn lại: ${formatXu(donorNextXu)} Xu.`;
 
     let creatorNextXu = amountXu;
+    let creatorEmailResolved = String(creatorEmail || uploaderEmail || '').trim().toLowerCase();
     if (creatorSnap.exists()) {
       const cData = creatorSnap.data() as Record<string, any>;
+      if (cData.email) {
+        creatorEmailResolved = String(cData.email).trim().toLowerCase();
+      }
       const cb = extractXuBalances(cData);
       creatorNextXu = parseFloat((cb.authorEarnedXu + amountXu).toFixed(2));
       const nextWallet = parseFloat(((isSelfDonation ? donorNextXu : cb.xuBalance) + amountXu).toFixed(2));
-      creatorNotif.message = `Độc giả "${donorName || 'Ẩn danh'}" vừa gửi tặng bạn +${amountXu} Xu${novelTitle ? ` cho truyện "${novelTitle}"` : ''}. Lời nhắn: "${message}". Số dư ví: ${nextWallet} Xu | Doanh thu nhuận bút: ${creatorNextXu} Xu.`;
+      creatorNotif.message = `Độc giả "${donorName || 'Ẩn danh'}" vừa gửi tặng bạn +${formatXu(amountXu)} Xu${novelTitle ? ` cho truyện "${novelTitle}"` : ''}. Lời nhắn: "${message}". Số dư ví: ${formatXu(nextWallet)} Xu | Doanh thu nhuận bút: ${formatXu(creatorNextXu)} Xu.`;
     }
 
     let creatorAuthUid = targetCreatorUid;
@@ -8783,6 +8906,7 @@ export async function processDonationInFirestore(params: {
       donorNextXu: isSelfDonation ? currentDonorXu : donorNextXu,
       creatorNextXu,
       donorEmailResolved: donorEmail || donorData.email || '',
+      creatorEmailResolved,
       donorAuthUid,
       creatorAuthUid,
     };
@@ -8803,7 +8927,12 @@ export async function processDonationInFirestore(params: {
         targetDocId: donorRef.id,
         novelId: novelId || '',
       });
-      await syncAlternateUnreadNotifCount(donorRef.id, txResult.donorAuthUid, isSelfDonation ? 2 : 1);
+      await syncAlternateUnreadNotifCount(
+        donorRef.id,
+        txResult.donorAuthUid,
+        isSelfDonation ? 2 : 1,
+        txResult.donorEmailResolved || donorEmail
+      );
     } catch (donorNotifErr) {
       console.error('Lỗi ghi notification trừ xu donate vào collection notifications:', donorNotifErr);
     }
@@ -8821,7 +8950,21 @@ export async function processDonationInFirestore(params: {
         novelId: novelId || '',
       });
       if (!isSelfDonation) {
-        await syncAlternateUnreadNotifCount(creatorDocRef.id, txResult.creatorAuthUid, 1);
+        const finalRecipientEmail =
+          txResult.creatorEmailResolved || creatorEmail || uploaderEmail || '';
+        await syncAlternateUnreadNotifCount(
+          creatorDocRef.id,
+          txResult.creatorAuthUid,
+          1,
+          finalRecipientEmail
+        );
+        // Đồng bộ unreadNotifCount (+1) sang các doc trùng email khác chưa gộp (không cộng đúp Xu)
+        for (const extraDoc of matchedCreatorDocs) {
+          if (extraDoc.id === creatorDocRef.id) continue;
+          await updateDoc(doc(db, 'users', extraDoc.id), {
+            unreadNotifCount: increment(1),
+          }).catch(() => {});
+        }
       }
     } catch (notifErr) {
       console.error('Lỗi ghi notification donate vào collection notifications:', notifErr);
