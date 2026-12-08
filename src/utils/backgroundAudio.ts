@@ -11,6 +11,7 @@ interface BackgroundMediaOptions {
   artist: string;
   album?: string;
   coverImage?: string;
+  mode?: 'mp3' | 'tts';
   onPlay?: () => void;
   onPause?: () => void;
   onNext?: () => void;
@@ -18,6 +19,14 @@ interface BackgroundMediaOptions {
   onSeekTo?: (seekTime: number) => void;
   onSeekForward?: () => void;
   onSeekBackward?: () => void;
+}
+
+function isIosWebKitDevice(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent || '';
+  if (/iPad|iPhone|iPod/i.test(ua)) return true;
+  if (navigator.platform === 'MacIntel' && (navigator.maxTouchPoints || 0) > 1) return true;
+  return false;
 }
 
 class BackgroundAudioManager {
@@ -31,6 +40,7 @@ class BackgroundAudioManager {
   private handlersRegistered = false;
   private visibilityListenerAttached = false;
   private isSessionActive = false;
+  private playbackMode: 'mp3' | 'tts' = 'mp3';
   private callbacks: {
     onPlay?: () => void;
     onPause?: () => void;
@@ -135,8 +145,26 @@ class BackgroundAudioManager {
     }
   }
 
+  public getSilentWavBlobUrl(): string | null {
+    return this.getOrCreateSilentWavUrl();
+  }
+
+  private shouldUseAuxiliaryKeepAlive(): boolean {
+    // Trên iPhone/iPad (iOS WebKit), chỉ cho phép 1 thẻ <audio> chiếm phiên âm thanh nền mượt mà tại 1 thời điểm:
+    // - Khi đang phát MP3 trực tiếp: thẻ <audio> chính tự giữ phiên AVAudioSession, TUYỆT ĐỐI không bật thẻ <audio> ẩn phụ kẻo Safari cắt tiếng/lỗi phát!
+    // - Khi đang đọc Giọng Máy (speechSynthesis) hoặc trên Android/Desktop: bật keep-alive bình thường.
+    if (isIosWebKitDevice() && this.playbackMode === 'mp3') {
+      return false;
+    }
+    return true;
+  }
+
   public ensureKeepAliveRunning() {
     if (!this.isSessionActive) return;
+    if (!this.shouldUseAuxiliaryKeepAlive()) {
+      this.stopSilentAudioKeepAlive();
+      return;
+    }
     this.ensureSilentAudioKeepAlive(true);
     this.ensureAudioContextAlive(true);
   }
@@ -208,8 +236,12 @@ class BackgroundAudioManager {
 
     document.addEventListener('visibilitychange', () => {
       if (!this.isSessionActive) return;
-      this.ensureSilentAudioKeepAlive(true);
-      this.ensureAudioContextAlive(true);
+      if (this.shouldUseAuxiliaryKeepAlive()) {
+        this.ensureSilentAudioKeepAlive(true);
+        this.ensureAudioContextAlive(true);
+      } else {
+        this.stopSilentAudioKeepAlive();
+      }
       this.setPlaybackState('playing');
       this.registerMediaSessionHandlers();
       if (!document.hidden && !this.wakeLock && typeof navigator !== 'undefined' && (navigator as any).wakeLock?.request) {
@@ -276,9 +308,15 @@ class BackgroundAudioManager {
    */
   public async startBackgroundPlayback(options: BackgroundMediaOptions) {
     this.isSessionActive = true;
+    this.playbackMode = options.mode || 'mp3';
     this.attachVisibilityListenerOnce();
-    this.ensureSilentAudioKeepAlive(true);
-    this.ensureAudioContextAlive(true);
+    if (this.shouldUseAuxiliaryKeepAlive()) {
+      this.ensureSilentAudioKeepAlive(true);
+      this.ensureAudioContextAlive(true);
+    } else {
+      // Dừng thẻ keep-alive phụ trên iOS trước khi thẻ MP3 chính phát để tránh xung đột AVAudioSession
+      this.stopKeepAliveLoop();
+    }
 
     this.callbacks = {
       onPlay: options.onPlay,

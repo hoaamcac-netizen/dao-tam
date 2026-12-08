@@ -205,6 +205,42 @@ export function resolveChapterVoiceAudioUrl(
   return isValidAudioUrl(getChapterAudioUrl(chapter, voiceKey));
 }
 
+function isIosOrSafariBrowser(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent || '';
+  if (/iPad|iPhone|iPod/i.test(ua)) return true;
+  if (navigator.platform === 'MacIntel' && (navigator.maxTouchPoints || 0) > 1) return true;
+  if (/^((?!chrome|android|crios|fxios|edg).)*safari/i.test(ua)) return true;
+  return false;
+}
+
+function isProxySupportedMp3Url(rawUrl: string): boolean {
+  const clean = (rawUrl || '').trim();
+  if (!clean || clean.startsWith('blob:') || clean.startsWith('/api/mp3-proxy')) return false;
+  try {
+    const parsed = new URL(clean);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+    const host = parsed.hostname.trim().toLowerCase().replace(/\.$/, '');
+    if (!host) return false;
+    if (host === 'github.com' || host === 'www.github.com') return true;
+    if (host === 'githubusercontent.com' || host.endsWith('.githubusercontent.com')) return true;
+    if (host === 'cdn.jsdelivr.net' || host === 'fastly.jsdelivr.net' || host === 'gcore.jsdelivr.net') return true;
+    if (host === 'files.catbox.moe' || host === 'litter.catbox.moe') return true;
+    if (host === 'firebasestorage.googleapis.com' || host === 'storage.googleapis.com') return true;
+    if (host.endsWith('.r2.dev') && host.length > '.r2.dev'.length) return true;
+    if (host.endsWith('.backblazeb2.com') && host.length > '.backblazeb2.com'.length) return true;
+    if (host.endsWith('.b-cdn.net') && host.length > '.b-cdn.net'.length) return true;
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function buildMp3ProxyPlaybackUrl(rawUrl: string): string | null {
+  if (!isProxySupportedMp3Url(rawUrl)) return null;
+  return `/api/mp3-proxy?url=${encodeURIComponent(rawUrl.trim())}`;
+}
+
 function appendSafeMp3RetryParam(url: string, attempt: number): string {
   const clean = (url || '').trim();
   if (!clean || attempt < 2) return clean;
@@ -216,8 +252,41 @@ function appendSafeMp3RetryParam(url: string, attempt: number): string {
   return `${clean}${sep}_ar=${attempt}_${Date.now()}`;
 }
 
+/**
+ * Chọn URL phát MP3 tối ưu theo nền tảng và lần thử:
+ * - iPhone / iPad / Safari: ưu tiên phát qua /api/mp3-proxy ngay từ lần đầu (chuẩn Content-Type: audio/mpeg + HTTP 206 Partial Content),
+ *   và luân phiên fallback về link trực tiếp ở các lần retry chẵn nếu môi trường không có backend proxy.
+ * - Android / Chrome / PC: ưu tiên phát trực tiếp để tối ưu tốc độ, và tự chuyển sang /api/mp3-proxy ở lần retry lẻ nếu link gốc lỗi header/CDN >20MB.
+ */
+function resolveEffectiveMp3LoadUrl(
+  rawUrl: string,
+  retryAttempt: number,
+  forceReload: boolean
+): string {
+  const clean = (rawUrl || '').trim();
+  if (!clean) return '';
+
+  const proxyUrl = buildMp3ProxyPlaybackUrl(clean);
+  const preferProxy = isIosOrSafariBrowser();
+  let chosen = clean;
+
+  if (proxyUrl) {
+    if (preferProxy) {
+      // iOS/Safari: attempt 0, 1, 3 dùng proxy chuẩn 206 + audio/mpeg; attempt 2, 4 dự phòng link trực tiếp
+      const useDirectFallback = retryAttempt > 0 && retryAttempt % 2 === 0;
+      chosen = useDirectFallback ? clean : proxyUrl;
+    } else {
+      // Android/PC: attempt 0, 2, 4 dùng trực tiếp; attempt 1, 3 dự phòng qua proxy (tránh lỗi file >20MB hoặc CORS)
+      const useProxyFallback = retryAttempt % 2 === 1;
+      chosen = useProxyFallback ? proxyUrl : clean;
+    }
+  }
+
+  return forceReload ? appendSafeMp3RetryParam(chosen, retryAttempt) : chosen;
+}
+
 function preloadNextMp3LinkHint(mp3Url: string): void {
-  const cleanUrl = (mp3Url || '').trim();
+  const cleanUrl = resolveEffectiveMp3LoadUrl((mp3Url || '').trim(), 0, false);
   if (typeof document === 'undefined' || !cleanUrl) return;
   try {
     const existingId = 'daotam-next-mp3-preload';
@@ -987,6 +1056,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     singleAudio.removeAttribute('crossorigin');
     singleAudio.preload = 'auto';
     singleAudio.setAttribute('playsinline', 'true');
+    singleAudio.setAttribute('webkit-playsinline', 'true');
     (singleAudio as any).playsInline = true;
     applyPlaybackRateLock(singleAudio, playbackRateRef.current);
 
@@ -2302,6 +2372,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
                   artist: `${curNovelNow.title} • Giọng Máy`,
                   album: 'Đạo Tâm',
                   coverImage: curNovelNow.coverImage,
+                  mode: 'tts',
                   onPlay: () => {
                     resumeRef.current();
                   },
@@ -2439,6 +2510,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           artist: `${curNovel.title} • Giọng Máy`,
           album: 'Đạo Tâm',
           coverImage: curNovel.coverImage,
+          mode: 'tts',
           onPlay: () => {
             resumeRef.current();
           },
@@ -2972,7 +3044,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       let hasTriggeredEnded = false;
 
       const warmNextMp3Connection = (nextUrl: string) => {
-        const cleanNext = (nextUrl || '').trim();
+        const cleanNext = resolveEffectiveMp3LoadUrl((nextUrl || '').trim(), 0, false);
         if (!cleanNext || warmedMp3UrlsRef.current.has(cleanNext)) return;
         if (typeof fetch !== 'function') return;
         warmedMp3UrlsRef.current.add(cleanNext);
@@ -2980,7 +3052,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           const oldest = warmedMp3UrlsRef.current.values().next().value;
           if (oldest) warmedMp3UrlsRef.current.delete(oldest);
         }
-        // Đánh thức kết nối mạng / TLS của host MP3 ~20s trước khi hết chương (tối đa 1 lần/URL, tự ngắt sau 2.5s để không tốn băng thông)
+        // Đánh thức kết nối mạng / TLS của host MP3 ~25s trước khi hết chương (tối đa 1 lần/URL, tự ngắt sau 2.5s để không tốn băng thông)
         try {
           const ctrl = new AbortController();
           const abortTimer = setTimeout(() => {
@@ -2988,12 +3060,22 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
               ctrl.abort();
             } catch {}
           }, 2500);
-          fetch(cleanNext, {
-            method: 'GET',
-            mode: 'no-cors',
-            credentials: 'omit',
-            signal: ctrl.signal,
-          })
+          const isSameOriginProxy = cleanNext.startsWith('/api/mp3-proxy');
+          fetch(
+            cleanNext,
+            isSameOriginProxy
+              ? {
+                  method: 'GET',
+                  headers: { Range: 'bytes=0-1' },
+                  signal: ctrl.signal,
+                }
+              : {
+                  method: 'GET',
+                  mode: 'no-cors',
+                  credentials: 'omit',
+                  signal: ctrl.signal,
+                }
+          )
             .catch(() => {})
             .finally(() => {
               clearTimeout(abortTimer);
@@ -3526,6 +3608,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
               artist: `${curNovel.title} • Giọng Máy`,
               album: 'Đạo Tâm',
               coverImage: curNovel.coverImage,
+              mode: 'tts',
               onPlay: () => {
                 resumeRef.current();
               },
@@ -3560,10 +3643,15 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
       audio.loop = false;
       audio.removeAttribute('crossorigin');
+      audio.setAttribute('playsinline', 'true');
+      audio.setAttribute('webkit-playsinline', 'true');
+      (audio as any).playsInline = true;
       if (!isSameLoadedSource) {
-        const effectiveLoadUrl = options?.forceReload
-          ? appendSafeMp3RetryParam(cleanMp3Url, networkRetryCountRef.current)
-          : cleanMp3Url;
+        const effectiveLoadUrl = resolveEffectiveMp3LoadUrl(
+          cleanMp3Url,
+          networkRetryCountRef.current,
+          Boolean(options?.forceReload)
+        );
         if (options?.forceReload) {
           // Xả sạch pipeline giải mã cũ TRƯỚC KHI gắn onerror để tránh Chrome/Safari kẹt lỗi cache range hoặc bắn onerror rỗng
           audio.onerror = null;
@@ -3581,6 +3669,11 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           scheduleNetworkRecovery('error');
         };
         audio.src = effectiveLoadUrl;
+        if (isIosOrSafariBrowser()) {
+          try {
+            audio.load();
+          } catch {}
+        }
       } else {
         activeAudioChapterIdRef.current = chapter.id;
         activeAudioSrcRef.current = cleanMp3Url;
@@ -3597,6 +3690,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         artist: `${novel.title} • ${formatVoiceArtistLabel(voiceIdRef.current)}`,
         album: 'Đạo Tâm',
         coverImage: novel.coverImage,
+        mode: 'mp3',
         onPlay: () => {
           resumeRef.current();
         },
@@ -3732,6 +3826,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
                 artist: `${activeNovelRef.current.title} • ${formatVoiceArtistLabel(voiceIdRef.current)}`,
                 album: 'Đạo Tâm',
                 coverImage: activeNovelRef.current.coverImage,
+                mode: 'mp3',
                 onPlay: () => resumeRef.current(),
                 onPause: () => pauseRef.current(),
                 onNext: () => handleNextRef.current(),
@@ -3861,6 +3956,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             artist: `${activeNovelRef.current.title} • ${formatVoiceArtistLabel(voiceIdRef.current)}`,
             album: 'Đạo Tâm',
             coverImage: activeNovelRef.current.coverImage,
+            mode: 'mp3',
             onPlay: () => resumeRef.current(),
             onPause: () => pauseRef.current(),
             onNext: () => handleNextRef.current(),
@@ -4443,6 +4539,41 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
       try {
         if (!directAudioUrl || preferredMissingOnChapter || !(effectiveChapter.content && effectiveChapter.content.trim())) {
+          // Trên iPhone/iPad Safari: nếu phải chờ (await) tải link MP3 từ Firestore trước khi phát,
+          // mở khóa đồng bộ chính thẻ <audio> ngay trong cú chạm tay đầu tiên bằng 1s WAV im lặng trong RAM
+          // để sau khi await xong audio.play() không bị Safari chặn (NotAllowedError / hết hiệu lực User Gesture).
+          if (
+            (userExplicitAction || willActivateAudio) &&
+            !isExplicitDeviceForThisChapter &&
+            isIosOrSafariBrowser() &&
+            audioRef.current &&
+            audioRef.current.paused
+          ) {
+            try {
+              const primeAudio = audioRef.current;
+              const silentWavUrl = backgroundAudioManager.getSilentWavBlobUrl();
+              if (silentWavUrl && !activeAudioSrcRef.current) {
+                primeAudio.onerror = null;
+                primeAudio.onended = null;
+                primeAudio.setAttribute('playsinline', 'true');
+                primeAudio.setAttribute('webkit-playsinline', 'true');
+                (primeAudio as any).playsInline = true;
+                primeAudio.src = silentWavUrl;
+                const unlockPromise = primeAudio.play();
+                if (unlockPromise && typeof unlockPromise.then === 'function') {
+                  unlockPromise
+                    .then(() => {
+                      if (primeAudio.src === silentWavUrl && !activeAudioSrcRef.current) {
+                        try {
+                          primeAudio.pause();
+                        } catch {}
+                      }
+                    })
+                    .catch(() => {});
+                }
+              }
+            } catch {}
+          }
           try {
             let fetched = await fetchFullChapterContent(
               novel.id,
