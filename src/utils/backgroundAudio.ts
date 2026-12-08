@@ -24,6 +24,8 @@ class BackgroundAudioManager {
   private audioCtx: AudioContext | null = null;
   private keepAliveSource: AudioBufferSourceNode | null = null;
   private keepAliveGain: GainNode | null = null;
+  private keepAliveAudio: HTMLAudioElement | null = null;
+  private silentWavBlobUrl: string | null = null;
   private wakeLock: any = null;
   private lastMetadataKey = '';
   private handlersRegistered = false;
@@ -38,6 +40,106 @@ class BackgroundAudioManager {
     onSeekForward?: () => void;
     onSeekBackward?: () => void;
   } = {};
+
+  /**
+   * Tạo tệp WAV PCM 16-bit mono im lặng hoàn toàn (1 giây, 8kHz, toàn byte 0x00) trong RAM (0 request mạng).
+   * Dùng làm kênh giữ phiên âm thanh nền thật cho iOS Safari / Android Chrome / Tablet / PC khi tắt màn hình,
+   * đảm bảo MediaSession, Giọng Máy (speechSynthesis) và bước chuyển chương MP3 không bao giờ bị OS đóng băng.
+   */
+  private getOrCreateSilentWavUrl(): string | null {
+    if (this.silentWavBlobUrl) return this.silentWavBlobUrl;
+    if (typeof window === 'undefined' || typeof Blob === 'undefined' || typeof URL === 'undefined') {
+      return null;
+    }
+    try {
+      const sampleRate = 8000;
+      const numChannels = 1;
+      const bitsPerSample = 16;
+      const numSamples = sampleRate; // 1 giây im lặng tuyệt đối
+      const dataSize = numSamples * numChannels * (bitsPerSample / 8);
+      const buffer = new ArrayBuffer(44 + dataSize);
+      const view = new DataView(buffer);
+
+      const writeStr = (offset: number, str: string) => {
+        for (let i = 0; i < str.length; i += 1) {
+          view.setUint8(offset + i, str.charCodeAt(i));
+        }
+      };
+
+      writeStr(0, 'RIFF');
+      view.setUint32(4, 36 + dataSize, true);
+      writeStr(8, 'WAVE');
+      writeStr(12, 'fmt ');
+      view.setUint32(16, 16, true); // PCM chunk size
+      view.setUint16(20, 1, true); // PCM format
+      view.setUint16(22, numChannels, true);
+      view.setUint32(24, sampleRate, true);
+      view.setUint32(28, sampleRate * numChannels * (bitsPerSample / 8), true);
+      view.setUint16(32, numChannels * (bitsPerSample / 8), true);
+      view.setUint16(34, bitsPerSample, true);
+      writeStr(36, 'data');
+      view.setUint32(40, dataSize, true);
+      // Toàn bộ data bytes mặc định là 0x00 -> 16-bit signed PCM im lặng tuyệt đối (không rè, không lách tách)
+
+      const blob = new Blob([buffer], { type: 'audio/wav' });
+      this.silentWavBlobUrl = URL.createObjectURL(blob);
+      return this.silentWavBlobUrl;
+    } catch {
+      return null;
+    }
+  }
+
+  private ensureSilentAudioKeepAlive(shouldPlay: boolean) {
+    if (typeof document === 'undefined') return;
+    try {
+      if (!this.keepAliveAudio) {
+        const wavUrl = this.getOrCreateSilentWavUrl();
+        if (!wavUrl) return;
+        const el = document.createElement('audio');
+        el.src = wavUrl;
+        el.loop = true;
+        el.preload = 'auto';
+        el.volume = 0.01; // Không dùng muted=true vì iOS Safari không giữ background session với audio muted
+        el.setAttribute('playsinline', 'true');
+        (el as any).playsInline = true;
+        el.setAttribute('aria-hidden', 'true');
+        el.style.position = 'fixed';
+        el.style.left = '-9999px';
+        el.style.top = '0';
+        el.style.width = '1px';
+        el.style.height = '1px';
+        el.style.opacity = '0';
+        el.style.pointerEvents = 'none';
+        document.body?.appendChild(el);
+        this.keepAliveAudio = el;
+      }
+
+      if (shouldPlay && this.keepAliveAudio) {
+        this.keepAliveAudio.loop = true;
+        if (this.keepAliveAudio.paused) {
+          const p = this.keepAliveAudio.play();
+          if (p && typeof p.catch === 'function') {
+            p.catch(() => {});
+          }
+        }
+      }
+    } catch {}
+  }
+
+  private stopSilentAudioKeepAlive() {
+    if (this.keepAliveAudio) {
+      try {
+        this.keepAliveAudio.pause();
+        this.keepAliveAudio.currentTime = 0;
+      } catch {}
+    }
+  }
+
+  public ensureKeepAliveRunning() {
+    if (!this.isSessionActive) return;
+    this.ensureSilentAudioKeepAlive(true);
+    this.ensureAudioContextAlive(true);
+  }
 
   private ensureAudioContextAlive(startKeepAliveLoop: boolean) {
     try {
@@ -84,6 +186,7 @@ class BackgroundAudioManager {
   }
 
   private stopKeepAliveLoop() {
+    this.stopSilentAudioKeepAlive();
     if (this.keepAliveSource) {
       try {
         this.keepAliveSource.stop();
@@ -105,6 +208,7 @@ class BackgroundAudioManager {
 
     document.addEventListener('visibilitychange', () => {
       if (!this.isSessionActive) return;
+      this.ensureSilentAudioKeepAlive(true);
       this.ensureAudioContextAlive(true);
       this.setPlaybackState('playing');
       this.registerMediaSessionHandlers();
@@ -173,6 +277,7 @@ class BackgroundAudioManager {
   public async startBackgroundPlayback(options: BackgroundMediaOptions) {
     this.isSessionActive = true;
     this.attachVisibilityListenerOnce();
+    this.ensureSilentAudioKeepAlive(true);
     this.ensureAudioContextAlive(true);
 
     this.callbacks = {
