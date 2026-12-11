@@ -847,6 +847,159 @@ export function checkIsChapterUnlocked(
   });
 }
 
+export interface FullBookPricingSummary {
+  baseFullBookPrice: number;
+  initialPromoFullBookPrice: number;
+  initialDiscountPercent: number;
+  totalVipChapters: number;
+  purchasedVipChaptersCount: number;
+  remainingVipChaptersCount: number;
+  remainingVipChaptersTotalPrice: number;
+  hasPurchasedAnySingleChapter: boolean;
+  hasFullBookAccess: boolean;
+  finalPrice: number;
+}
+
+/**
+ * Hàm tính toán thuần (0 Firestore reads, 0 side-effects) cho giá Mua Trọn Bộ / Phần Còn Lại:
+ * - Nếu độc giả CHƯA mua chương VIP lẻ nào của truyện này: giữ nguyên giá gói Mua Trọn Bộ ưu đãi lúc đầu.
+ * - Nếu độc giả ĐÃ mua ít nhất 1 chương VIP lẻ của truyện này: KHÔNG dùng giá gói trọn bộ lúc đầu nữa;
+ *   tính tổng priceXu của tất cả các chương VIP chưa mua còn lại của truyện đó.
+ */
+export function calculateFullBookPricing(
+  novel?: Partial<Novel> | null,
+  user?: any,
+  chaptersOverride?: Array<{ id?: string; number?: number; isVip?: boolean; slug?: string; priceXu?: number }> | null
+): FullBookPricingSummary {
+  const roundXu = (val: number) => Math.max(0, Math.round((Number(val) || 0) * 100) / 100);
+  const safeChapters = Array.isArray(chaptersOverride) && chaptersOverride.length > 0
+    ? chaptersOverride
+    : Array.isArray(novel?.chapters)
+    ? novel!.chapters
+    : [];
+  const vipChapters = safeChapters.filter((c) => Boolean(c && c.isVip));
+  const getVipChapterPrice = (ch: { priceXu?: number }) =>
+    typeof ch?.priceXu === 'number' && Number.isFinite(ch.priceXu) && ch.priceXu >= 0 ? ch.priceXu : 5;
+
+  const realVipSum = roundXu(vipChapters.reduce((sum, ch) => sum + getVipChapterPrice(ch), 0));
+  const rawListed = Number(novel?.fullBookPriceXu || 0);
+  const baseFullBookPrice = rawListed > 0 ? roundXu(rawListed) : (realVipSum > 0 ? realVipSum : 85);
+  const rawDiscount = Number(novel?.fullBookDiscountPriceXu || 0);
+  const initialPromoFullBookPrice =
+    rawDiscount > 0 && rawDiscount < baseFullBookPrice
+      ? roundXu(rawDiscount)
+      : rawDiscount > 0
+      ? roundXu(rawDiscount)
+      : baseFullBookPrice;
+  const initialDiscountPercent =
+    baseFullBookPrice > 0 && initialPromoFullBookPrice < baseFullBookPrice
+      ? Math.round(((baseFullBookPrice - initialPromoFullBookPrice) / baseFullBookPrice) * 100)
+      : 0;
+
+  const targetNovelId = String(novel?.id || '').trim();
+  const cleanIdLower = targetNovelId.toLowerCase();
+  const bareIdLower = cleanIdLower.replace(/^story-/, '');
+  const matchesNovel = (val: unknown): boolean => {
+    const clean = String(val || '').trim().toLowerCase();
+    if (!clean || !cleanIdLower) return false;
+    return clean === cleanIdLower || clean === bareIdLower || clean === `story-${bareIdLower}`;
+  };
+
+  // Kiểm tra quyền trọn bộ thực tế dựa trên dữ liệu đã mua (không dùng quyền Admin bypass để tính giá chính xác)
+  let hasFullBookAccess = false;
+  if (user && targetNovelId) {
+    if (Array.isArray(user.unlockedFullBooks) && user.unlockedFullBooks.some((fb: unknown) => matchesNovel(fb))) {
+      hasFullBookAccess = true;
+    }
+    if (!hasFullBookAccess && Array.isArray(user.purchasedChapters)) {
+      hasFullBookAccess = user.purchasedChapters.some((entry: unknown) => {
+        const raw = String(entry || '').trim();
+        if (!raw) return false;
+        if (matchesNovel(raw)) return true;
+        const sep = raw.match(/^([^:/|]+)[:/|](.+)$/);
+        if (sep && matchesNovel(sep[1])) {
+          const cPart = sep[2].trim().toLowerCase();
+          return cPart === 'all' || cPart === '*' || cPart === 'c-all';
+        }
+        return false;
+      });
+    }
+    if (!hasFullBookAccess && Array.isArray(user.purchases)) {
+      hasFullBookAccess = user.purchases.some(
+        (p: any) => p && (p.type === 'full_book' || p.isFullStoryBought === true) && matchesNovel(p.novelId)
+      );
+    }
+    if (!hasFullBookAccess && user.unlockedChapters) {
+      const chapsForNovel =
+        user.unlockedChapters[targetNovelId] ||
+        user.unlockedChapters[`story-${bareIdLower}`] ||
+        user.unlockedChapters[bareIdLower];
+      if (
+        Array.isArray(chapsForNovel) &&
+        chapsForNovel.some((id: unknown) => {
+          const c = String(id || '').trim().toLowerCase();
+          return c === 'all' || c === '*' || c === 'c-all';
+        })
+      ) {
+        hasFullBookAccess = true;
+      }
+    }
+  }
+
+  // Tạo bản sao hồ sơ chỉ giữ dữ liệu mua hàng (tắt cờ admin) để kiểm tra chính xác từng chương VIP lẻ đã mua
+  const purchaseOnlyUser = user
+    ? {
+        unlockedFullBooks: [],
+        unlockedChapters: user.unlockedChapters,
+        purchasedChapters: user.purchasedChapters,
+        purchases: user.purchases,
+      }
+    : null;
+
+  let purchasedVipChaptersCount = 0;
+  let remainingVipChaptersCount = 0;
+  let remainingVipChaptersTotalPrice = 0;
+
+  if (hasFullBookAccess) {
+    purchasedVipChaptersCount = vipChapters.length;
+    remainingVipChaptersCount = 0;
+    remainingVipChaptersTotalPrice = 0;
+  } else {
+    for (const ch of vipChapters) {
+      const isOwnedSingle =
+        Boolean(purchaseOnlyUser && targetNovelId) &&
+        checkIsChapterUnlocked(purchaseOnlyUser, targetNovelId, ch);
+      if (isOwnedSingle) {
+        purchasedVipChaptersCount += 1;
+      } else {
+        remainingVipChaptersCount += 1;
+        remainingVipChaptersTotalPrice += getVipChapterPrice(ch);
+      }
+    }
+    remainingVipChaptersTotalPrice = roundXu(remainingVipChaptersTotalPrice);
+  }
+
+  const hasPurchasedAnySingleChapter = !hasFullBookAccess && purchasedVipChaptersCount > 0;
+  const finalPrice = hasFullBookAccess
+    ? 0
+    : hasPurchasedAnySingleChapter
+    ? remainingVipChaptersTotalPrice
+    : initialPromoFullBookPrice;
+
+  return {
+    baseFullBookPrice,
+    initialPromoFullBookPrice,
+    initialDiscountPercent,
+    totalVipChapters: vipChapters.length,
+    purchasedVipChaptersCount,
+    remainingVipChaptersCount,
+    remainingVipChaptersTotalPrice,
+    hasPurchasedAnySingleChapter,
+    hasFullBookAccess,
+    finalPrice,
+  };
+}
+
 /**
  * TÍNH TOÁN CHUẨN XÁC CHƯƠNG MỚI NHẤT & TRẠNG THÁI CHO MỌI BỘ TRUYỆN:
  * Áp dụng thống nhất cho toàn bộ hệ thống (Trang chủ, Thẻ truyện, Bảng vàng đề cử, Chi tiết, Sidebar).

@@ -4451,19 +4451,6 @@ function DaoTamApp() {
       return false;
     }
 
-    const chapterIdentifiers: string[] = [];
-    if (type === 'full_book') {
-      for (const ch of (Array.isArray(novel.chapters) ? novel.chapters : [])) {
-        if (ch.id) chapterIdentifiers.push(ch.id);
-        if (ch.number !== undefined) {
-          chapterIdentifiers.push(String(ch.number));
-          chapterIdentifiers.push(`c${ch.number}`);
-          chapterIdentifiers.push(`${novel.id}-c${ch.number}`);
-        }
-        if (ch.slug) chapterIdentifiers.push(ch.slug);
-      }
-    }
-
     let txResult;
     try {
       txResult = await purchaseVipItemWithTransaction({
@@ -4475,7 +4462,7 @@ function DaoTamApp() {
         chapterId: chapter?.id,
         chapterNumber: chapter?.number,
         chapterSlug: chapter?.slug,
-        chapterIdentifiers,
+        chapterIdentifiers: [],
       });
     } catch (err: any) {
       const errMsg = String(err?.message || 'Giao dịch mở khóa thất bại. Vui lòng thử lại!');
@@ -4521,10 +4508,11 @@ function DaoTamApp() {
         purchasedChapters: txResult.purchasedChapters,
         unlockedFullBooks: txResult.unlockedFullBooks,
         unlockedChapters: txResult.unlockedChapters,
-        purchases: txResult.purchaseRecord
+        purchases: (txResult.purchaseRecord
           ? [txResult.purchaseRecord, ...(prev.purchases || [])]
-          : (prev.purchases || []),
-        notifications: [txResult.notification, ...(prev.notifications || [])],
+          : (prev.purchases || [])
+        ).slice(0, 80),
+        notifications: [txResult.notification, ...(prev.notifications || [])].slice(0, 30),
         unreadNotifCount: Math.max(0, Number(prev.unreadNotifCount ?? 0)) + 1,
       };
     });
@@ -4546,7 +4534,7 @@ function DaoTamApp() {
     if (isEditorWork) {
       royaltyRate = novel.isExclusive ? 0.90 : 0.70;
     }
-    const earnedXu = Math.max(0.01, parseFloat((price * royaltyRate).toFixed(2)));
+    const earnedXu = price > 0 ? Math.max(0.01, parseFloat((price * royaltyRate).toFixed(2))) : 0;
     const rawNovel = novel as any;
     const uploaderUid = String(
       rawNovel?.authorId ||
@@ -4575,26 +4563,28 @@ function DaoTamApp() {
         ''
     ).trim();
 
-    try {
-      await creditAuthorRoyaltyAndNotify({
-        authorIdOrName: authorTargetIdOrName,
-        uploaderUid,
-        authorEmail: authorTargetEmail,
-        editorName: novel.editor,
-        uploaderName: uploaderDisplayName,
-        novelId: novel.id,
-        novelTitle: novel.title,
-        type,
-        chapterNumber: chapter?.number,
-        pricePaid: price,
-        earnedXu,
-        buyerName: targetUser.displayName || targetUser.email || 'Độc giả',
-        buyerEmail: targetUser.email || '',
-        buyerUid: targetUser.id,
-        buyerAuthUid: auth.currentUser?.uid || '',
-      });
-    } catch (err) {
-      console.error('LOI_CONG_XU_TAC_GIA:', err);
+    if (earnedXu > 0) {
+      try {
+        await creditAuthorRoyaltyAndNotify({
+          authorIdOrName: authorTargetIdOrName,
+          uploaderUid,
+          authorEmail: authorTargetEmail,
+          editorName: novel.editor,
+          uploaderName: uploaderDisplayName,
+          novelId: novel.id,
+          novelTitle: novel.title,
+          type,
+          chapterNumber: chapter?.number,
+          pricePaid: price,
+          earnedXu,
+          buyerName: targetUser.displayName || targetUser.email || 'Độc giả',
+          buyerEmail: targetUser.email || '',
+          buyerUid: targetUser.id,
+          buyerAuthUid: auth.currentUser?.uid || '',
+        });
+      } catch (err) {
+        console.error('LOI_CONG_XU_TAC_GIA:', err);
+      }
     }
 
     // Đồng bộ server background
@@ -5723,7 +5713,12 @@ function DaoTamApp() {
             setIsVipPurchaseOpen(false);
             setPurchasingTarget(null);
           }}
-          novel={purchasingTarget.novel}
+          novel={
+            selectedNovel?.id === purchasingTarget.novel.id &&
+            (selectedNovel.chapters?.length || 0) > (purchasingTarget.novel.chapters?.length || 0)
+              ? { ...purchasingTarget.novel, chapters: selectedNovel.chapters }
+              : purchasingTarget.novel
+          }
           chapter={purchasingTarget.chapter}
           user={activeUser}
           purchaseMode={vipPurchaseMode}

@@ -18,6 +18,7 @@ import {
   getNovelUploaderName,
   getNovelPublicVisibilityInfo,
   isNovelPubliclyVisible,
+  calculateFullBookPricing,
 } from '../utils/rulesAndVoices';
 import { checkIsAdmin } from '../firebase/config';
 import { safeSetItem } from '../utils/safeStorage';
@@ -508,15 +509,16 @@ export const NovelDetail: React.FC<NovelDetailProps> = ({
     ? safeChapters.find((c) => c.number === savedProgress.chapterNumber) || firstChapter
     : firstChapter;
 
-  // Tính % giảm giá trọn bộ nếu truyện Full và có thiết lập giá khuyến mãi nhỏ hơn giá niêm yết
+  // Tính giá trọn bộ / phần còn lại bằng hàm thuần trong useMemo (0 Firestore reads)
   const isFull = novel.status === 'Hoàn thành' || novel.status === 'Full';
-  const discountPercent = (
-    isFull &&
-    novel.fullBookPriceXu &&
-    novel.fullBookDiscountPriceXu &&
-    novel.fullBookDiscountPriceXu > 0 &&
-    novel.fullBookDiscountPriceXu < novel.fullBookPriceXu
-  ) ? Math.round(((novel.fullBookPriceXu - novel.fullBookDiscountPriceXu) / novel.fullBookPriceXu) * 100) : 0;
+  const fullBookPricing = useMemo(
+    () => calculateFullBookPricing(novel, user, safeChapters),
+    [novel, user, safeChapters]
+  );
+  const discountPercent =
+    isFull && !fullBookPricing.hasPurchasedAnySingleChapter
+      ? fullBookPricing.initialDiscountPercent
+      : 0;
 
   const resolvedYoutubeEpisodes = useMemo(
     () => resolveNovelYouTubeEpisodes(novel),
@@ -1113,13 +1115,21 @@ export const NovelDetail: React.FC<NovelDetailProps> = ({
                   disabled={!firstChapter}
                   onClick={() => {
                     if (firstChapter) {
-                      onOpenVipPurchase(novel, firstChapter, 'full_book_only');
+                      onOpenVipPurchase(
+                        { ...novel, chapters: safeChapters.length > 0 ? safeChapters : novel.chapters },
+                        firstChapter,
+                        'full_book_only'
+                      );
                     }
                   }}
                   className="w-full sm:w-auto min-h-[44px] px-5 py-2.5 rounded-xl bg-gradient-to-r from-pink-600 to-rose-600 hover:from-pink-500 hover:to-rose-500 disabled:opacity-50 text-white font-extrabold text-xs sm:text-sm shadow-md shadow-pink-600/25 cursor-pointer whitespace-nowrap transition inline-flex items-center justify-center gap-2"
                 >
                   <Coins className="w-4 h-4 shrink-0" />
-                  <span>ĐỌC TRUYỆN CHỮ TRỌN BỘ — {formatXu(shortStoryEffectivePrice)} XU</span>
+                  <span>
+                    {fullBookPricing.hasPurchasedAnySingleChapter
+                      ? `MUA PHẦN CÒN LẠI — ${formatXu(fullBookPricing.finalPrice)} XU`
+                      : `ĐỌC TRUYỆN CHỮ TRỌN BỘ — ${formatXu(shortStoryEffectivePrice)} XU`}
+                  </span>
                 </button>
               ) : (
                 <button
@@ -1151,8 +1161,12 @@ export const NovelDetail: React.FC<NovelDetailProps> = ({
                   🎁
                 </div>
                 <div>
-                  <div className="font-bold text-sm text-slate-900 dark:text-white flex items-center gap-2">
-                    <span className="text-slate-900 dark:text-white font-extrabold text-sm sm:text-base">Ưu Đãi Trọn Bộ</span>
+                  <div className="font-bold text-sm text-slate-900 dark:text-white flex items-center gap-2 flex-wrap">
+                    <span className="text-slate-900 dark:text-white font-extrabold text-sm sm:text-base">
+                      {fullBookPricing.hasPurchasedAnySingleChapter
+                        ? `Mua Trọn Bộ Phần Còn Lại (${fullBookPricing.remainingVipChaptersCount} chương chưa mua)`
+                        : 'Ưu Đãi Trọn Bộ'}
+                    </span>
                     {discountPercent > 0 && (
                       <span className="text-[10px] font-black text-white bg-gradient-to-r from-rose-600 to-amber-500 px-2 py-0.5 rounded-full shadow-xs flex items-center gap-1 animate-pulse">
                         <span>🔥</span> Tiết kiệm {discountPercent}%
@@ -1160,16 +1174,28 @@ export const NovelDetail: React.FC<NovelDetailProps> = ({
                     )}
                   </div>
                   <p className="text-xs text-slate-600 dark:text-slate-300 font-medium mt-0.5">
-                    Mua combo trọn bộ tiết kiệm so với đọc lẻ. Mở khóa vĩnh viễn không giới hạn.
+                    {fullBookPricing.hasPurchasedAnySingleChapter
+                      ? `Bạn đã mua trước ${fullBookPricing.purchasedVipChaptersCount} chương lẻ. Thanh toán tổng giá ${fullBookPricing.remainingVipChaptersCount} chương VIP còn lại để mở khóa trọn bộ vĩnh viễn.`
+                      : 'Mua combo trọn bộ tiết kiệm so với đọc lẻ. Mở khóa vĩnh viễn không giới hạn.'}
                   </p>
                   <div className="text-xs mt-1 text-slate-900 dark:text-white flex items-center gap-2 flex-wrap">
-                    {discountPercent > 0 ? (
+                    {fullBookPricing.hasPurchasedAnySingleChapter ? (
+                      <span className="font-extrabold text-pink-600 dark:text-pink-400 text-sm sm:text-base">
+                        {formatXu(fullBookPricing.finalPrice)} xu
+                      </span>
+                    ) : discountPercent > 0 ? (
                       <>
-                        <span className="line-through text-slate-500 dark:text-slate-400 mr-2">{formatXu(novel.fullBookPriceXu)} xu</span>
-                        <span className="font-extrabold text-pink-600 dark:text-pink-400 text-sm sm:text-base">{formatXu(novel.fullBookDiscountPriceXu)} xu</span>
+                        <span className="line-through text-slate-500 dark:text-slate-400 mr-2">
+                          {formatXu(fullBookPricing.baseFullBookPrice)} xu
+                        </span>
+                        <span className="font-extrabold text-pink-600 dark:text-pink-400 text-sm sm:text-base">
+                          {formatXu(fullBookPricing.finalPrice)} xu
+                        </span>
                       </>
                     ) : (
-                      <span className="font-extrabold text-pink-600 dark:text-pink-400 text-sm sm:text-base">{formatXu(novel.fullBookPriceXu || 0)} xu</span>
+                      <span className="font-extrabold text-pink-600 dark:text-pink-400 text-sm sm:text-base">
+                        {formatXu(fullBookPricing.finalPrice)} xu
+                      </span>
                     )}
                   </div>
                 </div>
@@ -1178,7 +1204,11 @@ export const NovelDetail: React.FC<NovelDetailProps> = ({
               <button
                 onClick={() => {
                   if (firstChapter) {
-                    onOpenVipPurchase(novel, firstChapter, 'full_book_only');
+                    onOpenVipPurchase(
+                      { ...novel, chapters: safeChapters.length > 0 ? safeChapters : novel.chapters },
+                      firstChapter,
+                      'full_book_only'
+                    );
                   }
                 }}
                 disabled={!firstChapter}

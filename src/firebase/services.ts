@@ -2304,22 +2304,38 @@ export async function purchaseVipItemWithTransaction(params: {
       const existingPurchases: any[] = Array.isArray(data.purchases) ? data.purchases : [];
       const existingNotifications: any[] = Array.isArray(data.notifications) ? data.notifications : [];
 
+      const compactChapterKey =
+        (chapterId && String(chapterId).trim()) ||
+        (chapterNumber !== undefined
+          ? String(chapterNumber)
+          : (chapterSlug && String(chapterSlug).trim()) || 'chap');
+
       const purchaseEntryKey =
         type === 'full_book'
-          ? `${novelId}:all`
-          : `${novelId}:${chapterId || (chapterNumber !== undefined ? `c${chapterNumber}` : 'chap')}`;
+          ? novelId
+          : `${novelId}:${compactChapterKey}`;
 
       // Idempotency check trên Server: Nếu đã mở khóa trước đó -> không trừ tiền lặp
       const isAlreadyFull =
         existingFullBooks.includes(novelId) ||
         existingPurchasedList.includes(novelId) ||
-        existingPurchasedList.includes(`${novelId}:all`);
+        existingPurchasedList.includes(`${novelId}:all`) ||
+        (Array.isArray(existingUnlockedMap[novelId]) &&
+          (existingUnlockedMap[novelId].includes('all') || existingUnlockedMap[novelId].includes('*')));
       const currentNovelMapList = existingUnlockedMap[novelId] || [];
+      const chapNumStr = chapterNumber !== undefined ? String(chapterNumber) : '';
       const isAlreadyChap =
         type === 'chapter' &&
         (isAlreadyFull ||
           existingPurchasedList.includes(purchaseEntryKey) ||
-          (chapterId ? currentNovelMapList.includes(chapterId) : false));
+          currentNovelMapList.includes(compactChapterKey) ||
+          (chapterId ? currentNovelMapList.includes(chapterId) : false) ||
+          (chapNumStr
+            ? currentNovelMapList.includes(chapNumStr) ||
+              currentNovelMapList.includes(`c${chapNumStr}`) ||
+              existingPurchasedList.includes(`${novelId}:${chapNumStr}`) ||
+              existingPurchasedList.includes(`${novelId}:c${chapNumStr}`)
+            : false));
 
       if ((type === 'full_book' && isAlreadyFull) || isAlreadyChap) {
         return {
@@ -2363,38 +2379,99 @@ export async function purchaseVipItemWithTransaction(params: {
       }
 
       const nextTotalRemaining = parseFloat((nextXuBalance + nextAuthorEarnedXu).toFixed(2));
-      const nextPurchasedList = Array.from(
-        new Set([
-          ...existingPurchasedList,
-          purchaseEntryKey,
-          ...(type === 'full_book' ? [novelId] : []),
-        ])
+
+      // Thu gọn dung lượng users/{uid} ngay trong giao dịch mua hàng (chống vượt ngưỡng 1MB Firestore)
+      // nhưng đảm bảo KHÔNG làm mất bất kỳ quyền đọc truyện/chương cũ nào của độc giả.
+      const fullBookSet = new Set<string>(
+        existingFullBooks.map((id) => String(id || '').trim()).filter(Boolean)
       );
+      if (type === 'full_book') {
+        fullBookSet.add(novelId);
+      }
 
-      const nextFullBooks =
-        type === 'full_book'
-          ? Array.from(new Set([...existingFullBooks, novelId]))
-          : existingFullBooks;
+      const nextUnlockedMap: Record<string, string[]> = {};
+      for (const [k, list] of Object.entries(existingUnlockedMap)) {
+        if (Array.isArray(list)) {
+          nextUnlockedMap[k] = Array.from(new Set(list.map((v) => String(v || '').trim()).filter(Boolean)));
+        }
+      }
 
-      const nextUnlockedMap = { ...existingUnlockedMap };
-      const identifiersToAdd =
-        type === 'full_book'
-          ? ['all', '*', ...chapterIdentifiers]
-          : [
-              ...(chapterId ? [chapterId] : []),
-              ...(chapterSlug ? [chapterSlug] : []),
-              ...(chapterNumber !== undefined
-                ? [
-                    String(chapterNumber),
-                    `c${chapterNumber}`,
-                    `c-${chapterNumber}`,
-                    `chuong-${chapterNumber}`,
-                    `${novelId}-c${chapterNumber}`,
-                  ]
-                : []),
-              ...chapterIdentifiers,
-            ];
-      nextUnlockedMap[novelId] = Array.from(new Set([...currentNovelMapList, ...identifiersToAdd]));
+      // Trước khi giới hạn lịch sử purchases còn 80 bản ghi gần nhất, bảo toàn quyền đọc từ các bản ghi cũ hơn (nếu có)
+      if (existingPurchases.length >= 80) {
+        for (let i = 79; i < existingPurchases.length; i += 1) {
+          const oldP = existingPurchases[i];
+          const oldNovelId = oldP?.novelId ? String(oldP.novelId).trim() : '';
+          if (!oldNovelId) continue;
+          if (oldP.type === 'full_book' || oldP.isFullStoryBought === true) {
+            fullBookSet.add(oldNovelId);
+          } else if (oldP.type === 'chapter') {
+            const oldChapKey =
+              (oldP.chapterId && String(oldP.chapterId).trim()) ||
+              (oldP.chapterNumber !== undefined ? String(oldP.chapterNumber) : '');
+            if (oldChapKey) {
+              const curArr = nextUnlockedMap[oldNovelId] || [];
+              if (!curArr.includes(oldChapKey)) {
+                nextUnlockedMap[oldNovelId] = [...curArr, oldChapKey];
+              }
+            }
+          }
+        }
+      }
+
+      const nextFullBooks = Array.from(fullBookSet);
+
+      // Helper so khớp ID truyện (bao gồm biến thể story-...) thuộc danh sách đã mua trọn bộ
+      const normalizedFullBookIds = new Set<string>();
+      for (const fb of nextFullBooks) {
+        const lower = fb.toLowerCase();
+        const bare = lower.replace(/^story-/, '');
+        normalizedFullBookIds.add(lower);
+        normalizedFullBookIds.add(bare);
+        normalizedFullBookIds.add(`story-${bare}`);
+      }
+      const isFullBookIdMatch = (candidateId: string): boolean => {
+        const clean = String(candidateId || '').trim().toLowerCase();
+        return Boolean(clean && normalizedFullBookIds.has(clean));
+      };
+
+      // Với mọi bookId đã nằm trong nextFullBooks: thu gọn nextUnlockedMap[bookId] về ['all']
+      for (const key of Object.keys(nextUnlockedMap)) {
+        if (isFullBookIdMatch(key)) {
+          nextUnlockedMap[key] = ['all'];
+        }
+      }
+      for (const fb of nextFullBooks) {
+        nextUnlockedMap[fb] = ['all'];
+      }
+
+      // Khi mua chương lẻ: chỉ lưu duy nhất 1 mã gọn (chapterId hoặc String(chapterNumber)), không nhân bản 5 biến thể
+      if (type === 'chapter' && !isFullBookIdMatch(novelId)) {
+        const curList = nextUnlockedMap[novelId] || [];
+        nextUnlockedMap[novelId] = Array.from(new Set([...curList, compactChapterKey]));
+      }
+
+      // Lọc bỏ các mã chương lẻ thừa dạng `bookId:...` trong nextPurchasedList cho mọi truyện đã có trong nextFullBooks
+      const compactedPurchasedList: string[] = [];
+      for (const rawEntry of existingPurchasedList) {
+        const entry = String(rawEntry || '').trim();
+        if (!entry) continue;
+        const sepMatch = entry.match(/^([^:/|]+)[:/|](.+)$/);
+        if (sepMatch) {
+          const [, nPart] = sepMatch;
+          if (isFullBookIdMatch(nPart)) {
+            continue;
+          }
+        }
+        compactedPurchasedList.push(entry);
+      }
+
+      if (type === 'full_book') {
+        compactedPurchasedList.push(novelId);
+      } else {
+        compactedPurchasedList.push(purchaseEntryKey);
+      }
+
+      const nextPurchasedList = Array.from(new Set(compactedPurchasedList));
 
       const purchaseRecord = cleanUndefinedFields({
         id: `p-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -2426,6 +2503,9 @@ export async function purchaseVipItemWithTransaction(params: {
         isRead: false,
       };
 
+      const nextPurchases = [purchaseRecord, ...existingPurchases].slice(0, 80);
+      const nextNotifications = [notification, ...existingNotifications].slice(0, 30);
+
       transaction.update(userRef, {
         ...sanitizeFirestoreData({
           xuBalance: nextXuBalance,
@@ -2433,8 +2513,8 @@ export async function purchaseVipItemWithTransaction(params: {
           purchasedChapters: nextPurchasedList,
           unlockedChapters: nextUnlockedMap,
           unlockedFullBooks: nextFullBooks,
-          purchases: [purchaseRecord, ...existingPurchases],
-          notifications: [notification, ...existingNotifications],
+          purchases: nextPurchases,
+          notifications: nextNotifications,
         }),
         unreadNotifCount: increment(1),
       });
