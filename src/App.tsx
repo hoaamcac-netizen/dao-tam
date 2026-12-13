@@ -3360,6 +3360,112 @@ function DaoTamApp() {
     };
   }, [navigate]);
 
+  // Đồng bộ thẻ tiêu đề, canonical và OpenGraph trên trình duyệt (chỉ cập nhật DOM từ state sẵn có, 0 setState, 0 lượt đọc Firestore)
+  useEffect(() => {
+    if (typeof document === 'undefined' || typeof window === 'undefined') return;
+    const origin = window.location.origin;
+    const cleanPath = location.pathname === '/' ? '/' : location.pathname.replace(/\/+$/, '');
+    const pageUrl = `${origin}${cleanPath}`;
+    const defaultTitle = 'Đạo Tâm - Nền Tảng Đọc Truyện Chữ & Audio';
+    const defaultDesc =
+      'Đạo Tâm - Nền tảng đọc truyện chữ và audio tự động với Dark/Light mode, mục lục chi tiết, quy chuẩn VIP tự động và đồng bộ tiến trình đọc theo tài khoản.';
+    const defaultImg = `${origin}/logo.png`;
+
+    const resolveAbsImg = (raw?: string) => {
+      const trimmed = (raw || '').trim();
+      if (!trimmed) return defaultImg;
+      if (/^https?:\/\//i.test(trimmed)) return trimmed;
+      if (trimmed.startsWith('//')) return `https:${trimmed}`;
+      if (trimmed.startsWith('/')) return `${origin}${trimmed}`;
+      return defaultImg;
+    };
+
+    const cleanSummary = (raw?: string, maxLen = 165) => {
+      const plain = String(raw || '')
+        .replace(/<[^>]*>/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (!plain) return '';
+      return plain.length <= maxLen ? plain : `${plain.slice(0, maxLen - 1).trimEnd()}…`;
+    };
+
+    let nextTitle = defaultTitle;
+    let nextDesc = defaultDesc;
+    let nextImg = defaultImg;
+    let nextType = 'website';
+
+    if (selectedNovel && selectedChapter) {
+      const rawChapTitle = (selectedChapter.title || '').trim();
+      const chapLabel = rawChapTitle
+        ? /^chương\s+\d+/i.test(rawChapTitle)
+          ? rawChapTitle
+          : `Chương ${selectedChapter.number}: ${rawChapTitle}`
+        : `Chương ${selectedChapter.number}`;
+      nextTitle = `${chapLabel} - ${selectedNovel.title} | Đạo Tâm`;
+      const novelSummary = cleanSummary(selectedNovel.description, 120);
+      nextDesc = novelSummary
+        ? `Đọc ${chapLabel} bộ truyện "${selectedNovel.title}" tại Đạo Tâm. ${novelSummary}`
+        : `Đọc ${chapLabel} của bộ truyện "${selectedNovel.title}" tại Đạo Tâm.`;
+      nextImg = resolveAbsImg(selectedNovel.coverImage);
+      nextType = 'article';
+    } else if (selectedNovel) {
+      nextTitle = `${selectedNovel.title} | Đạo Tâm`;
+      const novelSummary = cleanSummary(selectedNovel.description, 155);
+      const authorLabel = selectedNovel.author || selectedNovel.editor || '';
+      nextDesc = novelSummary
+        ? `${authorLabel ? `Tác giả: ${authorLabel}. ` : ''}${novelSummary}`
+        : `Đọc truyện chữ & nghe Audio "${selectedNovel.title}"${authorLabel ? ` của ${authorLabel}` : ''} tại Đạo Tâm.`;
+      nextImg = resolveAbsImg(selectedNovel.coverImage);
+      nextType = 'article';
+    }
+
+    document.title = nextTitle;
+
+    const upsertMeta = (attr: 'name' | 'property', key: string, content: string) => {
+      let el = document.head.querySelector(`meta[${attr}="${key}"]`) as HTMLMetaElement | null;
+      if (!el) {
+        el = document.createElement('meta');
+        el.setAttribute(attr, key);
+        document.head.appendChild(el);
+      }
+      if (el.getAttribute('content') !== content) {
+        el.setAttribute('content', content);
+      }
+    };
+
+    upsertMeta('name', 'description', nextDesc);
+    upsertMeta('property', 'og:type', nextType);
+    upsertMeta('property', 'og:url', pageUrl);
+    upsertMeta('property', 'og:title', nextTitle);
+    upsertMeta('property', 'og:description', nextDesc);
+    upsertMeta('property', 'og:image', nextImg);
+    upsertMeta('name', 'twitter:url', pageUrl);
+    upsertMeta('name', 'twitter:title', nextTitle);
+    upsertMeta('name', 'twitter:description', nextDesc);
+    upsertMeta('name', 'twitter:image', nextImg);
+
+    let canonicalEl = document.head.querySelector('link[rel="canonical"]') as HTMLLinkElement | null;
+    if (!canonicalEl) {
+      canonicalEl = document.createElement('link');
+      canonicalEl.setAttribute('rel', 'canonical');
+      document.head.appendChild(canonicalEl);
+    }
+    if (canonicalEl.getAttribute('href') !== pageUrl) {
+      canonicalEl.setAttribute('href', pageUrl);
+    }
+  }, [
+    location.pathname,
+    selectedNovel?.id,
+    selectedNovel?.title,
+    selectedNovel?.author,
+    selectedNovel?.editor,
+    selectedNovel?.coverImage,
+    selectedNovel?.description,
+    selectedChapter?.id,
+    selectedChapter?.number,
+    selectedChapter?.title,
+  ]);
+
   // =========================================================================
   // BỘ ĐỒNG BỘ ĐỊA CHỈ URL (REACT ROUTER) - ĐẢM BẢO F5 / COPY LINK KHÔNG VĂNG TRANG CHỦ
   // Hỗ trợ: /truyen/:novelId, /truyen/:novelId/chuong-:chapterNum, /tac-gia/:name,

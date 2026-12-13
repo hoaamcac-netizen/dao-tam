@@ -18,6 +18,12 @@
       ]
     },
     {
+      "source": "/api/og-page",
+      "headers": [
+        { "key": "Cache-Control", "value": "public, s-maxage=300, stale-while-revalidate=600" }
+      ]
+    },
+    {
       "source": "/(.*)",
       "headers": [
         { "key": "Cache-Control", "value": "no-store, no-cache, must-revalidate, proxy-revalidate, max-age=0" },
@@ -30,6 +36,28 @@
     {
       "source": "/api/(.*)",
       "destination": "/api/$1"
+    },
+    {
+      "source": "/",
+      "has": [
+        {
+          "type": "header",
+          "key": "user-agent",
+          "value": ".*(facebookexternalhit|Facebot|Meta-ExternalAgent|Zalo|ZaloPC|TelegramBot|Twitterbot|Discordbot|LinkedInBot|WhatsApp|Slackbot|SkypeUriPreview|Pinterest|Applebot|Googlebot|bingbot|Embedly|Quora|vkShare|Line|KakaoTalk|Viber|MetaInspector).*"
+        }
+      ],
+      "destination": "/api/og-page?path=/"
+    },
+    {
+      "source": "/truyen/:path*",
+      "has": [
+        {
+          "type": "header",
+          "key": "user-agent",
+          "value": ".*(facebookexternalhit|Facebot|Meta-ExternalAgent|Zalo|ZaloPC|TelegramBot|Twitterbot|Discordbot|LinkedInBot|WhatsApp|Slackbot|SkypeUriPreview|Pinterest|Applebot|Googlebot|bingbot|Embedly|Quora|vkShare|Line|KakaoTalk|Viber|MetaInspector).*"
+        }
+      ],
+      "destination": "/api/og-page?path=/truyen/:path*"
     },
     {
       "source": "/(.*)",

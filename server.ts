@@ -8,6 +8,11 @@ import fs from 'fs';
 import { Readable } from 'node:stream';
 import { initializeApp as initServerFirebase, getApps as getServerApps, getApp as getServerApp } from 'firebase/app';
 import { getFirestore as getServerFirestore, doc as serverDoc, getDoc as getServerDoc, setDoc as serverSetDoc, updateDoc as serverUpdateDoc, writeBatch as serverWriteBatch } from 'firebase/firestore';
+import {
+  injectSocialMetaIntoHtml,
+  resolveRequestOrigin,
+  resolveSocialMetaForRequest,
+} from './server/socialMeta';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -1288,21 +1293,62 @@ app.post('/api/batch-chapters', async (req: Request, res: Response) => {
   }
 });
 
-// Mount Vite or serve static build
+// Mount Vite or serve static build with dynamic OpenGraph / SEO metadata injection
 async function startServer() {
   // Pre-scan voices on boot
   scanVietnameseVoices().catch(() => {});
 
+  const shouldSkipHtmlRoute = (reqPath: string): boolean => {
+    if (!reqPath || reqPath.startsWith('/api/')) return true;
+    // Bỏ qua các request tài nguyên tĩnh (.js, .css, .png, .svg, .ico, .json, .map, ...), vẫn giữ các link chương có dấu chấm như chuong-1.5
+    return /\.(js|mjs|cjs|ts|tsx|css|map|png|jpe?g|gif|webp|avif|svg|ico|woff2?|ttf|eot|mp3|wav|ogg|mp4|webm|json|webmanifest|xml|txt|pdf|zip)$/i.test(
+      reqPath
+    );
+  };
+
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
       server: { middlewareMode: true },
-      appType: 'spa',
+      appType: 'custom',
     });
     app.use(vite.middlewares);
+
+    app.get('*', async (req: Request, res: Response, next) => {
+      if (shouldSkipHtmlRoute(req.path)) return next();
+      try {
+        const templatePath = path.resolve(__dirname, 'index.html');
+        let template = fs.readFileSync(templatePath, 'utf-8');
+        const origin = resolveRequestOrigin(req.headers);
+        const meta = await resolveSocialMetaForRequest(serverDb, req.path, origin);
+        template = injectSocialMetaIntoHtml(template, meta);
+        const transformed = await vite.transformIndexHtml(req.originalUrl, template);
+        res.status(200).setHeader('Content-Type', 'text/html; charset=utf-8').end(transformed);
+      } catch (err) {
+        vite.ssrFixStacktrace(err as Error);
+        next(err);
+      }
+    });
   } else {
-    app.use(express.static(path.resolve(__dirname, 'dist')));
-    app.get('*', (_req: Request, res: Response) => {
-      res.sendFile(path.resolve(__dirname, 'dist', 'index.html'));
+    const distDir = path.resolve(__dirname, 'dist');
+    const distIndexPath = path.resolve(distDir, 'index.html');
+    const cachedDistIndexHtml = fs.existsSync(distIndexPath)
+      ? fs.readFileSync(distIndexPath, 'utf-8')
+      : '';
+
+    app.use(express.static(distDir, { index: false }));
+
+    app.get('*', async (req: Request, res: Response, next) => {
+      if (shouldSkipHtmlRoute(req.path)) return next();
+      try {
+        const template =
+          cachedDistIndexHtml || fs.readFileSync(distIndexPath, 'utf-8');
+        const origin = resolveRequestOrigin(req.headers);
+        const meta = await resolveSocialMetaForRequest(serverDb, req.path, origin);
+        const renderedHtml = injectSocialMetaIntoHtml(template, meta);
+        res.status(200).setHeader('Content-Type', 'text/html; charset=utf-8').end(renderedHtml);
+      } catch {
+        res.sendFile(distIndexPath);
+      }
     });
   }
 
