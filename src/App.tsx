@@ -56,6 +56,7 @@ import { SubmitNovelModal } from './components/SubmitNovelModal';
 import { Top10HotSidebar } from './components/Top10HotSidebar';
 import { DaoTamLogo } from './components/DaoTamLogo';
 import { VipPolicyModal } from './components/VipPolicyModal';
+import { ReaderGuideModal, type GuideTopicId } from './components/ReaderGuideModal';
 import { EditNovelModal } from './components/EditNovelModal';
 import { DailyRewardModal } from './components/DailyRewardModal';
 import { NominateNovelModal } from './components/NominateNovelModal';
@@ -630,6 +631,8 @@ function DaoTamApp() {
 
   // Top-Up Requests Queue: Khởi tạo rỗng, đồng bộ Firestore thực
   const [topUpRequests, setTopUpRequests] = useState<TopUpRequest[]>([]);
+  // Modal Trung Tâm Hướng Dẫn & Thông Tin Độc Giả (Static, 0 Firestore reads)
+  const [readerGuideTopic, setReaderGuideTopic] = useState<GuideTopicId | null>(null);
 
   // User Profile từ AuthContext (Mặc định user = null, không dùng dữ liệu giả)
   const { user, setUser, loading: isAuthLoading, refreshUserData, refreshNotifications, openNotificationBell } = useAuth();
@@ -1829,18 +1832,16 @@ function DaoTamApp() {
     }
   };
 
-  // Độc giả gửi hoặc cập nhật ảnh biên lai/bill cho đơn nạp tiền
+  // Độc giả gửi hoặc cập nhật ảnh biên lai/bill cho đơn nạp tiền (ghi đè billImageUrl lên đơn pending hiện tại)
   const handleUpdateTopUpBillImage = async (requestId: string, billImageUrl: string) => {
     try {
       await updateTopUpBillImageInFirestore(requestId, billImageUrl);
       setTopUpRequests((prev) =>
-        prev.map((r) => (r.id === requestId ? { ...r, billImageUrl } : r))
+        prev.map((r) => (r.id === requestId ? { ...r, billImageUrl, updatedAt: Date.now() } : r))
       );
     } catch (err) {
       console.error('Lỗi cập nhật ảnh bill nạp tiền trên Firestore:', err);
-      setTopUpRequests((prev) =>
-        prev.map((r) => (r.id === requestId ? { ...r, billImageUrl } : r))
-      );
+      throw err;
     }
   };
 
@@ -6062,10 +6063,34 @@ function DaoTamApp() {
 
             <div>
               <h4 className="font-bold text-white uppercase tracking-wider mb-3">Thông Tin &amp; Hỗ Trợ</h4>
-              <ul className="space-y-1.5 text-white">
-                <li>• Điều khoản sử dụng &amp; Bản quyền</li>
-                <li>• Chính sách bảo mật độc giả</li>
-                <li>• Hướng dẫn nạp Xu &amp; mở khóa chương</li>
+              <ul className="space-y-2 text-white">
+                <li>
+                  <button
+                    type="button"
+                    onClick={() => setReaderGuideTopic('terms')}
+                    className="text-left text-slate-200 hover:text-pink-400 hover:underline transition-colors cursor-pointer"
+                  >
+                    • Điều khoản sử dụng
+                  </button>
+                </li>
+                <li>
+                  <button
+                    type="button"
+                    onClick={() => setReaderGuideTopic('privacy')}
+                    className="text-left text-slate-200 hover:text-pink-400 hover:underline transition-colors cursor-pointer"
+                  >
+                    • Chính sách bảo mật độc giả
+                  </button>
+                </li>
+                <li>
+                  <button
+                    type="button"
+                    onClick={() => setReaderGuideTopic('topup')}
+                    className="text-left text-slate-200 hover:text-pink-400 hover:underline transition-colors cursor-pointer"
+                  >
+                    • Hướng dẫn sử dụng &amp; Giải đáp thắc mắc
+                  </button>
+                </li>
               </ul>
             </div>
 
@@ -6100,6 +6125,13 @@ function DaoTamApp() {
       <VipPolicyModal
         isOpen={isVipPolicyOpen}
         onClose={() => setIsVipPolicyOpen(false)}
+      />
+
+      {/* Trung Tâm Hướng Dẫn & Thông Tin Độc Giả (Static, 0 Firestore Reads) */}
+      <ReaderGuideModal
+        isOpen={readerGuideTopic !== null}
+        initialTopic={readerGuideTopic || 'topup'}
+        onClose={() => setReaderGuideTopic(null)}
       />
 
       {/* Daily Login Reward Modal (5 Flowers, yêu cầu đăng nhập Gmail, 24h cooldown) */}

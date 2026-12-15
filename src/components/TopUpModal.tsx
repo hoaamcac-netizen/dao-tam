@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { UserProfile, TopUpRequest } from '../types';
 import { 
   X, 
@@ -20,7 +20,8 @@ import {
   Trash2,
   Eye,
   Camera,
-  RefreshCw
+  RefreshCw,
+  PlusCircle
 } from 'lucide-react';
 
 import { auth } from '../firebase/config';
@@ -39,6 +40,148 @@ interface TopUpModalProps {
 }
 
 const QUICK_AMOUNTS = [10000, 20000, 50000, 100000, 200000, 500000];
+
+// Cache SHA-256 của các chuỗi dataURL bill đã tính trong phiên để so sánh tức thì
+const billDataUrlHashCache = new Map<string, string>();
+
+function bytesToHex(bytes: Uint8Array): string {
+  let out = '';
+  for (let i = 0; i < bytes.length; i++) {
+    out += bytes[i].toString(16).padStart(2, '0');
+  }
+  return out;
+}
+
+// Pure-JS SHA-256 fallback khi trình duyệt không có crypto.subtle
+function sha256Fallback(data: Uint8Array): string {
+  const K = new Uint32Array([
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+  ]);
+  const H = new Uint32Array([
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+    0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+  ]);
+
+  const bitLen = data.length * 8;
+  const paddedLen = Math.ceil((data.length + 9) / 64) * 64;
+  const padded = new Uint8Array(paddedLen);
+  padded.set(data);
+  padded[data.length] = 0x80;
+  const view = new DataView(padded.buffer);
+  view.setUint32(paddedLen - 8, Math.floor(bitLen / 0x100000000), false);
+  view.setUint32(paddedLen - 4, bitLen >>> 0, false);
+
+  const W = new Uint32Array(64);
+  const rotr = (n: number, x: number) => (x >>> n) | (x << (32 - n));
+
+  for (let offset = 0; offset < paddedLen; offset += 64) {
+    for (let i = 0; i < 16; i++) {
+      W[i] = view.getUint32(offset + i * 4, false);
+    }
+    for (let i = 16; i < 64; i++) {
+      const s0 = rotr(7, W[i - 15]) ^ rotr(18, W[i - 15]) ^ (W[i - 15] >>> 3);
+      const s1 = rotr(17, W[i - 2]) ^ rotr(19, W[i - 2]) ^ (W[i - 2] >>> 10);
+      W[i] = (W[i - 16] + s0 + W[i - 7] + s1) >>> 0;
+    }
+
+    let [a, b, c, d, e, f, g, h] = H;
+    for (let i = 0; i < 64; i++) {
+      const S1 = rotr(6, e) ^ rotr(11, e) ^ rotr(25, e);
+      const ch = (e & f) ^ (~e & g);
+      const temp1 = (h + S1 + ch + K[i] + W[i]) >>> 0;
+      const S0 = rotr(2, a) ^ rotr(13, a) ^ rotr(22, a);
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const temp2 = (S0 + maj) >>> 0;
+
+      h = g;
+      g = f;
+      f = e;
+      e = (d + temp1) >>> 0;
+      d = c;
+      c = b;
+      b = a;
+      a = (temp1 + temp2) >>> 0;
+    }
+
+    H[0] = (H[0] + a) >>> 0;
+    H[1] = (H[1] + b) >>> 0;
+    H[2] = (H[2] + c) >>> 0;
+    H[3] = (H[3] + d) >>> 0;
+    H[4] = (H[4] + e) >>> 0;
+    H[5] = (H[5] + f) >>> 0;
+    H[6] = (H[6] + g) >>> 0;
+    H[7] = (H[7] + h) >>> 0;
+  }
+
+  const outBytes = new Uint8Array(32);
+  const outView = new DataView(outBytes.buffer);
+  for (let i = 0; i < 8; i++) {
+    outView.setUint32(i * 4, H[i], false);
+  }
+  return bytesToHex(outBytes);
+}
+
+async function computeSha256HexFromBytes(bytes: Uint8Array): Promise<string> {
+  if (typeof window !== 'undefined' && window.crypto?.subtle) {
+    try {
+      const digestBuffer = await window.crypto.subtle.digest('SHA-256', bytes as BufferSource);
+      return bytesToHex(new Uint8Array(digestBuffer));
+    } catch {
+      // Fallback sang pure-JS SHA-256 nếu subtle bị hạn chế
+    }
+  }
+  return sha256Fallback(bytes);
+}
+
+async function computeSha256HexFromText(text: string): Promise<string> {
+  const cacheKey = `${text.length}::${text.slice(0, 48)}::${text.slice(-32)}`;
+  const cached = billDataUrlHashCache.get(cacheKey);
+  if (cached) return cached;
+  const encoded = new TextEncoder().encode(text);
+  const hex = await computeSha256HexFromBytes(encoded);
+  if (billDataUrlHashCache.size > 150) {
+    billDataUrlHashCache.clear();
+  }
+  billDataUrlHashCache.set(cacheKey, hex);
+  return hex;
+}
+
+/**
+ * Kiểm tra ảnh bill có bị trùng SHA-256 với đơn đang pending hoặc đã approved hay không.
+ * TUYỆT ĐỐI KHÔNG chặn đơn có status === 'rejected' hoặc 'cancelled' để độc giả gửi sai số tiền có thể gửi lại đúng ảnh bill cũ.
+ */
+async function findDuplicateActiveBillOrder(
+  candidateHashes: string[],
+  history: TopUpRequest[]
+): Promise<TopUpRequest | null> {
+  const normalizedCandidates = new Set(candidateHashes.filter(Boolean));
+  if (normalizedCandidates.size === 0) return null;
+
+  const activeOrders = (history || []).filter(
+    (item) => item.status === 'pending' || item.status === 'approved'
+  );
+
+  for (const order of activeOrders) {
+    if (order.billImageHash && normalizedCandidates.has(order.billImageHash)) {
+      return order;
+    }
+    if (order.billImageUrl && order.billImageUrl.trim().length > 0) {
+      const existingUrlHash = await computeSha256HexFromText(order.billImageUrl);
+      if (normalizedCandidates.has(existingUrlHash)) {
+        return order;
+      }
+    }
+  }
+
+  return null;
+}
 
 export const TopUpModal: React.FC<TopUpModalProps> = ({
   isOpen,
@@ -69,11 +212,17 @@ export const TopUpModal: React.FC<TopUpModalProps> = ({
 
   // Bill Image proof state
   const [billImage, setBillImage] = useState<string | null>(null);
+  const [billImageHash, setBillImageHash] = useState<string | null>(null);
   const [billFileName, setBillFileName] = useState<string | null>(null);
+  const [billDuplicateError, setBillDuplicateError] = useState<string | null>(null);
+  const [requireDistinctBill, setRequireDistinctBill] = useState<boolean>(false);
   const [isCompressing, setIsCompressing] = useState<boolean>(false);
+  const [isSubmittingTopUp, setIsSubmittingTopUp] = useState<boolean>(false);
   const [previewingBillUrl, setPreviewingBillUrl] = useState<string | null>(null);
   const [uploadingRequestId, setUploadingRequestId] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const pendingReplaceFileInputRef = useRef<HTMLInputElement>(null);
+  const isSubmittingRef = useRef<boolean>(false);
 
   // Copy feedbacks
   const [copiedAccount, setCopiedAccount] = useState(false);
@@ -97,8 +246,14 @@ export const TopUpModal: React.FC<TopUpModalProps> = ({
       setTimeLeftSecs(15 * 60);
       setQrImgError(false);
       setBillImage(null);
+      setBillImageHash(null);
       setBillFileName(null);
+      setBillDuplicateError(null);
+      setRequireDistinctBill(false);
       setPreviewingBillUrl(null);
+      setActiveRequestId(null);
+      setIsSubmittingTopUp(false);
+      isSubmittingRef.current = false;
     }
   }, [isOpen]);
 
@@ -155,6 +310,26 @@ export const TopUpModal: React.FC<TopUpModalProps> = ({
     return () => clearInterval(interval);
   }, [viewMode]);
 
+  // Tính danh sách lịch sử & đơn đang chờ duyệt bằng useMemo thuần (không tạo vòng lặp)
+  const userHistory = useMemo(() => {
+    const source = Array.isArray(liveUserTopUps)
+      ? liveUserTopUps
+      : Array.isArray(topUpRequests)
+      ? topUpRequests
+      : [];
+    return source.filter(
+      (r) => !user.id || user.id === 'guest' || r.userId === user.id || r.userEmail === user.email
+    );
+  }, [liveUserTopUps, topUpRequests, user.id, user.email]);
+
+  const pendingOrders = useMemo(() => {
+    return userHistory
+      .filter((r) => r.status === 'pending')
+      .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+  }, [userHistory]);
+
+  const latestPendingOrder = pendingOrders[0] || null;
+
   if (!isOpen) return null;
 
   // Rate: 1 xu = 1 đồng -> xu = amount
@@ -176,19 +351,25 @@ export const TopUpModal: React.FC<TopUpModalProps> = ({
     return `${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`;
   };
 
-  const handleOpenPurchasePrompt = () => {
+  const handleOpenPurchasePrompt = (forceDistinctBill: boolean = false) => {
     setAmountVnd(50000);
     setRawAmountInput('50000');
+    setBillImage(null);
+    setBillImageHash(null);
+    setBillFileName(null);
+    setBillDuplicateError(null);
+    setActiveRequestId(null);
+    setRequireDistinctBill(forceDistinctBill);
     setViewMode('confirm_prompt');
   };
 
   const handleConfirmPurchase = () => {
     if (amountVnd < 10000) {
-      alert('Đơn nạp tối thiểu là 10.000đ');
+      setToastMessage({ type: 'warning', text: 'Đơn nạp tối thiểu là 10.000đ.' });
       return;
     }
     if (amountVnd > 2000000) {
-      alert('Đơn nạp tối đa là 2.000.000đ');
+      setToastMessage({ type: 'warning', text: 'Đơn nạp tối đa là 2.000.000đ.' });
       return;
     }
 
@@ -199,6 +380,7 @@ export const TopUpModal: React.FC<TopUpModalProps> = ({
     setTransferCode(newCode);
     setTimeLeftSecs(14 * 60 + 59);
     setQrImgError(false);
+    setBillDuplicateError(null);
     setViewMode('payment_bill');
   };
 
@@ -240,50 +422,117 @@ export const TopUpModal: React.FC<TopUpModalProps> = ({
     });
   };
 
+  const hashAndCompressBillFile = async (
+    file: File
+  ): Promise<{ compressed: string; rawHash: string; compressedHash: string }> => {
+    const rawBuffer = await file.arrayBuffer();
+    const rawHash = await computeSha256HexFromBytes(new Uint8Array(rawBuffer));
+    const compressed = await compressImage(file);
+    const compressedHash = await computeSha256HexFromText(compressed);
+    return { compressed, rawHash, compressedHash };
+  };
+
+  const buildDuplicateBillMessage = (matchedOrder: TopUpRequest): string => {
+    const statusLabel =
+      matchedOrder.status === 'approved' ? 'đã được duyệt cộng Xu' : 'đang chờ Admin duyệt';
+    return `Ảnh bill này trùng với đơn nạp ${matchedOrder.amountVnd.toLocaleString('vi-VN')}đ (mã ${matchedOrder.transferCode}) ${statusLabel}. Vui lòng chọn ảnh biên lai giao dịch khác.`;
+  };
+
   const handleBillImageUpload = async (file: File) => {
     if (!file) return;
     if (!file.type.startsWith('image/')) {
-      alert('Vui lòng chọn tệp định dạng hình ảnh (PNG, JPG, JPEG, WebP)');
+      setBillDuplicateError('Vui lòng chọn tệp định dạng hình ảnh (PNG, JPG, JPEG, WebP).');
       return;
     }
     setIsCompressing(true);
+    setBillDuplicateError(null);
     try {
-      const compressed = await compressImage(file);
+      const { compressed, rawHash, compressedHash } = await hashAndCompressBillFile(file);
+      const duplicateOrder = await findDuplicateActiveBillOrder(
+        [rawHash, compressedHash],
+        userHistory
+      );
+
+      if (duplicateOrder) {
+        setBillImage(null);
+        setBillImageHash(null);
+        setBillFileName(null);
+        if (fileInputRef.current) fileInputRef.current.value = '';
+        setBillDuplicateError(buildDuplicateBillMessage(duplicateOrder));
+        return;
+      }
+
       setBillImage(compressed);
+      setBillImageHash(compressedHash);
       setBillFileName(file.name);
+      setBillDuplicateError(null);
     } catch (err) {
       console.error('Error compressing bill:', err);
+      setBillDuplicateError('Không thể xử lý ảnh biên lai, vui lòng chọn lại ảnh khác.');
     } finally {
       setIsCompressing(false);
     }
   };
 
-  // Upload or attach bill to an already created pending request from history table
+  // Ghi đè ảnh bill mới lên đơn pending hiện có (KHÔNG tạo đơn mới) kèm kiểm tra SHA-256
   const handleUploadBillForExistingRequest = async (requestId: string, file?: File) => {
-    if (!file || !onUpdateBillImage) return;
+    if (!file || !onUpdateBillImage || uploadingRequestId) return;
     if (!file.type.startsWith('image/')) {
-      alert('Vui lòng chọn tệp định dạng hình ảnh (PNG, JPG, JPEG, WebP)');
+      setToastMessage({
+        type: 'warning',
+        text: 'Vui lòng chọn tệp định dạng hình ảnh (PNG, JPG, JPEG, WebP).',
+      });
       return;
     }
+
     setUploadingRequestId(requestId);
+    setBillDuplicateError(null);
     try {
-      const compressed = await compressImage(file);
+      const { compressed, rawHash, compressedHash } = await hashAndCompressBillFile(file);
+      const duplicateOrder = await findDuplicateActiveBillOrder(
+        [rawHash, compressedHash],
+        userHistory
+      );
+
+      if (duplicateOrder) {
+        const msg =
+          duplicateOrder.id === requestId
+            ? 'Ảnh bill bạn vừa chọn giống hệt ảnh hiện tại của đơn đang chờ. Vui lòng chọn ảnh biên lai mới khác.'
+            : buildDuplicateBillMessage(duplicateOrder);
+        setBillDuplicateError(msg);
+        setToastMessage({ type: 'warning', text: msg });
+        return;
+      }
+
       await onUpdateBillImage(requestId, compressed);
+      setLiveUserTopUps((prev) =>
+        Array.isArray(prev)
+          ? prev.map((r) => (r.id === requestId ? { ...r, billImageUrl: compressed, updatedAt: Date.now() } : r))
+          : prev
+      );
       await loadUserTopUpHistory();
       setToastMessage({
         type: 'success',
-        text: 'Đã gửi ảnh biên lai chuyển khoản thành công! Ban Quản Trị sẽ xem bill để duyệt xu ngay.',
+        text: 'Đã cập nhật lại ảnh bill cho đơn đang chờ duyệt thành công! Không tạo thêm đơn trùng.',
       });
-    } catch (err) {
+    } catch (err: any) {
       console.error('Lỗi tải ảnh bill:', err);
-      alert('Không thể tải ảnh bill lên, vui lòng thử lại.');
+      setToastMessage({
+        type: 'warning',
+        text: err?.message || 'Không thể cập nhật ảnh bill lên hệ thống, vui lòng thử lại.',
+      });
     } finally {
       setUploadingRequestId(null);
+      if (pendingReplaceFileInputRef.current) {
+        pendingReplaceFileInputRef.current.value = '';
+      }
     }
   };
 
   // User confirms: "Tôi đã chuyển khoản"
   const handleUserPaidConfirm = async () => {
+    if (isSubmittingRef.current || isSubmittingTopUp) return;
+
     // BẮT BUỘC lấy thông tin thật từ Firebase Auth (currentUser)
     const currentUser = auth.currentUser;
     const realEmail = currentUser?.email || (user?.email && user.email !== 'docgia@daotam.vn' ? user.email : '');
@@ -292,22 +541,36 @@ export const TopUpModal: React.FC<TopUpModalProps> = ({
       (realEmail && realEmail.includes('@') ? realEmail.split('@')[0] : (user?.displayName && user.displayName !== 'Khách Đọc Truyện' ? user.displayName : ''));
 
     if (!realUid || !realEmail) {
-      alert('⚠️ Bạn cần đăng nhập tài khoản trước khi gửi lệnh nạp tiền để hệ thống cộng Xu chính xác.');
+      setBillDuplicateError('Bạn cần đăng nhập tài khoản trước khi gửi lệnh nạp tiền để hệ thống cộng Xu chính xác.');
       return;
     }
 
-    // If user hasn't selected a bill image, prompt them so they know bill speeds up approval
-    if (!billImage) {
-      const proceedWithoutBill = window.confirm(
-        '💡 Bạn chưa tải ảnh biên lai (bill) chuyển khoản.\n\nĐính kèm ảnh bill giúp Admin Đạo Tâm đối soát tài khoản MBBank và duyệt cộng Xu nhanh nhất.\n\n• Bấm OK nếu bạn muốn gửi ngay mà không có ảnh bill.\n• Bấm Hủy nếu bạn muốn tải ảnh bill lên trước.'
-      );
-      if (!proceedWithoutBill) {
-        fileInputRef.current?.click();
-        return;
-      }
+    // Khi độc giả đang có đơn chờ và chọn "Bạn muốn gửi đơn nạp xu khác?" -> BẮT BUỘC tải ảnh bill khác
+    if (requireDistinctBill && !billImage) {
+      setBillDuplicateError('Vì bạn đang có đơn nạp chờ duyệt, vui lòng đính kèm ảnh biên lai chuyển khoản KHÁC cho đơn nạp mới này.');
+      fileInputRef.current?.click();
+      return;
     }
 
+    // Nếu người dùng chưa chọn ảnh bill cho đơn đầu tiên, khuyến khích đính kèm bill
+    if (!billImage) {
+      setBillDuplicateError('Vui lòng tải ảnh biên lai (bill) chuyển khoản trước khi bấm xác nhận để Admin đối soát nhanh và chống gửi nhầm.');
+      fileInputRef.current?.click();
+      return;
+    }
+
+    isSubmittingRef.current = true;
+    setIsSubmittingTopUp(true);
+    setBillDuplicateError(null);
+
     try {
+      const computedHash = billImageHash || (await computeSha256HexFromText(billImage));
+      const duplicateOrder = await findDuplicateActiveBillOrder([computedHash], userHistory);
+      if (duplicateOrder) {
+        setBillDuplicateError(buildDuplicateBillMessage(duplicateOrder));
+        return;
+      }
+
       const created = await onSubmitTopUp({
         uid: realUid,
         userId: realUid,
@@ -321,6 +584,7 @@ export const TopUpModal: React.FC<TopUpModalProps> = ({
         accountHolder,
         sellerName,
         billImageUrl: billImage || undefined,
+        billImageHash: computedHash || undefined,
       });
 
       if (created) {
@@ -329,10 +593,11 @@ export const TopUpModal: React.FC<TopUpModalProps> = ({
 
       setToastMessage({
         type: 'success',
-        text: `Đã gửi xác nhận chuyển khoản ${amountVnd.toLocaleString('vi-VN')}đ (+${calculatedXu.toLocaleString('vi-VN')} Xu)${billImage ? ' kèm ảnh biên lai' : ''}! Admin Đạo Tâm sẽ đối soát và phê duyệt nạp xu ngay.`,
+        text: `Đã gửi xác nhận chuyển khoản ${amountVnd.toLocaleString('vi-VN')}đ (+${calculatedXu.toLocaleString('vi-VN')} Xu) kèm ảnh biên lai! Xin vui lòng chờ Admin duyệt đơn.`,
       });
 
       await loadUserTopUpHistory();
+      setRequireDistinctBill(false);
       setViewMode('main');
     } catch (err: any) {
       console.error('Error submitting top-up payment:', err);
@@ -341,6 +606,9 @@ export const TopUpModal: React.FC<TopUpModalProps> = ({
         text: err?.message || 'Có lỗi xảy ra khi gửi xác nhận chuyển khoản, vui lòng thử lại.',
       });
       setViewMode('main');
+    } finally {
+      isSubmittingRef.current = false;
+      setIsSubmittingTopUp(false);
     }
   };
 
@@ -396,16 +664,6 @@ export const TopUpModal: React.FC<TopUpModalProps> = ({
       setTimeout(() => setCopiedAmount(false), 2000);
     }
   };
-
-  // Filter history for current user or all if admin/demo (Ưu tiên realtime snapshot)
-  const effectiveTopUps = Array.isArray(liveUserTopUps)
-    ? liveUserTopUps
-    : Array.isArray(topUpRequests)
-    ? topUpRequests
-    : [];
-  const userHistory = (effectiveTopUps || []).filter(
-    (r) => !user.id || user.id === 'guest' || r.userId === user.id || r.userEmail === user.email
-  );
 
   return (
     <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-3 sm:p-5 text-slate-800 dark:text-slate-100 animate-in fade-in duration-200">
@@ -488,38 +746,152 @@ export const TopUpModal: React.FC<TopUpModalProps> = ({
             </div>
           </div>
 
-          {/* NÚT MUA XU TO Ở GIỮA HÌNH VÀ ĐẶT TRƯỚC LỊCH SỬ NẠP XU (Yêu cầu chính) */}
-          <div className="my-7 text-center space-y-3">
-            <div>
-              <button
-                type="button"
-                onClick={handleOpenPurchasePrompt}
-                className="inline-flex items-center justify-center gap-3 px-12 py-4 rounded-2xl bg-gradient-to-r from-rose-500 via-pink-600 to-rose-600 hover:from-rose-600 hover:to-pink-700 text-white font-black text-base sm:text-lg shadow-xl shadow-rose-400/40 hover:scale-105 active:scale-95 transition-all cursor-pointer"
-              >
-                <Coins className="w-6 h-6 animate-pulse" />
-                <span>Mua Xu Ngay</span>
-                <ArrowRight className="w-5 h-5" />
-              </button>
-            </div>
+          {/* CHỐNG SPAM KHI ĐANG CÓ ĐƠN PENDING HOẶC NÚT MUA XU NGAY */}
+          {latestPendingOrder ? (
+            <div className="my-6 space-y-3">
+              <div className="light-yellow-notice rounded-2xl bg-amber-50 dark:bg-amber-50 border-2 border-amber-300 p-5 text-amber-950 dark:text-amber-950 shadow-xs space-y-3.5">
+                <div className="flex items-start gap-3">
+                  <div className="w-10 h-10 rounded-xl bg-amber-200/80 text-amber-900 flex items-center justify-center shrink-0 mt-0.5">
+                    <Clock className="w-5 h-5" />
+                  </div>
+                  <div className="space-y-1.5 flex-1 min-w-0">
+                    <p className="text-sm sm:text-base font-extrabold text-amber-950 leading-snug">
+                      Bạn đã gửi duyệt xu thành công, xin vui lòng chờ admin duyệt đơn để nhận xu.
+                    </p>
+                    <p className="text-xs sm:text-sm font-semibold text-amber-900 leading-relaxed">
+                      Thời gian admin duyệt đơn: Trong giờ hành chính tầm 1 tiếng, sau giờ hành chính tầm 2 tiếng. Ban đêm admin nghỉ ngơi, sáng hôm sau sẽ duyệt.
+                    </p>
+                  </div>
+                </div>
 
-            {/* Nút Rút xu màu hồng dưới nút Mua/Nạp xu dành cho người đăng truyện */}
-            {isStoryPublisher && onOpenWithdraw && (
-              <div className="pt-1">
+                {/* Tóm tắt nhanh đơn pending hiện tại */}
+                <div className="rounded-xl bg-white/85 border border-amber-200/90 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-semibold text-amber-950">
+                    <span>
+                      Mã GD: <strong className="font-mono text-rose-700">{latestPendingOrder.transferCode}</strong>
+                    </span>
+                    <span className="text-amber-400">·</span>
+                    <span className="tabular-nums">
+                      Số tiền: <strong className="text-rose-700">{latestPendingOrder.amountVnd.toLocaleString('vi-VN')}đ</strong> (+{latestPendingOrder.xuAmount.toLocaleString('vi-VN')} Xu)
+                    </span>
+                  </div>
+                  {latestPendingOrder.billImageUrl ? (
+                    <button
+                      type="button"
+                      onClick={() => setPreviewingBillUrl(latestPendingOrder.billImageUrl || null)}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-amber-100 hover:bg-amber-200 text-amber-950 font-bold text-[11px] border border-amber-300 cursor-pointer transition"
+                    >
+                      <Eye className="w-3.5 h-3.5" />
+                      <span>Xem ảnh bill hiện tại</span>
+                    </button>
+                  ) : (
+                    <span className="text-[11px] font-bold text-rose-700">Chưa đính kèm ảnh bill</span>
+                  )}
+                </div>
+
+                {billDuplicateError && (
+                  <div className="rounded-xl bg-rose-50 border border-rose-300 px-3.5 py-2.5 text-xs font-bold text-rose-800 flex items-start gap-2">
+                    <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                    <span>{billDuplicateError}</span>
+                  </div>
+                )}
+
+                {/* Input ẩn chỉ dùng để ghi đè ảnh bill cho đơn pending đang chờ */}
+                <input
+                  type="file"
+                  ref={pendingReplaceFileInputRef}
+                  accept="image/*"
+                  className="hidden"
+                  disabled={uploadingRequestId === latestPendingOrder.id}
+                  onChange={(e) => {
+                    const file = e.target.files?.[0];
+                    if (file) {
+                      handleUploadBillForExistingRequest(latestPendingOrder.id, file);
+                    }
+                  }}
+                />
+
+                {/* 2 nút hành động: Đổi ảnh bill cho đơn đang chờ & Gửi đơn nạp xu khác */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
+                  <button
+                    type="button"
+                    disabled={uploadingRequestId === latestPendingOrder.id}
+                    onClick={() => {
+                      setBillDuplicateError(null);
+                      pendingReplaceFileInputRef.current?.click();
+                    }}
+                    className="min-h-[44px] px-4 py-2.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-extrabold text-xs sm:text-sm flex items-center justify-center gap-2 shadow-sm cursor-pointer transition disabled:opacity-55"
+                  >
+                    <Upload className="w-4 h-4 shrink-0" />
+                    <span>
+                      {uploadingRequestId === latestPendingOrder.id
+                        ? 'Đang cập nhật ảnh bill...'
+                        : 'Gửi lại / Đổi ảnh bill cho đơn đang chờ'}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={uploadingRequestId === latestPendingOrder.id}
+                    onClick={() => handleOpenPurchasePrompt(true)}
+                    className="min-h-[44px] px-4 py-2.5 rounded-xl bg-white hover:bg-rose-50 text-rose-700 border border-rose-300 font-extrabold text-xs sm:text-sm flex items-center justify-center gap-2 cursor-pointer transition disabled:opacity-55"
+                  >
+                    <PlusCircle className="w-4 h-4 shrink-0" />
+                    <span>Bạn muốn gửi đơn nạp xu khác?</span>
+                  </button>
+                </div>
+              </div>
+
+              {isStoryPublisher && onOpenWithdraw && (
+                <div className="pt-1 text-center">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      onOpenWithdraw();
+                    }}
+                    className="inline-flex items-center gap-2 px-6 py-2.5 rounded-xl bg-gradient-to-r from-pink-500 via-rose-500 to-pink-600 hover:from-pink-600 hover:to-rose-600 text-white font-black text-xs sm:text-sm shadow-md shadow-pink-500/25 transition-all cursor-pointer hover:scale-102"
+                    title="Dành riêng cho người đăng truyện"
+                  >
+                    <Coins className="w-4 h-4 text-white" />
+                    <span>Rút xu người đăng truyện &rarr;</span>
+                  </button>
+                </div>
+              )}
+            </div>
+          ) : (
+            <div className="my-7 text-center space-y-3">
+              <div>
                 <button
                   type="button"
-                  onClick={() => {
-                    onClose();
-                    onOpenWithdraw();
-                  }}
-                  className="inline-flex items-center gap-2 px-6 py-2.5 rounded-xl bg-gradient-to-r from-pink-500 via-rose-500 to-pink-600 hover:from-pink-600 hover:to-rose-600 text-white font-black text-xs sm:text-sm shadow-md shadow-pink-500/25 transition-all cursor-pointer hover:scale-102"
-                  title="Dành riêng cho người đăng truyện (Tối thiểu 1000 xu)"
+                  onClick={() => handleOpenPurchasePrompt(false)}
+                  className="inline-flex items-center justify-center gap-3 px-12 py-4 rounded-2xl bg-gradient-to-r from-rose-500 via-pink-600 to-rose-600 hover:from-rose-600 hover:to-pink-700 text-white font-black text-base sm:text-lg shadow-xl shadow-rose-400/40 hover:scale-105 active:scale-95 transition-all cursor-pointer"
                 >
-                  <Coins className="w-4 h-4 text-white" />
-                  <span>Rút xu người đăng truyện (Tối thiểu 1000 Xu) &rarr;</span>
+                  <Coins className="w-6 h-6" />
+                  <span>Mua Xu Ngay</span>
+                  <ArrowRight className="w-5 h-5" />
                 </button>
               </div>
-            )}
-          </div>
+
+              {/* Nút Rút xu màu hồng dưới nút Mua/Nạp xu dành cho người đăng truyện */}
+              {isStoryPublisher && onOpenWithdraw && (
+                <div className="pt-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      onOpenWithdraw();
+                    }}
+                    className="inline-flex items-center gap-2 px-6 py-2.5 rounded-xl bg-gradient-to-r from-pink-500 via-rose-500 to-pink-600 hover:from-pink-600 hover:to-rose-600 text-white font-black text-xs sm:text-sm shadow-md shadow-pink-500/25 transition-all cursor-pointer hover:scale-102"
+                    title="Dành riêng cho người đăng truyện"
+                  >
+                    <Coins className="w-4 h-4 text-white" />
+                    <span>Rút xu người đăng truyện &rarr;</span>
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
 
           {/* Lịch sử nạp xu Table (Hình 3) */}
           <div className="bg-white/95 border border-pink-200 rounded-2xl p-5 shadow-xs topup-card-light">
@@ -574,16 +946,13 @@ export const TopUpModal: React.FC<TopUpModalProps> = ({
                         <tr 
                           key={item.id}
                           onClick={() => {
-                            if (isPending) {
-                              setAmountVnd(item.amountVnd);
-                              setTransferCode(item.transferCode);
-                              setActiveRequestId(item.id);
-                              setViewMode('payment_bill');
+                            if (item.billImageUrl) {
+                              setPreviewingBillUrl(item.billImageUrl);
                             }
                           }}
-                          className={`hover:bg-rose-50/50 transition-colors cursor-pointer ${
-                            isPending ? 'font-semibold' : ''
-                          }`}
+                          className={`hover:bg-rose-50/50 transition-colors ${
+                            item.billImageUrl ? 'cursor-pointer' : ''
+                          } ${isPending ? 'font-semibold' : ''}`}
                         >
                           <td className="py-3 px-3 font-extrabold text-black dark:text-black">
                             {item.amountVnd.toLocaleString('vi-VN')}đ
@@ -596,23 +965,46 @@ export const TopUpModal: React.FC<TopUpModalProps> = ({
                           </td>
                           <td className="py-3 px-3">
                             {item.billImageUrl ? (
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  setPreviewingBillUrl(item.billImageUrl || null);
-                                }}
-                                className="inline-flex items-center gap-1.5 px-2 py-1 rounded-lg bg-pink-50 dark:bg-pink-950/60 hover:bg-pink-100 dark:hover:bg-pink-900/60 text-pink-700 dark:text-pink-300 text-[11px] font-bold border border-pink-200 dark:border-pink-800 transition cursor-pointer shadow-2xs"
-                                title="Bấm để xem ảnh biên lai chuyển khoản"
-                              >
-                                <img
-                                  src={item.billImageUrl}
-                                  alt="Bill"
-                                  className="w-5 h-5 object-cover rounded border border-pink-300 dark:border-pink-700"
-                                />
-                                <Eye className="w-3 h-3 text-pink-600 dark:text-pink-400" />
-                                <span>Xem bill</span>
-                              </button>
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setPreviewingBillUrl(item.billImageUrl || null);
+                                  }}
+                                  className="inline-flex items-center gap-1.5 px-2 py-1 rounded-lg bg-pink-50 dark:bg-pink-950/60 hover:bg-pink-100 dark:hover:bg-pink-900/60 text-pink-700 dark:text-pink-300 text-[11px] font-bold border border-pink-200 dark:border-pink-800 transition cursor-pointer shadow-2xs"
+                                  title="Bấm để xem ảnh biên lai chuyển khoản"
+                                >
+                                  <img
+                                    src={item.billImageUrl}
+                                    alt="Bill"
+                                    className="w-5 h-5 object-cover rounded border border-pink-300 dark:border-pink-700"
+                                  />
+                                  <Eye className="w-3 h-3 text-pink-600 dark:text-pink-400" />
+                                  <span>Xem bill</span>
+                                </button>
+                                {isPending && onUpdateBillImage && (
+                                  <label
+                                    onClick={(e) => e.stopPropagation()}
+                                    className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-amber-50 hover:bg-amber-100 text-amber-900 text-[10px] font-bold border border-amber-300 cursor-pointer transition shadow-2xs"
+                                    title="Đổi ảnh bill mới cho đơn đang chờ duyệt này"
+                                  >
+                                    <Upload className="w-3 h-3 text-amber-700" />
+                                    <span>{uploadingRequestId === item.id ? 'Đang gửi...' : 'Đổi bill'}</span>
+                                    <input
+                                      type="file"
+                                      accept="image/*"
+                                      className="hidden"
+                                      disabled={uploadingRequestId === item.id}
+                                      onChange={(e) => {
+                                        const file = e.target.files?.[0];
+                                        if (file) handleUploadBillForExistingRequest(item.id, file);
+                                        e.target.value = '';
+                                      }}
+                                    />
+                                  </label>
+                                )}
+                              </div>
                             ) : isPending ? (
                               <label
                                 onClick={(e) => e.stopPropagation()}
@@ -629,6 +1021,7 @@ export const TopUpModal: React.FC<TopUpModalProps> = ({
                                   onChange={(e) => {
                                     const file = e.target.files?.[0];
                                     if (file) handleUploadBillForExistingRequest(item.id, file);
+                                    e.target.value = '';
                                   }}
                                 />
                               </label>
@@ -1021,7 +1414,9 @@ export const TopUpModal: React.FC<TopUpModalProps> = ({
                         type="button"
                         onClick={() => {
                           setBillImage(null);
+                          setBillImageHash(null);
                           setBillFileName(null);
+                          setBillDuplicateError(null);
                           if (fileInputRef.current) fileInputRef.current.value = '';
                         }}
                         className="p-1 rounded-lg text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-slate-800 cursor-pointer transition"
@@ -1039,8 +1434,21 @@ export const TopUpModal: React.FC<TopUpModalProps> = ({
                     className="w-full py-2.5 px-3 rounded-xl border-2 border-dashed border-pink-300 dark:border-slate-700 hover:border-pink-500 dark:hover:border-pink-500 bg-white dark:bg-slate-900 hover:bg-pink-50/40 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 hover:text-pink-700 dark:hover:text-pink-300 text-xs font-semibold flex items-center justify-center gap-2 transition cursor-pointer"
                   >
                     <Upload className="w-4 h-4 text-pink-600 dark:text-pink-400" />
-                    <span>{isCompressing ? 'Đang nén và xử lý ảnh...' : 'Tải lên ảnh chụp màn hình / bill chuyển khoản'}</span>
+                    <span>
+                      {isCompressing
+                        ? 'Đang nén và kiểm tra ảnh...'
+                        : requireDistinctBill
+                        ? 'Bắt buộc tải lên ảnh bill KHÁC cho đơn nạp mới này'
+                        : 'Tải lên ảnh chụp màn hình / bill chuyển khoản'}
+                    </span>
                   </button>
+                )}
+
+                {billDuplicateError && (
+                  <div className="p-2.5 rounded-xl bg-rose-50 dark:bg-rose-950/60 border border-rose-300 dark:border-rose-800 text-rose-700 dark:text-rose-200 text-[11px] font-bold flex items-start gap-2">
+                    <AlertCircle className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+                    <span>{billDuplicateError}</span>
+                  </div>
                 )}
               </div>
 
@@ -1053,17 +1461,19 @@ export const TopUpModal: React.FC<TopUpModalProps> = ({
               <div className="flex items-center gap-3 pt-2">
                 <button
                   type="button"
+                  disabled={isSubmittingTopUp || isCompressing}
                   onClick={handleUserPaidConfirm}
-                  className="flex-1 py-3 px-4 rounded-2xl bg-gradient-to-r from-rose-500 to-pink-600 hover:from-rose-600 hover:to-pink-700 text-white font-black text-sm shadow-lg shadow-rose-400/40 cursor-pointer transition-all hover:scale-102 flex items-center justify-center gap-2"
+                  className="flex-1 py-3 px-4 rounded-2xl bg-gradient-to-r from-rose-500 to-pink-600 hover:from-rose-600 hover:to-pink-700 text-white font-black text-sm shadow-lg shadow-rose-400/40 cursor-pointer transition-all hover:scale-102 flex items-center justify-center gap-2 disabled:opacity-55 disabled:cursor-not-allowed"
                 >
                   <CheckCircle2 className="w-4 h-4" />
-                  <span>Tôi đã chuyển khoản</span>
+                  <span>{isSubmittingTopUp ? 'Đang gửi duyệt...' : 'Tôi đã chuyển khoản'}</span>
                 </button>
 
                 <button
                   type="button"
+                  disabled={isSubmittingTopUp}
                   onClick={handleCancelOrder}
-                  className="py-3 px-5 rounded-2xl bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 border border-slate-300 dark:border-slate-700 font-bold text-sm cursor-pointer transition-colors"
+                  className="py-3 px-5 rounded-2xl bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 border border-slate-300 dark:border-slate-700 font-bold text-sm cursor-pointer transition-colors disabled:opacity-55"
                 >
                   Huỷ đơn
                 </button>

@@ -191,9 +191,11 @@ export interface TopUpRequest {
   accountHolder?: string;
   sellerName?: string;
   billImageUrl?: string; // Ảnh biên lai / bill chuyển khoản thành công từ ngân hàng
+  billImageHash?: string; // Mã băm SHA-256 của ảnh bill để chống trùng lặp đơn pending/approved
   proofNote?: string;
   status: 'pending' | 'approved' | 'rejected' | 'cancelled';
   createdAt: number;
+  updatedAt?: number;
   approvedAt?: number;
   rejectedAt?: number;
   processedAt?: number;

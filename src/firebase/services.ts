@@ -7267,6 +7267,7 @@ export async function updateTopUpBillImageInFirestore(
     const reqRef = doc(db, 'topup_requests', requestId);
     await updateDoc(reqRef, {
       billImageUrl,
+      updatedAt: Date.now(),
     });
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
