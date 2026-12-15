@@ -32,7 +32,6 @@ import {
   getVietnamYearMonthKey,
   getVietnamDateKey,
   updateNovelMetadataInFirestore,
-  fetchAllChaptersWithContent,
   type FinanceStats
 } from '../firebase/services';
 import {
@@ -104,6 +103,7 @@ import {
 import { DaoTamLogo } from './DaoTamLogo';
 import { AdminNovelMp3DrawerModal } from './AdminGitHubAudioManager';
 import { AdminMp3DownloadModal, invalidateMp3DownloadChaptersCache } from './AdminMp3DownloadModal';
+import { AdminTxtDownloadModal } from './AdminTxtDownloadModal';
 
 interface AdminDashboardModalProps {
   isOpen: boolean;
@@ -235,6 +235,7 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
   }, [isOpen, activeTab, onTabChange]);
   const [mp3ManagingNovel, setMp3ManagingNovel] = useState<Novel | null>(null);
   const [mp3DownloadingNovel, setMp3DownloadingNovel] = useState<Novel | null>(null);
+  const [txtDownloadingNovel, setTxtDownloadingNovel] = useState<Novel | null>(null);
   const [youtubeManagingNovel, setYoutubeManagingNovel] = useState<Novel | null>(null);
   const [youtubeEpisodesDraft, setYoutubeEpisodesDraft] = useState<YouTubeEpisodeDraft[]>([]);
   const [youtubeVipLockedInput, setYoutubeVipLockedInput] = useState<boolean>(false);
@@ -805,62 +806,6 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
   const [novelStatusFilter, setNovelStatusFilter] = useState<'all' | 'visible' | 'hidden' | 'scheduled' | 'short_stories' | 'missing_male' | 'missing_female'>('all');
   const [confirmDeleteNovel, setConfirmDeleteNovel] = useState<Novel | null>(null);
   const [isReloadingNovels, setIsReloadingNovels] = useState(false);
-  const [downloadingTxtNovelId, setDownloadingTxtNovelId] = useState<string | null>(null);
-
-  const handleDownloadNovelTxt = async (novel: Novel) => {
-    if (!novel?.id || downloadingTxtNovelId) return;
-    setDownloadingTxtNovelId(novel.id);
-    try {
-      const chapters = await fetchAllChaptersWithContent(novel.id, novel);
-      if (!chapters || chapters.length === 0) {
-        alert(`Truyện "${novel.title}" chưa có chương nào để tải xuống.`);
-        return;
-      }
-
-      const lines: string[] = [
-        `Tên truyện: ${novel.title || ''}`,
-        `Tác giả: ${novel.author || 'Đang cập nhật'}`,
-        '==================================================',
-        '',
-      ];
-
-      for (const ch of chapters) {
-        const rawTitle = (ch.title || '').trim();
-        const heading = /^chương\s+\d+/i.test(rawTitle)
-          ? rawTitle
-          : rawTitle
-          ? `Chương ${ch.number}: ${rawTitle}`
-          : `Chương ${ch.number}`;
-        lines.push(heading);
-        lines.push('');
-        lines.push((ch.content || '').trim() || '(Chương này chưa có nội dung chữ)');
-        lines.push('');
-        lines.push('--------------------------------------------------');
-        lines.push('');
-      }
-
-      const txtContent = '\uFEFF' + lines.join('\n');
-      const blob = new Blob([txtContent], { type: 'text/plain;charset=utf-8' });
-      const url = URL.createObjectURL(blob);
-      const safeFileName = (novel.title || 'truyen')
-        .replace(/[\\/:*?"<>|]+/g, '')
-        .trim()
-        .replace(/\s+/g, '-') || 'truyen';
-
-      const anchor = document.createElement('a');
-      anchor.href = url;
-      anchor.download = `${safeFileName}.txt`;
-      document.body.appendChild(anchor);
-      anchor.click();
-      document.body.removeChild(anchor);
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
-    } catch (err: any) {
-      console.error('[AdminDashboardModal] Lỗi tải TXT truyện:', err);
-      alert(`Không thể tải file TXT cho "${novel.title}": ${err?.message || 'Lỗi kết nối hệ thống'}`);
-    } finally {
-      setDownloadingTxtNovelId(null);
-    }
-  };
 
   const openYoutubeManager = (novel: Novel) => {
     setYoutubeManagingNovel(novel);
@@ -4021,17 +3966,12 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
 
                       <button
                         type="button"
-                        onClick={() => handleDownloadNovelTxt(novel)}
-                        disabled={downloadingTxtNovelId === novel.id}
-                        className="min-h-[38px] px-3 py-1.5 rounded-xl bg-sky-50 hover:bg-sky-100 text-sky-700 border border-sky-200 text-xs font-bold flex items-center gap-1 cursor-pointer transition disabled:opacity-55 disabled:cursor-wait"
-                        title="Tải toàn bộ các chương của truyện dưới dạng file TXT"
+                        onClick={() => setTxtDownloadingNovel(novel)}
+                        className="min-h-[38px] px-3 py-1.5 rounded-xl bg-sky-50 hover:bg-sky-100 text-sky-700 border border-sky-200 text-xs font-bold flex items-center gap-1 cursor-pointer transition"
+                        title="Chọn chương để tải về máy dưới dạng file .txt"
                       >
-                        {downloadingTxtNovelId === novel.id ? (
-                          <Loader2 className="w-3.5 h-3.5 animate-spin text-sky-600" />
-                        ) : (
-                          <Download className="w-3.5 h-3.5 text-sky-600" />
-                        )}
-                        <span>{downloadingTxtNovelId === novel.id ? 'Đang tải...' : 'Tải TXT'}</span>
+                        <Download className="w-3.5 h-3.5 text-sky-600" />
+                        <span>Tải TXT</span>
                       </button>
 
                       <button
@@ -6209,6 +6149,13 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
         <AdminMp3DownloadModal
           novel={mp3DownloadingNovel}
           onClose={() => setMp3DownloadingNovel(null)}
+        />
+      )}
+
+      {txtDownloadingNovel && (
+        <AdminTxtDownloadModal
+          novel={txtDownloadingNovel}
+          onClose={() => setTxtDownloadingNovel(null)}
         />
       )}
 
