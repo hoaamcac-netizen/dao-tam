@@ -44,6 +44,118 @@ const NETWORK_RECOVERY_RETRY_DELAYS_MS = [1200, 2500, 4000, 6000];
 const NETWORK_RECOVERY_MAX_RETRIES = NETWORK_RECOVERY_RETRY_DELAYS_MS.length;
 const MAX_SPEECH_SEGMENT_RETRIES = 2;
 const PREFETCH_CHAPTER_SESSION_PREFIX = 'daotam_prefetch_ch_v1_';
+const AUDIO_FOLLOW_TEXT_STORAGE_KEY = 'daotam_audio_follow_text';
+const SRT_FETCH_TIMEOUT_MS = 3000;
+
+export interface SrtCue {
+  start: number;
+  end: number;
+  text: string;
+}
+
+// Cache kết quả tải file .srt trong RAM (bao gồm cả null khi 404/CORS/lỗi mạng) để mỗi URL MP3 chỉ fetch tối đa 1 lần duy nhất
+const srtCueCache = new Map<string, SrtCue[] | null>();
+
+function deriveSrtUrlFromMp3Url(rawMp3Url: string): string | null {
+  const trimmed = (rawMp3Url || '').trim();
+  if (!trimmed || trimmed.startsWith('blob:') || trimmed.startsWith('data:')) {
+    return null;
+  }
+  try {
+    const baseOrigin =
+      typeof window !== 'undefined' && window.location?.origin
+        ? window.location.origin
+        : 'https://daotam.vn';
+    let parsed = new URL(trimmed, baseOrigin);
+    if (parsed.pathname === '/api/mp3-proxy') {
+      const inner = (parsed.searchParams.get('url') || '').trim();
+      if (!inner) return null;
+      parsed = new URL(inner, baseOrigin);
+    }
+    parsed.search = '';
+    parsed.hash = '';
+    if (!/\.mp3$/i.test(parsed.pathname)) {
+      return null;
+    }
+    parsed.pathname = parsed.pathname.replace(/\.mp3$/i, '.srt');
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+function parseSrtTimestampToSeconds(
+  hoursStr: string | undefined,
+  minutesStr: string,
+  secondsStr: string,
+  msStr: string
+): number {
+  const hours = hoursStr ? parseInt(hoursStr, 10) : 0;
+  const minutes = parseInt(minutesStr, 10);
+  const seconds = parseInt(secondsStr, 10);
+  const millis = parseInt(msStr.padEnd(3, '0').slice(0, 3), 10);
+  if (
+    !Number.isFinite(hours) ||
+    !Number.isFinite(minutes) ||
+    !Number.isFinite(seconds) ||
+    !Number.isFinite(millis)
+  ) {
+    return NaN;
+  }
+  return hours * 3600 + minutes * 60 + seconds + millis / 1000;
+}
+
+function parseSrtContent(raw: string): SrtCue[] {
+  if (!raw || !raw.includes('-->')) return [];
+  const normalized = raw
+    .replace(/^\uFEFF/, '')
+    .replace(/\r\n/g, '\n')
+    .replace(/\r/g, '\n')
+    .trim();
+  if (!normalized) return [];
+
+  const blocks = normalized.split(/\n{2,}/);
+  const timecodeRegex =
+    /(?:(\d{1,2}):)?(\d{1,2}):(\d{2})[,.](\d{1,3})\s*-->\s*(?:(\d{1,2}):)?(\d{1,2}):(\d{2})[,.](\d{1,3})/;
+  const cues: SrtCue[] = [];
+
+  for (const block of blocks) {
+    const lines = block
+      .split('\n')
+      .map((line) => line.trim())
+      .filter(Boolean);
+    if (lines.length < 2) continue;
+
+    let timeLineIdx = -1;
+    let match: RegExpMatchArray | null = null;
+    for (let i = 0; i < Math.min(lines.length, 3); i++) {
+      const m = lines[i].match(timecodeRegex);
+      if (m) {
+        timeLineIdx = i;
+        match = m;
+        break;
+      }
+    }
+    if (!match || timeLineIdx < 0) continue;
+
+    const start = parseSrtTimestampToSeconds(match[1], match[2], match[3], match[4]);
+    const end = parseSrtTimestampToSeconds(match[5], match[6], match[7], match[8]);
+    if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) continue;
+
+    const text = lines
+      .slice(timeLineIdx + 1)
+      .join(' ')
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!text) continue;
+
+    cues.push({ start, end, text });
+  }
+
+  cues.sort((a, b) => a.start - b.start);
+  return cues;
+}
 
 interface PrefetchedNextChapter {
   novelId: string;
@@ -358,6 +470,9 @@ export interface AudioContextType {
   activeChapter: Chapter | null;
   isAudioMode: boolean;
   isDirectMp3: boolean;
+  activeMp3Url: string | null;
+  srtCues: SrtCue[] | null;
+  followTextEnabled: boolean;
   mp3CurrentTime: number;
   mp3Duration: number;
   isPlaying: boolean;
@@ -402,6 +517,7 @@ export interface AudioContextType {
   setVoiceId: (voice: string) => void;
   setPlaybackRate: (rate: number) => void;
   setAutoNext: (auto: boolean) => void;
+  setFollowTextEnabled: (enabled: boolean) => void;
   setSleepTimer: (mode: SleepTimerMode) => void;
   setIsBarVisible: (visible: boolean) => void;
   setIsMinimized: (minimized: boolean) => void;
@@ -431,6 +547,12 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const [currentChunkIndex, setCurrentChunkIndex] = useState<number>(-1);
   const [isAudioMode, setIsAudioMode] = useState<boolean>(false);
   const [isDirectMp3, setIsDirectMp3] = useState<boolean>(false);
+  const [activeMp3Url, setActiveMp3Url] = useState<string | null>(null);
+  const [srtCues, setSrtCues] = useState<SrtCue[] | null>(null);
+  const [followTextEnabled, setFollowTextEnabledState] = useState<boolean>(() => {
+    const saved = safeGetItem(AUDIO_FOLLOW_TEXT_STORAGE_KEY);
+    return saved !== 'false';
+  });
   const [mp3CurrentTime, setMp3CurrentTime] = useState<number>(0);
   const [mp3Duration, setMp3Duration] = useState<number>(0);
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
@@ -445,6 +567,80 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const [networkStatusMessage, setNetworkStatusMessage] = useState<string | null>(null);
   const [isBarVisible, setIsBarVisibleState] = useState<boolean>(false);
   const [isMinimized, setIsMinimized] = useState<boolean>(false);
+
+  const setFollowTextEnabled = useCallback((enabled: boolean) => {
+    setFollowTextEnabledState(enabled);
+    safeSetItem(AUDIO_FOLLOW_TEXT_STORAGE_KEY, enabled ? 'true' : 'false');
+  }, []);
+
+  // Tự động kiểm tra file phụ đề .srt cùng tên với link MP3 (ĐÚNG 1 LẦN / URL MP3, timeout 3s, lưu cache RAM kể cả khi 404/CORS)
+  useEffect(() => {
+    if (!activeMp3Url) {
+      setSrtCues((prev) => (prev === null ? prev : null));
+      return;
+    }
+
+    const srtUrl = deriveSrtUrlFromMp3Url(activeMp3Url);
+    if (!srtUrl) {
+      setSrtCues((prev) => (prev === null ? prev : null));
+      return;
+    }
+
+    if (srtCueCache.has(srtUrl)) {
+      const cached = srtCueCache.get(srtUrl) ?? null;
+      setSrtCues((prev) => (prev === cached ? prev : cached));
+      return;
+    }
+
+    let isCancelled = false;
+    let didTimeout = false;
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => {
+      didTimeout = true;
+      try {
+        controller.abort();
+      } catch {}
+    }, SRT_FETCH_TIMEOUT_MS);
+
+    setSrtCues((prev) => (prev === null ? prev : null));
+
+    fetch(srtUrl, { method: 'GET', signal: controller.signal })
+      .then(async (res) => {
+        if (!res.ok) {
+          srtCueCache.set(srtUrl, null);
+          if (!isCancelled) {
+            setSrtCues(null);
+          }
+          return;
+        }
+        const rawText = await res.text();
+        const parsed = parseSrtContent(rawText);
+        const result = parsed.length > 0 ? parsed : null;
+        srtCueCache.set(srtUrl, result);
+        if (!isCancelled) {
+          setSrtCues(result);
+        }
+      })
+      .catch(() => {
+        if (!isCancelled || didTimeout) {
+          srtCueCache.set(srtUrl, null);
+        }
+        if (!isCancelled) {
+          setSrtCues(null);
+        }
+      })
+      .finally(() => {
+        clearTimeout(timeoutId);
+      });
+
+    return () => {
+      isCancelled = true;
+      clearTimeout(timeoutId);
+      try {
+        controller.abort();
+      } catch {}
+    };
+  }, [activeMp3Url]);
 
   const setIsBarVisible = useCallback((visible: boolean) => {
     setIsBarVisibleState(visible);
@@ -1498,6 +1694,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             } else if (isDirectMp3Ref.current) {
               isDirectMp3Ref.current = false;
               setIsDirectMp3(false);
+              setActiveMp3Url(null);
             }
           }
         }
@@ -2150,6 +2347,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     setIsAudioMode(false);
     isDirectMp3Ref.current = false;
     setIsDirectMp3(false);
+    setActiveMp3Url(null);
     setMp3CurrentTime(0);
     setMp3Duration(0);
     isPlaybackActiveRef.current = false;
@@ -2879,6 +3077,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         activeAudioSrcRef.current = null;
         isDirectMp3Ref.current = false;
         setIsDirectMp3(false);
+        setActiveMp3Url(null);
         setMp3CurrentTime(0);
         setMp3Duration(0);
 
@@ -3663,6 +3862,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         }
         activeAudioChapterIdRef.current = chapter.id;
         activeAudioSrcRef.current = cleanMp3Url;
+        setActiveMp3Url((prev) => (prev === cleanMp3Url ? prev : cleanMp3Url));
         audio.onerror = () => {
           if (!isMp3SessionValid()) return;
           if (!(audio.currentSrc || audio.src)) return;
@@ -3677,6 +3877,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       } else {
         activeAudioChapterIdRef.current = chapter.id;
         activeAudioSrcRef.current = cleanMp3Url;
+        setActiveMp3Url((prev) => (prev === cleanMp3Url ? prev : cleanMp3Url));
         audio.onerror = () => {
           if (!isMp3SessionValid()) return;
           if (!(audio.currentSrc || audio.src)) return;
@@ -4746,6 +4947,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         activeAudioSrcRef.current = null;
         isDirectMp3Ref.current = false;
         setIsDirectMp3(false);
+        setActiveMp3Url(null);
         setMp3CurrentTime(0);
         setMp3Duration(0);
 
@@ -5269,6 +5471,9 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         activeChapter: isMounted ? activeChapter : null,
         isAudioMode,
         isDirectMp3,
+        activeMp3Url,
+        srtCues,
+        followTextEnabled,
         mp3CurrentTime,
         mp3Duration,
         isPlaying,
@@ -5306,6 +5511,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         setVoiceId,
         setPlaybackRate,
         setAutoNext,
+        setFollowTextEnabled,
         setSleepTimer,
         setIsBarVisible,
         setIsMinimized,

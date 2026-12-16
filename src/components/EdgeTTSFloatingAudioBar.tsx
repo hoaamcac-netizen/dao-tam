@@ -21,6 +21,7 @@ import {
   Check,
   WifiOff,
   Smartphone,
+  ScrollText,
 } from 'lucide-react';
 
 function formatAudioTime(seconds: number): string {
@@ -79,6 +80,7 @@ export const EdgeTTSFloatingAudioBar: React.FC<EdgeTTSFloatingAudioBarProps> = (
     playbackRate,
     progress,
     autoNext,
+    followTextEnabled,
     sleepTimerMode,
     sleepTimerRemainingSec,
     isBarVisible,
@@ -94,6 +96,7 @@ export const EdgeTTSFloatingAudioBar: React.FC<EdgeTTSFloatingAudioBarProps> = (
     setVoiceId,
     setPlaybackRate,
     setAutoNext,
+    setFollowTextEnabled,
     setSleepTimer,
     setIsMinimized,
     clearAudioError,
@@ -580,6 +583,38 @@ export const EdgeTTSFloatingAudioBar: React.FC<EdgeTTSFloatingAudioBarProps> = (
                   <Repeat className="w-4 h-4" />
                 </button>
               </div>
+            </div>
+
+            {/* Thanh nhỏ gọn: Nút bật/tắt Chữ chạy theo giọng đọc */}
+            <div className="flex items-center justify-between gap-2 pt-1 border-t border-pink-100/60 dark:border-slate-800/80">
+              <button
+                type="button"
+                role="switch"
+                aria-checked={followTextEnabled}
+                onClick={() => setFollowTextEnabled(!followTextEnabled)}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-semibold transition-colors cursor-pointer border ${
+                  followTextEnabled
+                    ? 'bg-pink-50 dark:bg-pink-950/70 text-pink-700 dark:text-pink-300 border-pink-200 dark:border-pink-800/70'
+                    : 'bg-slate-100 dark:bg-slate-800/80 text-slate-600 dark:text-slate-300 border-slate-200/80 dark:border-slate-700/70 hover:text-slate-800 dark:hover:text-slate-100'
+                }`}
+                title={
+                  followTextEnabled
+                    ? 'Chữ chạy theo giọng: ĐANG BẬT (nhấn để tắt)'
+                    : 'Chữ chạy theo giọng: ĐÃ TẮT (nhấn để bật)'
+                }
+              >
+                <ScrollText className="w-3.5 h-3.5 shrink-0" />
+                <span>Chữ chạy theo giọng</span>
+                <span
+                  className={`ml-0.5 text-[10px] font-bold uppercase ${
+                    followTextEnabled
+                      ? 'text-pink-600 dark:text-pink-300'
+                      : 'text-slate-400 dark:text-slate-500'
+                  }`}
+                >
+                  {followTextEnabled ? 'BẬT' : 'TẮT'}
+                </span>
+              </button>
             </div>
           </div>
         </div>

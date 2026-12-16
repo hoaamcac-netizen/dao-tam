@@ -14,7 +14,7 @@ import {
   formatScheduleShort,
   isDeviceFallbackVoice,
 } from '../utils/rulesAndVoices';
-import { useAudio } from '../contexts/AudioContext';
+import { useAudio, SrtCue } from '../contexts/AudioContext';
 import {
   fetchFullChapterContent,
   fetchSingleChapterMetadata,
@@ -95,6 +95,180 @@ const isDialogueParagraph = (value: string): boolean => {
   const trimmed = normalizeParagraphLeadingWhitespace(value);
   return /^["“\-—]/.test(trimmed);
 };
+
+interface ParagraphSyncMetric {
+  paraIdx: number;
+  normText: string;
+  words: string[];
+  wordSet: Set<string>;
+  startRatio: number;
+  endRatio: number;
+  chunks: { id: number; normText: string; words: string[]; wordSet: Set<string> }[];
+}
+
+interface ActiveMp3SyncTarget {
+  paraIdx: number;
+  chunkId: number;
+}
+
+const EMPTY_MP3_SYNC: ActiveMp3SyncTarget = { paraIdx: -1, chunkId: -1 };
+const MANUAL_SCROLL_PAUSE_MS = 5000;
+
+function normalizeForSyncMatch(text: string): string {
+  return (text || '')
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function scoreCueAgainstSegment(
+  cueNorm: string,
+  cueWords: string[],
+  segNorm: string,
+  segWordSet: Set<string>
+): number {
+  if (!cueNorm || !segNorm) return 0;
+  if (cueNorm.length >= 6 && segNorm.includes(cueNorm)) return 1.0;
+  if (segNorm.length >= 8 && cueNorm.includes(segNorm)) return 0.96;
+  if (cueWords.length === 0) return 0;
+  let matched = 0;
+  for (let i = 0; i < cueWords.length; i++) {
+    if (segWordSet.has(cueWords[i])) matched += 1;
+  }
+  return matched / cueWords.length;
+}
+
+function findActiveSrtCueIndex(cues: SrtCue[], currentTime: number): number {
+  const n = cues.length;
+  if (n === 0 || !Number.isFinite(currentTime) || currentTime < 0) return -1;
+
+  // Binary search cho cue cuối cùng có start <= currentTime
+  let lo = 0;
+  let hi = n - 1;
+  let candidate = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (cues[mid].start <= currentTime) {
+      candidate = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+
+  if (candidate >= 0) {
+    const cue = cues[candidate];
+    if (currentTime <= cue.end + 4.0) {
+      return candidate;
+    }
+    return candidate;
+  }
+
+  // Trước cue đầu tiên một chút
+  if (currentTime > 0.1 && cues[0].start - currentTime <= 2.0) {
+    return 0;
+  }
+  return -1;
+}
+
+function findActiveSyncTargetWithSrt(
+  cues: SrtCue[],
+  currentTime: number,
+  metrics: ParagraphSyncMetric[]
+): ActiveMp3SyncTarget {
+  const totalParas = metrics.length;
+  if (totalParas === 0 || cues.length === 0) return EMPTY_MP3_SYNC;
+
+  const cueIdx = findActiveSrtCueIndex(cues, currentTime);
+  if (cueIdx < 0) return EMPTY_MP3_SYNC;
+
+  const cue = cues[cueIdx];
+  const cueNorm = normalizeForSyncMatch(cue.text);
+  const cueWords = cueNorm ? cueNorm.split(' ').filter((w) => w.length > 0) : [];
+
+  const expectedParaIdx = Math.min(
+    totalParas - 1,
+    Math.max(0, Math.floor((cueIdx / Math.max(1, cues.length)) * totalParas))
+  );
+
+  if (!cueNorm) {
+    return { paraIdx: expectedParaIdx, chunkId: -1 };
+  }
+
+  // Tìm trong cửa sổ gần vị trí tương ứng trước để tránh nhầm các câu thoại ngắn lặp lại
+  const windowRadius = Math.max(12, Math.ceil(totalParas * 0.18));
+  const winStart = Math.max(0, expectedParaIdx - windowRadius);
+  const winEnd = Math.min(totalParas - 1, expectedParaIdx + windowRadius);
+
+  let bestParaIdx = -1;
+  let bestScore = 0;
+
+  const evaluateRange = (startIdx: number, endIdx: number, distanceWeight: number) => {
+    for (let i = startIdx; i <= endIdx; i++) {
+      const m = metrics[i];
+      const baseScore = scoreCueAgainstSegment(cueNorm, cueWords, m.normText, m.wordSet);
+      if (baseScore <= 0) continue;
+      const distPenalty = Math.abs(i - expectedParaIdx) * distanceWeight;
+      const finalScore = baseScore - distPenalty;
+      if (finalScore > bestScore) {
+        bestScore = finalScore;
+        bestParaIdx = i;
+      }
+    }
+  };
+
+  evaluateRange(winStart, winEnd, 0.004);
+  if (bestScore < 0.45 && (winStart > 0 || winEnd < totalParas - 1)) {
+    evaluateRange(0, totalParas - 1, 0.002);
+  }
+
+  const matchedParaIdx = bestParaIdx >= 0 && bestScore >= 0.42 ? bestParaIdx : expectedParaIdx;
+  const matchedMetric = metrics[matchedParaIdx];
+  let matchedChunkId = -1;
+
+  if (matchedMetric && matchedMetric.chunks.length > 1) {
+    let bestChunkScore = 0;
+    for (const ch of matchedMetric.chunks) {
+      const s = scoreCueAgainstSegment(cueNorm, cueWords, ch.normText, ch.wordSet);
+      if (s > bestChunkScore) {
+        bestChunkScore = s;
+        matchedChunkId = ch.id;
+      }
+    }
+    if (bestChunkScore < 0.45) {
+      matchedChunkId = -1;
+    }
+  }
+
+  return { paraIdx: matchedParaIdx, chunkId: matchedChunkId };
+}
+
+function findActiveSyncTargetByRatio(
+  currentTime: number,
+  duration: number,
+  metrics: ParagraphSyncMetric[]
+): ActiveMp3SyncTarget {
+  const n = metrics.length;
+  if (n === 0 || !Number.isFinite(duration) || duration <= 0 || !Number.isFinite(currentTime)) {
+    return EMPTY_MP3_SYNC;
+  }
+  const ratio = Math.min(0.999999, Math.max(0, currentTime / duration));
+  let lo = 0;
+  let hi = n - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const m = metrics[mid];
+    if (ratio < m.startRatio) {
+      hi = mid - 1;
+    } else if (ratio > m.endRatio) {
+      lo = mid + 1;
+    } else {
+      return { paraIdx: mid, chunkId: -1 };
+    }
+  }
+  return { paraIdx: Math.min(n - 1, Math.max(0, lo)), chunkId: -1 };
+}
 
 interface ChapterReaderProps {
   novel: Novel;
@@ -923,15 +1097,91 @@ export const ChapterReader: React.FC<ChapterReaderProps> = ({
     audioContext.setPlaybackRate(r);
   }, [audioContext]);
 
-  // Cuộn mượt mà đưa câu đang đọc vào giữa màn hình (Karaoke auto-scroll)
+  const paragraphRefs = useRef<(HTMLParagraphElement | null)[]>([]);
+  const manualScrollPauseUntilRef = useRef<number>(0);
+  const isProgrammaticScrollRef = useRef<boolean>(false);
+  const programmaticScrollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const chapterEnteredAtRef = useRef<number>(Date.now());
+  const [activeMp3Sync, setActiveMp3Sync] = useState<ActiveMp3SyncTarget>(EMPTY_MP3_SYNC);
+
+  // Ghi nhận thời điểm mở chương để không nhầm cú cuộn lên đầu trang khi chuyển chương là cuộn tay
   useEffect(() => {
-    if (isCurrentChapterAudio && currentChunkIndex >= 0 && sentenceRefs.current[currentChunkIndex]) {
-      sentenceRefs.current[currentChunkIndex]?.scrollIntoView({
-        behavior: 'smooth',
-        block: 'center',
-      });
+    chapterEnteredAtRef.current = Date.now();
+    manualScrollPauseUntilRef.current = 0;
+    paragraphRefs.current = [];
+    setActiveMp3Sync((prev) =>
+      prev.paraIdx === -1 && prev.chunkId === -1 ? prev : EMPTY_MP3_SYNC
+    );
+  }, [novel?.id, chapter?.id]);
+
+  // Nếu độc giả tự cuộn tay (wheel / touchmove / phím cuộn / kéo thanh cuộn), tạm dừng auto-scroll 5 giây
+  useEffect(() => {
+    const pauseAutoScroll = () => {
+      manualScrollPauseUntilRef.current = Date.now() + MANUAL_SCROLL_PAUSE_MS;
+    };
+    const handleManualKey = (e: KeyboardEvent) => {
+      if (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(e.key)) {
+        pauseAutoScroll();
+      }
+    };
+    const handleScrollPauseCheck = () => {
+      if (isProgrammaticScrollRef.current) return;
+      if (Date.now() - chapterEnteredAtRef.current < 1000) return;
+      pauseAutoScroll();
+    };
+
+    window.addEventListener('wheel', pauseAutoScroll, { passive: true });
+    window.addEventListener('touchmove', pauseAutoScroll, { passive: true });
+    window.addEventListener('keydown', handleManualKey, { passive: true });
+    window.addEventListener('scroll', handleScrollPauseCheck, { passive: true });
+
+    return () => {
+      window.removeEventListener('wheel', pauseAutoScroll);
+      window.removeEventListener('touchmove', pauseAutoScroll);
+      window.removeEventListener('keydown', handleManualKey);
+      window.removeEventListener('scroll', handleScrollPauseCheck);
+      if (programmaticScrollTimerRef.current) {
+        clearTimeout(programmaticScrollTimerRef.current);
+      }
+    };
+  }, []);
+
+  const triggerSmoothScrollToElement = useCallback((el: HTMLElement | null) => {
+    if (!el) return;
+    if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+    if (Date.now() < manualScrollPauseUntilRef.current) return;
+
+    isProgrammaticScrollRef.current = true;
+    if (programmaticScrollTimerRef.current) {
+      clearTimeout(programmaticScrollTimerRef.current);
     }
-  }, [isCurrentChapterAudio, currentChunkIndex]);
+    el.scrollIntoView({
+      behavior: 'smooth',
+      block: 'center',
+    });
+    programmaticScrollTimerRef.current = setTimeout(() => {
+      isProgrammaticScrollRef.current = false;
+    }, 800);
+  }, []);
+
+  // Cuộn mượt mà đưa câu đang đọc vào giữa màn hình (Karaoke auto-scroll cho Giọng Máy)
+  useEffect(() => {
+    if (
+      isCurrentChapterAudio &&
+      !audioContext.isDirectMp3 &&
+      audioContext.followTextEnabled &&
+      currentChunkIndex >= 0 &&
+      sentenceRefs.current[currentChunkIndex]
+    ) {
+      triggerSmoothScrollToElement(sentenceRefs.current[currentChunkIndex]);
+    }
+  }, [
+    isCurrentChapterAudio,
+    audioContext.isDirectMp3,
+    audioContext.followTextEnabled,
+    currentChunkIndex,
+    triggerSmoothScrollToElement,
+  ]);
 
   // Single Source of Truth: Chuyển chương từ thanh Audio hoặc màn hình khóa được đồng bộ 1 chiều qua sự kiện 'daotam:audio-chapter-changed' tại App.tsx,
   // tuyệt đối không gọi onSelectChapter ngược trong useEffect tại đây để tránh vòng lặp giật màn hình / nhảy ngược về chương cũ.
@@ -965,6 +1215,129 @@ export const ChapterReader: React.FC<ChapterReaderProps> = ({
         ),
       }));
   }, [chunks, chapterFullContent]);
+
+  // Tính sẵn tỷ lệ ký tự tích lũy & dữ liệu khớp chữ thuần (chỉ tính 1 lần mỗi chương, 0 Firestore)
+  const paragraphSyncMetrics = useMemo<ParagraphSyncMetric[]>(() => {
+    const list = groupedParagraphs || [];
+    if (list.length === 0) return [];
+
+    const normTitle = normalizeForSyncMatch(chapter?.title || '');
+    const firstParaNorm = normalizeForSyncMatch(list[0]?.rawText || '');
+    const firstStartsWithTitle =
+      normTitle.length > 4 &&
+      firstParaNorm.startsWith(normTitle.slice(0, Math.min(18, normTitle.length)));
+    const titleWeight = !firstStartsWithTitle && normTitle.length > 0 ? Math.min(72, normTitle.length + 12) : 0;
+
+    const rawEntries = list.map((para, idx) => {
+      const normText = normalizeForSyncMatch(para.rawText);
+      const words = normText ? normText.split(' ').filter(Boolean) : [];
+      const wordSet = new Set(words);
+      // Trọng số ký tự + khoảng nghỉ tự nhiên cuối đoạn (~14 ký tự)
+      const weight = Math.max(1, normText.length) + 14;
+      const chunkEntries = (para.chunks || []).map((c) => {
+        const cNorm = normalizeForSyncMatch(c.rawText || c.text);
+        const cWords = cNorm ? cNorm.split(' ').filter(Boolean) : [];
+        return {
+          id: c.id,
+          normText: cNorm,
+          words: cWords,
+          wordSet: new Set(cWords),
+        };
+      });
+      return { paraIdx: idx, normText, words, wordSet, weight, chunks: chunkEntries };
+    });
+
+    const totalWeight =
+      titleWeight + rawEntries.reduce((acc, item) => acc + item.weight, 0);
+    const safeTotal = Math.max(1, totalWeight);
+
+    let cursor = titleWeight;
+    return rawEntries.map((item, idx) => {
+      const startRatio = idx === 0 ? 0 : cursor / safeTotal;
+      cursor += item.weight;
+      const endRatio = idx === rawEntries.length - 1 ? 1 : cursor / safeTotal;
+      return {
+        paraIdx: item.paraIdx,
+        normText: item.normText,
+        words: item.words,
+        wordSet: item.wordSet,
+        startRatio,
+        endRatio,
+        chunks: item.chunks,
+      };
+    });
+  }, [groupedParagraphs, chapter?.title]);
+
+  // Đồng bộ đoạn/câu đang đọc theo MP3 (Chế độ 1: .srt nếu có | Chế độ 2: tỷ lệ ký tự tích lũy)
+  // Chỉ gọi setState khi chỉ số đoạn/câu THỰC SỰ thay đổi so với trước đó
+  useEffect(() => {
+    const isMp3FollowActive =
+      isCurrentChapterAudio &&
+      audioContext.isDirectMp3 &&
+      audioContext.followTextEnabled &&
+      paragraphSyncMetrics.length > 0 &&
+      (audioContext.isPlaying || audioContext.mp3CurrentTime > 0);
+
+    if (!isMp3FollowActive) {
+      setActiveMp3Sync((prev) =>
+        prev.paraIdx === -1 && prev.chunkId === -1 ? prev : EMPTY_MP3_SYNC
+      );
+      return;
+    }
+
+    const nextTarget: ActiveMp3SyncTarget =
+      audioContext.srtCues && audioContext.srtCues.length > 0
+        ? findActiveSyncTargetWithSrt(
+            audioContext.srtCues,
+            audioContext.mp3CurrentTime,
+            paragraphSyncMetrics
+          )
+        : findActiveSyncTargetByRatio(
+            audioContext.mp3CurrentTime,
+            audioContext.mp3Duration,
+            paragraphSyncMetrics
+          );
+
+    setActiveMp3Sync((prev) =>
+      prev.paraIdx === nextTarget.paraIdx && prev.chunkId === nextTarget.chunkId
+        ? prev
+        : nextTarget
+    );
+  }, [
+    isCurrentChapterAudio,
+    audioContext.isDirectMp3,
+    audioContext.followTextEnabled,
+    audioContext.isPlaying,
+    audioContext.mp3CurrentTime,
+    audioContext.mp3Duration,
+    audioContext.srtCues,
+    paragraphSyncMetrics,
+  ]);
+
+  // Cuộn mượt đến đoạn/câu đang đọc khi chỉ số MP3 đổi (chỉ chạy khi tab đang hiển thị và không trong 5s độc giả cuộn tay)
+  useEffect(() => {
+    if (
+      !isCurrentChapterAudio ||
+      !audioContext.isDirectMp3 ||
+      !audioContext.followTextEnabled ||
+      !audioContext.isPlaying ||
+      activeMp3Sync.paraIdx < 0
+    ) {
+      return;
+    }
+    const targetEl =
+      (activeMp3Sync.chunkId >= 0 ? sentenceRefs.current[activeMp3Sync.chunkId] : null) ||
+      paragraphRefs.current[activeMp3Sync.paraIdx];
+    triggerSmoothScrollToElement(targetEl);
+  }, [
+    activeMp3Sync.paraIdx,
+    activeMp3Sync.chunkId,
+    isCurrentChapterAudio,
+    audioContext.isDirectMp3,
+    audioContext.followTextEnabled,
+    audioContext.isPlaying,
+    triggerSmoothScrollToElement,
+  ]);
 
   // Đồng bộ khi audio đang phát
   useEffect(() => {
@@ -1286,6 +1659,25 @@ export const ChapterReader: React.FC<ChapterReaderProps> = ({
       : resolvedReaderTheme === 'sepia'
       ? { bg: '#F5ECD7', text: '#1F1F1F', meta: '#5c4b37', border: '#e2d4b7' }
       : { bg: '#121212', text: '#EAEAEA', meta: '#a1a1aa', border: '#27272a' };
+
+  const mp3HighlightPalette =
+    resolvedReaderTheme === 'light'
+      ? {
+          paraBg: 'rgba(244, 114, 182, 0.12)',
+          paraBorder: '#ec4899',
+          sentenceBg: 'rgba(244, 114, 182, 0.22)',
+        }
+      : resolvedReaderTheme === 'sepia'
+      ? {
+          paraBg: 'rgba(217, 119, 6, 0.14)',
+          paraBorder: '#d97706',
+          sentenceBg: 'rgba(217, 119, 6, 0.24)',
+        }
+      : {
+          paraBg: 'rgba(236, 72, 153, 0.16)',
+          paraBorder: '#f472b6',
+          sentenceBg: 'rgba(244, 114, 182, 0.26)',
+        };
 
   const activeTextAlign: 'left' | 'center' | 'right' =
     readerSettings.textAlign === 'center'
@@ -1876,18 +2268,36 @@ export const ChapterReader: React.FC<ChapterReaderProps> = ({
                 {(groupedParagraphs || []).map((para, idx) => {
                   const shouldIndentDialogue =
                     activeTextAlign === 'left' && isDialogueParagraph(para.rawText);
+                  const isActiveMp3Para =
+                    audioContext.isDirectMp3 &&
+                    audioContext.followTextEnabled &&
+                    activeMp3Sync.paraIdx === idx;
                   return (
                     <React.Fragment key={para.paraIndex}>
                       <p
+                        ref={(el) => {
+                          paragraphRefs.current[idx] = el;
+                        }}
                         style={{
                           textIndent: shouldIndentDialogue ? '1.5em' : '0',
                           color: readerPalette.text,
+                          ...(isActiveMp3Para
+                            ? {
+                                backgroundColor: mp3HighlightPalette.paraBg,
+                                borderLeft: `3px solid ${mp3HighlightPalette.paraBorder}`,
+                              }
+                            : {}),
                         }}
-                        className={`chapter-paragraph ${alignClass} leading-relaxed`}
+                        className={`chapter-paragraph ${alignClass} leading-relaxed transition-colors duration-300 ${
+                          isActiveMp3Para ? 'pl-3 pr-2 py-1.5 -mx-2 rounded-r-xl' : ''
+                        }`}
                       >
                         {(para?.chunks?.length || 0) > 0 ? (
                           (para?.chunks || []).map((chunk, cIdx) => {
-                            const isCurrentSentence = currentChunkIndex === chunk.id;
+                            const isCurrentSentence =
+                              !audioContext.isDirectMp3 && currentChunkIndex === chunk.id;
+                            const isActiveMp3Sentence =
+                              isActiveMp3Para && activeMp3Sync.chunkId === chunk.id;
                             const rawChunkText = chunk.rawText || chunk.text;
                             const normalizedChunkText =
                               cIdx === 0
@@ -1900,9 +2310,16 @@ export const ChapterReader: React.FC<ChapterReaderProps> = ({
                                   sentenceRefs.current[chunk.id] = el;
                                 }}
                                 onClick={() => seekToChunk(chunk.id)}
+                                style={
+                                  isActiveMp3Sentence
+                                    ? { backgroundColor: mp3HighlightPalette.sentenceBg }
+                                    : undefined
+                                }
                                 className={`chapter-sentence inline rounded-md px-0.5 py-0.5 transition-all duration-150 cursor-pointer ${
                                   isCurrentSentence
                                     ? 'tts-karaoke-active font-semibold shadow-xs'
+                                    : isActiveMp3Sentence
+                                    ? 'font-medium'
                                     : 'tts-karaoke-chunk hover:text-pink-600 dark:hover:text-pink-300'
                                 }`}
                                 title="Bấm để nghe từ đoạn này"
@@ -1955,14 +2372,29 @@ export const ChapterReader: React.FC<ChapterReaderProps> = ({
                   const normalizedPara = normalizeParagraphLeadingWhitespace(para);
                   const shouldIndentDialogue =
                     activeTextAlign === 'left' && isDialogueParagraph(normalizedPara);
+                  const isActiveMp3Para =
+                    audioContext.isDirectMp3 &&
+                    audioContext.followTextEnabled &&
+                    activeMp3Sync.paraIdx === idx;
                   return (
                     <React.Fragment key={idx}>
                       <p
+                        ref={(el) => {
+                          paragraphRefs.current[idx] = el;
+                        }}
                         style={{
                           textIndent: shouldIndentDialogue ? '1.5em' : '0',
                           color: readerPalette.text,
+                          ...(isActiveMp3Para
+                            ? {
+                                backgroundColor: mp3HighlightPalette.paraBg,
+                                borderLeft: `3px solid ${mp3HighlightPalette.paraBorder}`,
+                              }
+                            : {}),
                         }}
-                        className={`chapter-paragraph ${alignClass} leading-relaxed`}
+                        className={`chapter-paragraph ${alignClass} leading-relaxed transition-colors duration-300 ${
+                          isActiveMp3Para ? 'pl-3 pr-2 py-1.5 -mx-2 rounded-r-xl' : ''
+                        }`}
                       >
                         {normalizedPara}
                       </p>
