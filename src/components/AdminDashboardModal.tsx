@@ -1342,6 +1342,40 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
     return { vnd, xu };
   }, [isOpen, monthlyWithdrawalCache, currentVnMonthKey, safeWithdrawalRequests, vnStartOfDayMs]);
 
+  // Nguồn dữ liệu chính của Tab Duyệt Nạp: chế độ tìm toàn bộ Gmail HOẶC tháng đang chọn (đã cache)
+  const activeTopUpSourceList: TopUpRequest[] = useMemo(() => {
+    if (!isOpen) return [];
+    return globalGmailSearchEmail
+      ? globalGmailResults
+      : monthlyTopUpCache[selectedTopUpMonth] ??
+          safeTopUpRequests.filter(
+            (r) => getVietnamYearMonthKey(toTimestampMs(r.createdAt)) === selectedTopUpMonth
+          );
+  }, [
+    isOpen,
+    globalGmailSearchEmail,
+    globalGmailResults,
+    monthlyTopUpCache,
+    selectedTopUpMonth,
+    safeTopUpRequests,
+  ]);
+
+  // Hợp nhất ĐẦY ĐỦ các đơn Chờ duyệt (pending) để Admin không bao giờ bỏ sót đơn mới do phân trang 20 mục
+  const fullPendingTopUpList: TopUpRequest[] = useMemo(() => {
+    if (!isOpen) return [];
+    const map = new Map<string, TopUpRequest>();
+    [...(pendingTopUpRequestsList || []), ...safeTopUpRequests, ...(activeTopUpSourceList || [])].forEach(
+      (req) => {
+        if (req?.id && req.status === 'pending') {
+          map.set(req.id, req);
+        }
+      }
+    );
+    return Array.from(map.values()).sort(
+      (a, b) => toTimestampMs(b.createdAt) - toTimestampMs(a.createdAt)
+    );
+  }, [isOpen, pendingTopUpRequestsList, safeTopUpRequests, activeTopUpSourceList]);
+
   if (!isOpen) return null;
 
   const safeNovels = Array.isArray(novels) ? novels : [];
@@ -1400,27 +1434,6 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
     const min = String(vnDate.getUTCMinutes()).padStart(2, '0');
     return `${dd}/${mm}/${yyyy} ${hh}:${min}`;
   };
-
-  // Nguồn dữ liệu chính của Tab Duyệt Nạp: chế độ tìm toàn bộ Gmail HOẶC tháng đang chọn (đã cache)
-  const activeTopUpSourceList: TopUpRequest[] = globalGmailSearchEmail
-    ? globalGmailResults
-    : monthlyTopUpCache[selectedTopUpMonth] ??
-      safeTopUpRequests.filter((r) => getVietnamYearMonthKey(toTimestampMs(r.createdAt)) === selectedTopUpMonth);
-
-  // Hợp nhất ĐẦY ĐỦ các đơn Chờ duyệt (pending) để Admin không bao giờ bỏ sót đơn mới do phân trang 20 mục
-  const fullPendingTopUpList: TopUpRequest[] = useMemo(() => {
-    const map = new Map<string, TopUpRequest>();
-    [...(pendingTopUpRequestsList || []), ...safeTopUpRequests, ...(activeTopUpSourceList || [])].forEach(
-      (req) => {
-        if (req?.id && req.status === 'pending') {
-          map.set(req.id, req);
-        }
-      }
-    );
-    return Array.from(map.values()).sort(
-      (a, b) => toTimestampMs(b.createdAt) - toTimestampMs(a.createdAt)
-    );
-  }, [pendingTopUpRequestsList, safeTopUpRequests, activeTopUpSourceList]);
 
   const scopedPendingRequests = fullPendingTopUpList.filter((req) => {
     if (selectedTopUpDate) {
