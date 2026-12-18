@@ -12,7 +12,8 @@ import {
   deleteNovelCommentFromFirestore,
   approveTopUpTransactionInFirestore,
   rejectTopUpTransactionInFirestore,
-  fetchTopUpRequestsByMonthFromFirestore,
+  fetchPendingTopUpRequestsForAdmin,
+  fetchTopUpRequestsByMonthPageFromFirestore,
   fetchTopUpRequestsByGmailFromFirestore,
   fetchWithdrawalRequestsByMonthFromFirestore,
   fetchWithdrawalRequestsByGmailFromFirestore,
@@ -32,8 +33,10 @@ import {
   getVietnamYearMonthKey,
   getVietnamDateKey,
   updateNovelMetadataInFirestore,
+  runAdminAutoCleanupInFirestore,
   type FinanceStats
 } from '../firebase/services';
+import { safeGetItem, safeSetItem } from '../utils/safeStorage';
 import {
   YouTubeEpisodeDraft,
   novelToYouTubeEpisodeDrafts,
@@ -233,6 +236,135 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
       onTabChange(activeTab);
     }
   }, [isOpen, activeTab, onTabChange]);
+
+  const AUTO_CLEANUP_STORAGE_KEY = 'daotam_last_auto_cleanup';
+  const AUTO_CLEANUP_INTERVAL_MS = 24 * 60 * 60 * 1000;
+  const [isRunningCleanup, setIsRunningCleanup] = useState<boolean>(false);
+  const [cleanupNotice, setCleanupNotice] = useState<{
+    type: 'success' | 'warning_error';
+    text: string;
+  } | null>(null);
+  const isCleaningUpRef = useRef<boolean>(false);
+
+  const pruneExpiredRejectedTopUpsInCache = () => {
+    const cutoffMs = Date.now() - 24 * 60 * 60 * 1000;
+    const isNotExpiredRejected = (req: TopUpRequest) => {
+      if (req.status !== 'rejected') return true;
+      const ts = req.rejectedAt || req.processedAt || req.createdAt || 0;
+      return !(ts > 0 && ts < cutoffMs);
+    };
+    setMonthlyTopUpCache((prev) => {
+      let changed = false;
+      const next: Record<string, TopUpRequest[]> = {};
+      for (const [k, list] of Object.entries(prev)) {
+        const filtered = (list || []).filter(isNotExpiredRejected);
+        if (filtered.length !== (list || []).length) changed = true;
+        next[k] = filtered;
+      }
+      return changed ? next : prev;
+    });
+    setGlobalGmailResults((prev) => {
+      const filtered = (prev || []).filter(isNotExpiredRejected);
+      return filtered.length !== (prev || []).length ? filtered : prev;
+    });
+  };
+
+  // Tự động dọn đơn từ chối (>1 ngày), Live Chat (>7 ngày) & Thông báo (>30 ngày) tối đa 1 lần / 24h khi Admin mở bảng quản trị
+  useEffect(() => {
+    if (!isOpen || !checkIsAdmin(user?.email) || isCleaningUpRef.current) return;
+
+    const lastRunRaw = safeGetItem(AUTO_CLEANUP_STORAGE_KEY);
+    const lastRunMs = lastRunRaw ? Number(lastRunRaw) : 0;
+    if (
+      Number.isFinite(lastRunMs) &&
+      lastRunMs > 0 &&
+      Date.now() - lastRunMs < AUTO_CLEANUP_INTERVAL_MS
+    ) {
+      return;
+    }
+
+    // Lưu mốc thời gian NGAY TRƯỚC khi chạy để chống chạy đúp (StrictMode / mở lại nhanh)
+    safeSetItem(AUTO_CLEANUP_STORAGE_KEY, String(Date.now()));
+    isCleaningUpRef.current = true;
+
+    let isMounted = true;
+    runAdminAutoCleanupInFirestore()
+      .then((res) => {
+        if (!isMounted) return;
+        if (res.errorMessage) {
+          console.warn('[AdminDashboardModal] Tự động dọn dữ liệu dừng an toàn:', res.errorMessage);
+          return;
+        }
+        if (res.deletedRejectedTopups > 0) {
+          pruneExpiredRejectedTopUpsInCache();
+        }
+        if (
+          res.deletedRejectedTopups > 0 ||
+          res.deletedOldChats > 0 ||
+          res.deletedOldNotifications > 0
+        ) {
+          setCleanupNotice({
+            type: 'success',
+            text: `Đã tự động dọn dẹp: ${res.deletedRejectedTopups} đơn nạp từ chối (>1 ngày), ${res.deletedOldChats} phiên Live Chat (>7 ngày) và ${res.deletedOldNotifications} thông báo (>30 ngày).`,
+          });
+        }
+      })
+      .catch(() => {
+        // Bắt lỗi gọn, tuyệt đối không tự thử lại liên tục
+      })
+      .finally(() => {
+        isCleaningUpRef.current = false;
+      });
+
+    return () => {
+      isMounted = false;
+    };
+  }, [isOpen, user?.email]);
+
+  const handleManualCleanupClick = async () => {
+    if (!checkIsAdmin(user?.email) || isCleaningUpRef.current || isRunningCleanup) return;
+    safeSetItem(AUTO_CLEANUP_STORAGE_KEY, String(Date.now()));
+    isCleaningUpRef.current = true;
+    setIsRunningCleanup(true);
+    setCleanupNotice(null);
+
+    try {
+      const res = await runAdminAutoCleanupInFirestore();
+      if (res.errorMessage) {
+        setCleanupNotice({
+          type: 'warning_error',
+          text: res.errorMessage,
+        });
+        return;
+      }
+      if (res.deletedRejectedTopups > 0) {
+        pruneExpiredRejectedTopUpsInCache();
+      }
+      if (
+        res.deletedRejectedTopups === 0 &&
+        res.deletedOldChats === 0 &&
+        res.deletedOldNotifications === 0
+      ) {
+        setCleanupNotice({
+          type: 'success',
+          text: 'Dữ liệu đã gọn gàng: chưa có đơn từ chối (>1 ngày), Live Chat (>7 ngày) hoặc thông báo (>30 ngày) cần dọn.',
+        });
+      } else {
+        setCleanupNotice({
+          type: 'success',
+          text: `Đã dọn xong: ${res.deletedRejectedTopups} đơn nạp từ chối (>1 ngày), ${res.deletedOldChats} phiên Live Chat (>7 ngày) và ${res.deletedOldNotifications} thông báo (>30 ngày).`,
+        });
+      }
+    } catch (err: any) {
+      setCleanupNotice({
+        type: 'warning_error',
+        text: `Không thể dọn dữ liệu: ${err?.message || 'Lỗi kết nối Firestore'}`,
+      });
+    } finally {
+      isCleaningUpRef.current = false;
+      setIsRunningCleanup(false);
+    }
+  };
   const [mp3ManagingNovel, setMp3ManagingNovel] = useState<Novel | null>(null);
   const [mp3DownloadingNovel, setMp3DownloadingNovel] = useState<Novel | null>(null);
   const [txtDownloadingNovel, setTxtDownloadingNovel] = useState<Novel | null>(null);
@@ -260,6 +392,13 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
   const [gmailSearchInput, setGmailSearchInput] = useState<string>('');
   const [appliedGmailFilter, setAppliedGmailFilter] = useState<string>('');
   const [monthlyTopUpCache, setMonthlyTopUpCache] = useState<Record<string, TopUpRequest[]>>({});
+  const [monthlyTopUpCursors, setMonthlyTopUpCursors] = useState<
+    Record<string, QueryDocumentSnapshot<DocumentData> | null>
+  >({});
+  const [monthlyTopUpHasMore, setMonthlyTopUpHasMore] = useState<Record<string, boolean>>({});
+  const [isLoadingMoreTopUpMonth, setIsLoadingMoreTopUpMonth] = useState<boolean>(false);
+  const [pendingTopUpRequestsList, setPendingTopUpRequestsList] = useState<TopUpRequest[]>([]);
+  const pendingTopUpsLoadedRef = useRef<boolean>(false);
   const [loadingTopUpMonth, setLoadingTopUpMonth] = useState<string | null>(null);
   const [globalGmailSearchEmail, setGlobalGmailSearchEmail] = useState<string | null>(null);
   const [globalGmailResults, setGlobalGmailResults] = useState<TopUpRequest[]>([]);
@@ -282,16 +421,32 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
 
   const loadMonthTopUps = async (monthKey: string, forceRefresh = false) => {
     if (!monthKey) return;
-    if (!forceRefresh && monthlyTopUpCache[monthKey] !== undefined) {
+    if (!forceRefresh && monthlyTopUpCache[monthKey] !== undefined && pendingTopUpsLoadedRef.current) {
       return;
     }
     setLoadingTopUpMonth(monthKey);
     try {
-      const rows = await fetchTopUpRequestsByMonthFromFirestore(monthKey);
+      const needPendingFetch = forceRefresh || !pendingTopUpsLoadedRef.current;
+      const [pageRes, pendingRows] = await Promise.all([
+        fetchTopUpRequestsByMonthPageFromFirestore(monthKey, 20, null),
+        needPendingFetch ? fetchPendingTopUpRequestsForAdmin() : Promise.resolve(null),
+      ]);
       setMonthlyTopUpCache((prev) => ({
         ...prev,
-        [monthKey]: Array.isArray(rows) ? rows : [],
+        [monthKey]: Array.isArray(pageRes?.requests) ? pageRes.requests : [],
       }));
+      setMonthlyTopUpCursors((prev) => ({
+        ...prev,
+        [monthKey]: pageRes?.lastDoc || null,
+      }));
+      setMonthlyTopUpHasMore((prev) => ({
+        ...prev,
+        [monthKey]: Boolean(pageRes?.hasMore),
+      }));
+      if (pendingRows !== null) {
+        pendingTopUpsLoadedRef.current = true;
+        setPendingTopUpRequestsList(Array.isArray(pendingRows) ? pendingRows : []);
+      }
     } catch (err: any) {
       console.warn(`Lỗi tải danh sách nạp xu tháng ${monthKey}:`, err);
       setTopUpFeedback({
@@ -300,6 +455,47 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
       });
     } finally {
       setLoadingTopUpMonth((prev) => (prev === monthKey ? null : prev));
+    }
+  };
+
+  const handleLoadMoreTopUpMonth = async () => {
+    if (isLoadingMoreTopUpMonth || globalGmailSearchEmail || !selectedTopUpMonth) return;
+    const cursor = monthlyTopUpCursors[selectedTopUpMonth];
+    const hasMore = monthlyTopUpHasMore[selectedTopUpMonth];
+    if (!hasMore || !cursor) return;
+
+    setIsLoadingMoreTopUpMonth(true);
+    try {
+      const pageRes = await fetchTopUpRequestsByMonthPageFromFirestore(
+        selectedTopUpMonth,
+        20,
+        cursor
+      );
+      setMonthlyTopUpCache((prev) => {
+        const current = prev[selectedTopUpMonth] || [];
+        const existingIds = new Set(current.map((r) => r.id));
+        const nextItems = (pageRes?.requests || []).filter((r) => !existingIds.has(r.id));
+        return {
+          ...prev,
+          [selectedTopUpMonth]: [...current, ...nextItems],
+        };
+      });
+      setMonthlyTopUpCursors((prev) => ({
+        ...prev,
+        [selectedTopUpMonth]: pageRes?.lastDoc || null,
+      }));
+      setMonthlyTopUpHasMore((prev) => ({
+        ...prev,
+        [selectedTopUpMonth]: Boolean(pageRes?.hasMore),
+      }));
+    } catch (err: any) {
+      console.warn(`Lỗi tải thêm nạp xu tháng ${selectedTopUpMonth}:`, err);
+      setTopUpFeedback({
+        type: 'warning_error',
+        text: `Không thể tải thêm đơn nạp xu: ${err?.message || 'Lỗi kết nối hệ thống'}`,
+      });
+    } finally {
+      setIsLoadingMoreTopUpMonth(false);
     }
   };
 
@@ -325,8 +521,11 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
         });
     }
 
-    // Chỉ truy vấn Firebase đúng tháng đang chọn nếu tháng đó chưa có trong cache phiên
-    if (!globalGmailSearchEmail && monthlyTopUpCache[selectedTopUpMonth] === undefined) {
+    // Chỉ truy vấn Firebase đúng tháng đang chọn (20 đơn đầu tiên) + đầy đủ đơn pending nếu chưa tải
+    if (
+      !globalGmailSearchEmail &&
+      (monthlyTopUpCache[selectedTopUpMonth] === undefined || !pendingTopUpsLoadedRef.current)
+    ) {
       loadMonthTopUps(selectedTopUpMonth);
     }
 
@@ -408,11 +607,10 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
     };
   }, [isOpen, activeTab, selectedPayoutMonth, globalPayoutGmailEmail]);
 
-  // User Management State (Spark Quota Optimized with limit 25 & startAfter)
+  // User Management State (Spark Quota Optimized with limit 20 & startAfter + Xem thêm)
   const [usersList, setUsersList] = useState<UserProfile[]>([]);
   const [isLoadingUsers, setIsLoadingUsers] = useState<boolean>(false);
-  const [userCursors, setUserCursors] = useState<(QueryDocumentSnapshot<DocumentData> | null)[]>([null]);
-  const [currentPageIndex, setCurrentPageIndex] = useState<number>(0);
+  const [isLoadingMoreUsers, setIsLoadingMoreUsers] = useState<boolean>(false);
   const [hasMoreUsers, setHasMoreUsers] = useState<boolean>(false);
   const [nextCursor, setNextCursor] = useState<QueryDocumentSnapshot<DocumentData> | null>(null);
   const [processingBanUid, setProcessingBanUid] = useState<string | null>(null);
@@ -477,6 +675,7 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
     const clean = rawTerm.trim();
     if (!clean) return;
     setIsLoadingUsers(true);
+    setIsLoadingMoreUsers(false);
     setIsSearchingUsersServer(true);
     setUserFeedbackMsg(null);
     try {
@@ -484,7 +683,6 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
       setUsersList(Array.isArray(results) ? results : []);
       setNextCursor(null);
       setHasMoreUsers(false);
-      setCurrentPageIndex(0);
     } catch (err: any) {
       console.error('Lỗi tìm kiếm server-side user:', err);
       setUserFeedbackMsg({
@@ -498,17 +696,17 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
 
   const loadUsersPage = async (pageIdx: number, cursor: QueryDocumentSnapshot<DocumentData> | null) => {
     setIsLoadingUsers(true);
+    setIsLoadingMoreUsers(false);
     setIsSearchingUsersServer(false);
     setUserFeedbackMsg(null);
     try {
       const [res, lockedCount] = await Promise.all([
-        fetchUsersPaginatedFromFirestore(25, cursor),
+        fetchUsersPaginatedFromFirestore(20, cursor),
         pageIdx === 0 ? fetchLockedUsersCountFromFirestore() : Promise.resolve(totalLockedUsersCount),
       ]);
       setUsersList(Array.isArray(res?.users) ? res.users : []);
       setNextCursor(res?.lastVisible || null);
       setHasMoreUsers(Boolean(res?.hasMore));
-      setCurrentPageIndex(pageIdx);
       if (pageIdx === 0) {
         setTotalLockedUsersCount(lockedCount || 0);
       }
@@ -523,14 +721,14 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
     }
   };
 
-  // Tải danh sách user khi mở tab Quản lý User lần đầu
+  // Tải danh sách user khi mở tab Quản lý User lần đầu (20 người dùng mặc định)
   useEffect(() => {
     if (isOpen && activeTab === 'users' && (usersList?.length || 0) === 0 && !userSearchTerm.trim()) {
       loadUsersPage(0, null);
     }
   }, [isOpen, activeTab]);
 
-  // Chỉ tự reset về trang 0 khi xóa trắng ô tìm kiếm (KHÔNG gọi truy vấn Firestore theo từng phím gõ; bấm Enter hoặc nút Tìm để truy vấn)
+  // Chỉ tự reset về lô 20 đầu tiên khi xóa trắng ô tìm kiếm
   useEffect(() => {
     if (!isOpen || activeTab !== 'users') return;
     const trimmed = userSearchTerm.trim();
@@ -538,24 +736,36 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
     if (!trimmed && wasSearchingUsersRef.current) {
       wasSearchingUsersRef.current = false;
       setIsSearchingUsersServer(false);
-      setUserCursors([null]);
       setNextCursor(null);
-      setCurrentPageIndex(0);
       loadUsersPage(0, null);
     }
   }, [userSearchTerm, isOpen, activeTab]);
 
-  const handleNextUserPage = () => {
-    if (isSearchingUsersServer || !hasMoreUsers || !nextCursor || isLoadingUsers) return;
-    const newCursors = [...(userCursors || []).slice(0, currentPageIndex + 1), nextCursor];
-    setUserCursors(newCursors);
-    loadUsersPage(currentPageIndex + 1, nextCursor);
-  };
-
-  const handlePrevUserPage = () => {
-    if (isSearchingUsersServer || currentPageIndex <= 0 || isLoadingUsers) return;
-    const prevCursor = userCursors[currentPageIndex - 1] || null;
-    loadUsersPage(currentPageIndex - 1, prevCursor);
+  const handleLoadMoreUsers = async () => {
+    if (isSearchingUsersServer || !hasMoreUsers || !nextCursor || isLoadingUsers || isLoadingMoreUsers) {
+      return;
+    }
+    setIsLoadingMoreUsers(true);
+    setUserFeedbackMsg(null);
+    try {
+      const res = await fetchUsersPaginatedFromFirestore(20, nextCursor);
+      setUsersList((prev) => {
+        const mergedMap = new Map<string, UserProfile>();
+        (prev || []).forEach((u) => mergedMap.set(u.id, u));
+        (res?.users || []).forEach((u) => mergedMap.set(u.id, u));
+        return sortUsersAdminPriority(Array.from(mergedMap.values()));
+      });
+      setNextCursor(res?.lastVisible || null);
+      setHasMoreUsers(Boolean(res?.hasMore));
+    } catch (err: any) {
+      console.error('Lỗi khi tải thêm người dùng:', err);
+      setUserFeedbackMsg({
+        type: 'warning_error',
+        text: `Cảnh báo lỗi: Không thể tải thêm người dùng. Chi tiết: ${err?.message || 'Lỗi mạng hoặc phân quyền'}`,
+      });
+    } finally {
+      setIsLoadingMoreUsers(false);
+    }
   };
 
   const handleToggleBanUser = async (targetUser: UserProfile) => {
@@ -714,7 +924,7 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
     }
   };
 
-  // Comments Moderation State (Phân trang 25 bình luận + Cache phiên + Chống bấm đúp xóa)
+  // Comments Moderation State (Phân trang 20 bình luận + Cache phiên + Chống bấm đúp xóa)
   const [adminComments, setAdminComments] = useState<Comment[]>([]);
   const [isLoadingComments, setIsLoadingComments] = useState<boolean>(false);
   const [isLoadingMoreComments, setIsLoadingMoreComments] = useState<boolean>(false);
@@ -739,7 +949,7 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
     setIsLoadingComments(true);
     try {
       const res = await fetchCommentsPageForAdmin({
-        pageSize: 25,
+        pageSize: 20,
         knownNovelTitles: buildKnownNovelTitlesMap(),
       });
       setAdminComments(Array.isArray(res.comments) ? res.comments : []);
@@ -758,7 +968,7 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
     setIsLoadingMoreComments(true);
     try {
       const res = await fetchCommentsPageForAdmin({
-        pageSize: 25,
+        pageSize: 20,
         cursor: commentsLastDoc,
         knownNovelTitles: buildKnownNovelTitlesMap(),
       });
@@ -1197,6 +1407,34 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
     : monthlyTopUpCache[selectedTopUpMonth] ??
       safeTopUpRequests.filter((r) => getVietnamYearMonthKey(toTimestampMs(r.createdAt)) === selectedTopUpMonth);
 
+  // Hợp nhất ĐẦY ĐỦ các đơn Chờ duyệt (pending) để Admin không bao giờ bỏ sót đơn mới do phân trang 20 mục
+  const fullPendingTopUpList: TopUpRequest[] = useMemo(() => {
+    const map = new Map<string, TopUpRequest>();
+    [...(pendingTopUpRequestsList || []), ...safeTopUpRequests, ...(activeTopUpSourceList || [])].forEach(
+      (req) => {
+        if (req?.id && req.status === 'pending') {
+          map.set(req.id, req);
+        }
+      }
+    );
+    return Array.from(map.values()).sort(
+      (a, b) => toTimestampMs(b.createdAt) - toTimestampMs(a.createdAt)
+    );
+  }, [pendingTopUpRequestsList, safeTopUpRequests, activeTopUpSourceList]);
+
+  const scopedPendingRequests = fullPendingTopUpList.filter((req) => {
+    if (selectedTopUpDate) {
+      const reqDateKey = getVietnamDateKey(toTimestampMs(req.createdAt));
+      if (reqDateKey !== selectedTopUpDate) return false;
+    }
+    const qEmail = appliedGmailFilter.trim().toLowerCase();
+    if (qEmail) {
+      const reqEmail = (req.userEmail || '').toLowerCase();
+      if (!reqEmail.includes(qEmail)) return false;
+    }
+    return true;
+  });
+
   // Lọc theo Ngày cụ thể và Gmail (trên dữ liệu đã tải, 0 Reads thêm)
   const scopedTopUpRequests = (activeTopUpSourceList || []).filter((req) => {
     if (!globalGmailSearchEmail && selectedTopUpDate) {
@@ -1211,18 +1449,23 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
     return true;
   });
 
-  // Đếm 4 tab trạng thái trong phạm vi đang lọc
+  // Đếm 4 tab trạng thái trong phạm vi đang lọc (Chờ duyệt luôn phản ánh đủ toàn bộ đơn pending)
   const topUpTabCounts = {
-    pending: scopedTopUpRequests.filter((r) => r.status === 'pending').length,
+    pending: globalGmailSearchEmail
+      ? scopedTopUpRequests.filter((r) => r.status === 'pending').length
+      : scopedPendingRequests.length,
     approved: scopedTopUpRequests.filter((r) => r.status === 'approved').length,
     rejected: scopedTopUpRequests.filter((r) => r.status === 'rejected').length,
     all: scopedTopUpRequests.length,
   };
 
-  const filteredRequests = scopedTopUpRequests.filter((r) => {
-    if (filterStatus === 'all') return true;
-    return r.status === filterStatus;
-  });
+  const filteredRequests =
+    !globalGmailSearchEmail && filterStatus === 'pending'
+      ? scopedPendingRequests
+      : scopedTopUpRequests.filter((r) => {
+          if (filterStatus === 'all') return true;
+          return r.status === filterStatus;
+        });
 
   // Cảnh báo trùng lặp: cùng 1 Gmail gửi >= 2 yêu cầu nạp giống nhau về số tiền trong vòng 24 giờ
   const duplicateRequestIds = new Set<string>();
@@ -1427,6 +1670,11 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
       }
       return next;
     });
+    setPendingTopUpRequestsList((prev) =>
+      prev
+        .map((r) => (r.id === requestId ? updater(r) : r))
+        .filter((r) => r.status === 'pending')
+    );
     setGlobalGmailResults((prev) => prev.map((r) => (r.id === requestId ? updater(r) : r)));
     setInspectingBillRequest((prev) => (prev && prev.id === requestId ? updater(prev) : prev));
   };
@@ -2103,6 +2351,63 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
 
           <div className="p-3 sm:p-6 lg:p-8 pb-36 space-y-5 max-w-full overflow-x-hidden">
           
+          {/* Thanh công cụ bảo trì & dọn dữ liệu rác Firestore (tối đa 50 doc/bảng mỗi lần) */}
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 px-3.5 py-2.5 rounded-2xl bg-white border border-pink-100 shadow-xs">
+            <div className="text-[11px] text-slate-600 flex items-center gap-2 min-w-0">
+              <Sparkles className="w-3.5 h-3.5 text-pink-600 shrink-0" />
+              <span className="truncate">
+                Tự động dọn đơn từ chối (&gt;1 ngày), Live Chat (&gt;7 ngày) &amp; Thông báo (&gt;30 ngày) mỗi 24 giờ
+              </span>
+            </div>
+            <button
+              type="button"
+              disabled={isRunningCleanup}
+              onClick={handleManualCleanupClick}
+              className="min-h-[36px] px-3 py-1.5 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer transition disabled:opacity-55 disabled:cursor-not-allowed whitespace-nowrap shrink-0"
+              title="Chạy dọn ngay tối đa 50 đơn từ chối >1 ngày, 50 phiên chat >7 ngày và 50 thông báo >30 ngày"
+            >
+              {isRunningCleanup ? (
+                <>
+                  <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                  <span>Đang dọn dữ liệu...</span>
+                </>
+              ) : (
+                <>
+                  <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                  <span>Dọn đơn từ chối (&gt;1 ngày), Chat (&gt;7 ngày) &amp; TB (&gt;30 ngày)</span>
+                </>
+              )}
+            </button>
+          </div>
+
+          {cleanupNotice && (
+            <div
+              role="status"
+              className={`px-4 py-3 rounded-2xl flex items-center justify-between gap-3 text-xs font-semibold border shadow-xs animate-in fade-in duration-200 ${
+                cleanupNotice.type === 'success'
+                  ? 'bg-emerald-50 text-emerald-900 border-emerald-200'
+                  : 'bg-amber-100 text-amber-950 border-amber-300'
+              }`}
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                {cleanupNotice.type === 'success' ? (
+                  <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                ) : (
+                  <AlertTriangle className="w-4 h-4 text-amber-800 shrink-0" />
+                )}
+                <span className="leading-snug">{cleanupNotice.text}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setCleanupNotice(null)}
+                aria-label="Đóng thông báo dọn dữ liệu"
+                className="p-1 rounded-lg hover:bg-black/10 transition cursor-pointer shrink-0"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+          
           {/* Thông báo tương ứng mục đang chọn (Nếu có việc cần xử lý) */}
           {activeTab === 'requests' && pendingTopUpCount > 0 && (
             <div className="p-4 rounded-2xl bg-pink-50 border border-pink-200 text-pink-900 text-xs flex items-center justify-between shadow-xs">
@@ -2694,6 +2999,28 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
                       </div>
                     );
                   })}
+
+                  {!globalGmailSearchEmail &&
+                    filterStatus !== 'pending' &&
+                    Boolean(monthlyTopUpHasMore[selectedTopUpMonth]) && (
+                      <div className="pt-2 flex justify-center">
+                        <button
+                          type="button"
+                          disabled={isLoadingMoreTopUpMonth}
+                          onClick={handleLoadMoreTopUpMonth}
+                          className="light-pink-pill min-h-[44px] px-5 py-2.5 rounded-xl bg-pink-50 dark:bg-pink-100 hover:bg-pink-100 !text-[#9D174D] border border-pink-200 text-xs font-bold flex items-center gap-2 cursor-pointer transition disabled:opacity-50"
+                        >
+                          {isLoadingMoreTopUpMonth && (
+                            <Loader2 className="w-4 h-4 animate-spin !text-[#9D174D]" />
+                          )}
+                          <span className="!text-[#9D174D]">
+                            {isLoadingMoreTopUpMonth
+                              ? 'Đang tải thêm...'
+                              : 'Xem thêm (20 đơn cũ hơn)'}
+                          </span>
+                        </button>
+                      </div>
+                    )}
                 </div>
               )}
             </div>
@@ -4305,7 +4632,7 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
                           >
                             {isLoadingMoreComments && <Loader2 className="w-4 h-4 animate-spin !text-[#9D174D]" />}
                             <span className="!text-[#9D174D]">
-                              {isLoadingMoreComments ? 'Đang tải thêm...' : 'Tải thêm bình luận cũ (25)'}
+                              {isLoadingMoreComments ? 'Đang tải thêm...' : 'Xem thêm (20 bình luận cũ hơn)'}
                             </span>
                           </button>
                         </div>
@@ -4672,13 +4999,13 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
                       </>
                     ) : (
                       <>
-                        <strong>Tối ưu tốc độ tải:</strong> Hệ thống sử dụng phân trang theo từng đợt (25 tài khoản/trang), không tải toàn bộ cơ sở dữ liệu cùng lúc.
+                        <strong>Tối ưu tốc độ tải:</strong> Hệ thống tải mặc định 20 tài khoản mới nhất mỗi lượt và cho phép bấm &ldquo;Xem thêm&rdquo; khi cần.
                       </>
                     )}
                   </span>
                 </div>
                 <span className="text-[11px] font-bold px-2 py-0.5 rounded-full bg-white dark:bg-slate-900 border border-pink-200 dark:border-slate-700 text-pink-700 dark:text-pink-400">
-                  {isSearchingUsersServer ? 'Tìm kiếm (Max 20)' : `Trang ${currentPageIndex + 1}`}
+                  {isSearchingUsersServer ? 'Tìm kiếm (Max 20)' : `Đã tải ${usersList?.length || 0} tài khoản`}
                 </span>
               </div>
 
@@ -4941,8 +5268,8 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
                   );
                 })()}
 
-                {/* Thanh phân trang tối ưu Quota Spark (limit 25 & startAfter) */}
-                <div className="bg-slate-50 dark:bg-slate-800/80 border-t border-slate-200 dark:border-slate-800 px-4 py-3 flex items-center justify-between gap-2">
+                {/* Thanh phân trang tối ưu Quota Spark (limit 20 & Xem thêm với startAfter) */}
+                <div className="bg-slate-50 dark:bg-slate-800/80 border-t border-slate-200 dark:border-slate-800 px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                   <div className="text-xs text-slate-500 dark:text-slate-400">
                     {isSearchingUsersServer ? (
                       <>
@@ -4950,7 +5277,7 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
                       </>
                     ) : (
                       <>
-                        Hiển thị <strong>{usersList?.length || 0}</strong> người dùng trên trang hiện tại
+                        Đang hiển thị <strong>{usersList?.length || 0}</strong> người dùng
                       </>
                     )}
                   </div>
@@ -4962,34 +5289,26 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
                       className="px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 text-xs font-bold hover:bg-slate-100 dark:hover:bg-slate-800 transition flex items-center gap-1 cursor-pointer"
                     >
                       <X className="w-3.5 h-3.5" />
-                      <span>Xóa tìm kiếm &amp; về phân trang gốc</span>
+                      <span>Xóa tìm kiếm &amp; về danh sách gốc</span>
+                    </button>
+                  ) : hasMoreUsers ? (
+                    <button
+                      type="button"
+                      onClick={handleLoadMoreUsers}
+                      disabled={isLoadingUsers || isLoadingMoreUsers}
+                      className="light-pink-pill min-h-[40px] px-4 py-2 rounded-xl bg-pink-50 dark:bg-pink-100 hover:bg-pink-100 !text-[#9D174D] border border-pink-200 text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer transition disabled:opacity-50"
+                    >
+                      {isLoadingMoreUsers && (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin !text-[#9D174D]" />
+                      )}
+                      <span className="!text-[#9D174D]">
+                        {isLoadingMoreUsers ? 'Đang tải thêm...' : 'Xem thêm (20 người dùng tiếp)'}
+                      </span>
                     </button>
                   ) : (
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={handlePrevUserPage}
-                        disabled={currentPageIndex === 0 || isLoadingUsers}
-                        className="px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 text-xs font-bold hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40 disabled:cursor-not-allowed transition flex items-center gap-1 cursor-pointer"
-                      >
-                        <ChevronLeft className="w-4 h-4" />
-                        <span>Trang trước</span>
-                      </button>
-
-                      <span className="text-xs font-bold px-3 py-1 rounded-xl bg-pink-100 text-pink-700 dark:bg-pink-900/50 dark:text-pink-300">
-                        Trang {currentPageIndex + 1}
-                      </span>
-
-                      <button
-                        type="button"
-                        onClick={handleNextUserPage}
-                        disabled={!hasMoreUsers || isLoadingUsers}
-                        className="px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 text-xs font-bold hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40 disabled:cursor-not-allowed transition flex items-center gap-1 cursor-pointer"
-                      >
-                        <span>Trang tiếp</span>
-                        <ChevronRight className="w-4 h-4" />
-                      </button>
-                    </div>
+                    <span className="text-[11px] font-semibold text-slate-400">
+                      Đã hiển thị hết danh sách người dùng
+                    </span>
                   )}
                 </div>
               </div>

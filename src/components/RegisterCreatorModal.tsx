@@ -16,6 +16,7 @@ import {
   Layers
 } from 'lucide-react';
 import { DbCategory } from '../firebase/services';
+import { compressCoverImageFile } from '../utils/imageCompressor';
 
 interface RegisterCreatorModalProps {
   isOpen: boolean;
@@ -239,23 +240,26 @@ export const RegisterCreatorModal: React.FC<RegisterCreatorModalProps> = ({
     setCustomGenreInput('');
   };
 
-  // Tải ảnh bìa
-  const handleCoverUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
+  // Tải ảnh bìa (tự nén Canvas tối đa 320px WebP 0.65)
+  const handleCoverUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const inputEl = e.target;
+    const file = inputEl.files?.[0];
     if (!file) return;
 
     if (!file.type.startsWith('image/')) {
       alert('Vui lòng chọn tệp hình ảnh hợp lệ (PNG, JPG, WEBP).');
+      inputEl.value = '';
       return;
     }
 
-    const reader = new FileReader();
-    reader.onload = (event) => {
-      if (event.target?.result) {
-        setCoverImage(event.target.result as string);
-      }
-    };
-    reader.readAsDataURL(file);
+    try {
+      const compressed = await compressCoverImageFile(file);
+      setCoverImage(compressed);
+    } catch (err: any) {
+      alert(err?.message || 'Không thể xử lý ảnh bìa. Vui lòng chọn lại ảnh khác.');
+    } finally {
+      inputEl.value = '';
+    }
   };
 
   // Tải nội dung bản thảo từ tệp .txt vào 1 ô duy nhất

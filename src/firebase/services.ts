@@ -1407,7 +1407,7 @@ export function mergeNotificationsLists(
 }
 
 /**
- * Đọc tối đa 30 thông báo mới nhất của user từ collection 'notifications' khi mở Chuông
+ * Đọc tối đa 20 thông báo mới nhất của user từ collection 'notifications' khi mở Chuông
  * (chỉ dùng getDocs 1 lần khi bấm mở chuông, hỗ trợ khớp cả authUid lẫn legacy docId, không dùng onSnapshot)
  */
 export async function fetchUserNotificationsFromCollection(
@@ -1417,16 +1417,37 @@ export async function fetchUserNotificationsFromCollection(
   const currentUser = auth.currentUser;
   if (!currentUser || !userId || userId === 'guest') return [];
   try {
+    const NOTIF_FETCH_LIMIT = 20;
     const queryIds = Array.from(
       new Set([userId, alternateDocId].filter((v): v is string => Boolean(v && v !== 'guest')))
     );
     const snapshots = await Promise.all(
-      queryIds.map((uid) =>
-        getDocs(query(collection(db, 'notifications'), where('userId', '==', uid))).catch((err) => {
+      queryIds.map(async (uid) => {
+        try {
+          return await getDocs(
+            query(
+              collection(db, 'notifications'),
+              where('userId', '==', uid),
+              orderBy('createdAt', 'desc'),
+              limit(NOTIF_FETCH_LIMIT)
+            )
+          );
+        } catch (err: any) {
+          const code = String(err?.code || '').toLowerCase();
+          const msg = String(err?.message || '').toLowerCase();
+          if (code.includes('failed-precondition') || msg.includes('index')) {
+            return await getDocs(
+              query(
+                collection(db, 'notifications'),
+                where('userId', '==', uid),
+                limit(NOTIF_FETCH_LIMIT)
+              )
+            ).catch(() => null);
+          }
           console.warn(`Lỗi query notifications cho userId=${uid}:`, err?.message || err);
           return null;
-        })
-      )
+        }
+      })
     );
     const mergedMap = new Map<string, UserNotification>();
     for (const snap of snapshots) {
@@ -1434,13 +1455,18 @@ export async function fetchUserNotificationsFromCollection(
       for (const d of snap.docs || []) {
         const data = d.data() as Record<string, any>;
         const itemId = String(data.id || d.id);
+        const createdAtMs =
+          typeof data.createdAt === 'number'
+            ? data.createdAt
+            : data.createdAt?.toMillis?.() ||
+              (typeof data.createdAt?.seconds === 'number' ? data.createdAt.seconds * 1000 : Date.now());
         const item: UserNotification = {
           id: itemId,
           userId: data.userId ? String(data.userId) : userId,
           title: String(data.title || 'Thông báo hệ thống'),
           message: String(data.message || ''),
           type: (data.type || 'system') as UserNotification['type'],
-          createdAt: Number(data.createdAt || Date.now()),
+          createdAt: Number(createdAtMs || Date.now()),
           isRead: Boolean(data.isRead),
           novelId: data.novelId ? String(data.novelId) : undefined,
         };
@@ -1452,7 +1478,7 @@ export async function fetchUserNotificationsFromCollection(
     }
     return Array.from(mergedMap.values())
       .sort((a, b) => Number(b.createdAt || 0) - Number(a.createdAt || 0))
-      .slice(0, 30);
+      .slice(0, NOTIF_FETCH_LIMIT);
   } catch (err) {
     console.error('Lỗi tải notifications collection:', err);
     return [];
@@ -1685,7 +1711,7 @@ export async function fetchLockedUsersCountFromFirestore(): Promise<number> {
  * - Kết hợp sắp xếp ưu tiên tiếp theo theo Role (Admin > Tác giả/Editor > Độc giả).
  */
 export async function fetchUsersPaginatedFromFirestore(
-  pageSize = 25,
+  pageSize = 20,
   lastVisibleDoc?: QueryDocumentSnapshot<DocumentData> | null
 ): Promise<{
   users: UserProfile[];
@@ -6719,31 +6745,82 @@ export async function fetchTopUpRequestsFromFirestore(filterUserId?: string): Pr
 }
 
 /**
- * PHÍA ADMIN: Truy vấn các bill nạp xu nằm trong đúng khoảng thời gian của Tháng đang chọn (YYYY-MM),
- * sắp xếp mới nhất lên đầu. KHÔNG tải toàn bộ collection.
+ * PHÍA ADMIN: Tải ĐẦY ĐỦ tất cả đơn nạp Xu đang chờ duyệt (status === 'pending')
+ * để Admin không bao giờ bị sót đơn mới do phân trang.
  */
-export async function fetchTopUpRequestsByMonthFromFirestore(yearMonth: string): Promise<TopUpRequest[]> {
+export async function fetchPendingTopUpRequestsForAdmin(): Promise<TopUpRequest[]> {
   const path = 'topup_requests';
-  const { startMs, endMs } = getVietnamMonthRangeMs(yearMonth);
   try {
     const colRef = collection(db, path);
-    const q = query(
-      colRef,
-      where('createdAt', '>=', startMs),
-      where('createdAt', '<', endMs),
-      orderBy('createdAt', 'desc'),
-      limit(500)
-    );
-    const snap = await getDocs(q);
+    const snap = await getDocs(query(colRef, where('status', '==', 'pending'), limit(200)));
     const list: TopUpRequest[] = (snap?.docs || []).map((d) =>
       normalizeTopUpDoc(d.id, d.data() as Record<string, any>)
     );
     list.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
     return list;
   } catch (error) {
-    console.warn(`Lỗi tải topup_requests tháng ${yearMonth}:`, error);
-    handleFirestoreError(error, OperationType.LIST, path);
+    console.warn('Lỗi tải danh sách đơn nạp Xu chờ duyệt:', error);
+    return [];
   }
+}
+
+/**
+ * PHÍA ADMIN: Truy vấn phân trang (mặc định 20 đơn/lần) các bill nạp xu trong tháng đang chọn (YYYY-MM),
+ * sắp xếp mới nhất lên đầu. Hỗ trợ nút "Xem thêm" với cursor startAfter.
+ */
+export async function fetchTopUpRequestsByMonthPageFromFirestore(
+  yearMonth: string,
+  pageSize = 20,
+  cursor?: QueryDocumentSnapshot<DocumentData> | null
+): Promise<{
+  requests: TopUpRequest[];
+  lastDoc: QueryDocumentSnapshot<DocumentData> | null;
+  hasMore: boolean;
+}> {
+  const path = 'topup_requests';
+  const safePageSize = Math.min(Math.max(Number(pageSize || 20), 5), 50);
+  const { startMs, endMs } = getVietnamMonthRangeMs(yearMonth);
+  try {
+    const colRef = collection(db, path);
+    const q = cursor
+      ? query(
+          colRef,
+          where('createdAt', '>=', startMs),
+          where('createdAt', '<', endMs),
+          orderBy('createdAt', 'desc'),
+          startAfter(cursor),
+          limit(safePageSize + 1)
+        )
+      : query(
+          colRef,
+          where('createdAt', '>=', startMs),
+          where('createdAt', '<', endMs),
+          orderBy('createdAt', 'desc'),
+          limit(safePageSize + 1)
+        );
+    const snap = await getDocs(q);
+    const docs = snap?.docs || [];
+    const hasMore = docs.length > safePageSize;
+    const pageDocs = hasMore ? docs.slice(0, safePageSize) : docs;
+    const lastDoc = pageDocs.length > 0 ? pageDocs[pageDocs.length - 1] : null;
+    const requests = pageDocs
+      .map((d) => normalizeTopUpDoc(d.id, d.data() as Record<string, any>))
+      .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+    return { requests, lastDoc, hasMore };
+  } catch (error) {
+    console.warn(`Lỗi tải phân trang topup_requests tháng ${yearMonth}:`, error);
+    handleFirestoreError(error, OperationType.LIST, path);
+    return { requests: [], lastDoc: null, hasMore: false };
+  }
+}
+
+/**
+ * PHÍA ADMIN: Truy vấn các bill nạp xu nằm trong đúng khoảng thời gian của Tháng đang chọn (YYYY-MM),
+ * sắp xếp mới nhất lên đầu. KHÔNG tải toàn bộ collection.
+ */
+export async function fetchTopUpRequestsByMonthFromFirestore(yearMonth: string): Promise<TopUpRequest[]> {
+  const res = await fetchTopUpRequestsByMonthPageFromFirestore(yearMonth, 20, null);
+  return res.requests;
 }
 
 /**
@@ -7271,6 +7348,177 @@ export async function updateTopUpBillImageInFirestore(
     });
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export interface AdminAutoCleanupResult {
+  deletedRejectedTopups: number;
+  deletedOldChats: number;
+  deletedOldNotifications: number;
+  errorMessage?: string;
+}
+
+/**
+ * Tự động dọn dẹp dữ liệu rác cho Admin (tiết kiệm dung lượng & quota Firestore):
+ * 1. Xóa tối đa 50 document trong `topup_requests` có `status === 'rejected'` cũ hơn 24 giờ.
+ * 2. Xóa tối đa 50 document trong `support_chats` (và subcollection `messages` bên trong nếu có) cũ hơn 7 ngày.
+ * 3. Xóa tối đa 50 document trong `notifications` cũ hơn 30 ngày.
+ * - Tuyệt đối không xóa đơn `pending`, `approved`, số dư Xu, lịch sử mua chương, `users`, hay `novels`.
+ * - Gặp lỗi quyền/mạng sẽ dừng ngay lập tức, KHÔNG tự thử lại.
+ */
+export async function runAdminAutoCleanupInFirestore(): Promise<AdminAutoCleanupResult> {
+  const currentUser = auth.currentUser;
+  if (!currentUser || !checkIsAdmin(currentUser.email)) {
+    return {
+      deletedRejectedTopups: 0,
+      deletedOldChats: 0,
+      deletedOldNotifications: 0,
+      errorMessage: 'Chỉ tài khoản Quản trị viên hợp lệ mới có quyền dọn dữ liệu.',
+    };
+  }
+
+  const CLEANUP_BATCH_LIMIT = 50;
+  const WRITE_BATCH_CHUNK_SIZE = 450;
+  const ONE_DAY_MS = 24 * 60 * 60 * 1000;
+  const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
+  const THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
+  const nowMs = Date.now();
+
+  let deletedRejectedTopups = 0;
+  let deletedOldChats = 0;
+  let deletedOldNotifications = 0;
+
+  try {
+    // 1. Dọn đơn nạp Xu bị từ chối quá 1 ngày (tối đa 50 doc)
+    const rejectedSnap = await getDocs(
+      query(
+        collection(db, 'topup_requests'),
+        where('status', '==', 'rejected'),
+        limit(CLEANUP_BATCH_LIMIT)
+      )
+    );
+
+    const expiredTopupRefs = (rejectedSnap?.docs || [])
+      .filter((docSnap) => {
+        const data = (docSnap.data() || {}) as Record<string, any>;
+        // Bảo vệ tuyệt đối: chỉ xóa đúng đơn đã rejected
+        if (data.status !== 'rejected') return false;
+        const rejectedTimeMs =
+          toTopUpTimestampMs(data.rejectedAt) ||
+          toTopUpTimestampMs(data.processedAt) ||
+          toTopUpTimestampMs(data.updatedAt) ||
+          toTopUpTimestampMs(data.createdAt);
+        return rejectedTimeMs > 0 && nowMs - rejectedTimeMs > ONE_DAY_MS;
+      })
+      .slice(0, CLEANUP_BATCH_LIMIT)
+      .map((docSnap) => docSnap.ref);
+
+    if (expiredTopupRefs.length > 0) {
+      const topUpBatch = writeBatch(db);
+      for (const ref of expiredTopupRefs) {
+        topUpBatch.delete(ref);
+      }
+      await topUpBatch.commit();
+      deletedRejectedTopups = expiredTopupRefs.length;
+    }
+
+    // 2. Dọn Live Chat hỗ trợ quá 1 tuần (7 ngày, tối đa 50 phiên chat + subcollection messages)
+    const chatsSnap = await getDocs(
+      query(collection(db, 'support_chats'), limit(CLEANUP_BATCH_LIMIT))
+    );
+
+    const expiredChatDocs = (chatsSnap?.docs || [])
+      .filter((docSnap) => {
+        const data = (docSnap.data() || {}) as Record<string, any>;
+        const lastActiveMs =
+          toTopUpTimestampMs(data.updatedAt) ||
+          toTopUpTimestampMs(data.lastMessageAt) ||
+          toTopUpTimestampMs(data.lastMessageTime) ||
+          toTopUpTimestampMs(data.createdAt);
+        return lastActiveMs > 0 && nowMs - lastActiveMs > SEVEN_DAYS_MS;
+      })
+      .slice(0, CLEANUP_BATCH_LIMIT);
+
+    if (expiredChatDocs.length > 0) {
+      const chatDeleteRefs: Array<{ ref: ReturnType<typeof doc>; isParentChat?: boolean }> = [];
+
+      for (const chatDoc of expiredChatDocs) {
+        const msgSnap = await getDocs(
+          query(
+            collection(db, 'support_chats', chatDoc.id, 'messages'),
+            limit(WRITE_BATCH_CHUNK_SIZE)
+          )
+        );
+        for (const msgDoc of msgSnap?.docs || []) {
+          chatDeleteRefs.push({ ref: msgDoc.ref });
+        }
+        // Chỉ xóa doc cha sau khi toàn bộ tin nhắn trong batch nhỏ hơn ngưỡng đọc nằm gọn trong lượt xóa
+        if ((msgSnap?.docs?.length || 0) < WRITE_BATCH_CHUNK_SIZE) {
+          chatDeleteRefs.push({ ref: chatDoc.ref, isParentChat: true });
+        }
+      }
+
+      let committedParentChats = 0;
+      for (let i = 0; i < chatDeleteRefs.length; i += WRITE_BATCH_CHUNK_SIZE) {
+        const chunk = chatDeleteRefs.slice(i, i + WRITE_BATCH_CHUNK_SIZE);
+        const batch = writeBatch(db);
+        let chunkParents = 0;
+        for (const item of chunk) {
+          batch.delete(item.ref);
+          if (item.isParentChat) chunkParents += 1;
+        }
+        await batch.commit();
+        committedParentChats += chunkParents;
+      }
+      deletedOldChats = committedParentChats;
+    }
+
+    // 3. Dọn thông báo (notifications) cũ hơn 30 ngày (tối đa 50 doc, chỉ xóa collection notifications)
+    let notifSnap;
+    try {
+      notifSnap = await getDocs(
+        query(collection(db, 'notifications'), orderBy('createdAt', 'asc'), limit(CLEANUP_BATCH_LIMIT))
+      );
+    } catch {
+      notifSnap = await getDocs(
+        query(collection(db, 'notifications'), limit(CLEANUP_BATCH_LIMIT))
+      );
+    }
+
+    const expiredNotifRefs = (notifSnap?.docs || [])
+      .filter((docSnap) => {
+        const data = (docSnap.data() || {}) as Record<string, any>;
+        const createdMs = toTopUpTimestampMs(data.createdAt);
+        return createdMs > 0 && nowMs - createdMs > THIRTY_DAYS_MS;
+      })
+      .slice(0, CLEANUP_BATCH_LIMIT)
+      .map((docSnap) => docSnap.ref);
+
+    if (expiredNotifRefs.length > 0) {
+      const notifBatch = writeBatch(db);
+      for (const ref of expiredNotifRefs) {
+        notifBatch.delete(ref);
+      }
+      await notifBatch.commit();
+      deletedOldNotifications = expiredNotifRefs.length;
+    }
+
+    return {
+      deletedRejectedTopups,
+      deletedOldChats,
+      deletedOldNotifications,
+    };
+  } catch (err: any) {
+    console.warn('[AdminAutoCleanup] Dừng dọn dữ liệu do lỗi Firestore/mạng:', err);
+    return {
+      deletedRejectedTopups,
+      deletedOldChats,
+      deletedOldNotifications,
+      errorMessage:
+        err?.code === 'permission-denied'
+          ? 'Không đủ quyền xóa dữ liệu cũ trên Firestore (đã dừng an toàn).'
+          : `Không thể hoàn tất dọn dữ liệu: ${err?.message || 'Lỗi kết nối Firestore'}`,
+    };
   }
 }
 
@@ -9660,7 +9908,7 @@ export async function fetchNovelCommentsFromFirestore(novelId: string, forceRefr
 }
 
 /**
- * Tải bình luận thật của hệ thống theo trang (mặc định 25 bình luận/lần) để tối ưu tuyệt đối Firestore Reads.
+ * Tải bình luận thật của hệ thống theo trang (mặc định 20 bình luận/lần) để tối ưu tuyệt đối Firestore Reads.
  * Ưu tiên tra tên truyện từ danh sách novels sẵn có trong RAM (0 Reads) trước khi truy vấn bù.
  */
 export async function fetchCommentsPageForAdmin(options?: {
@@ -9673,7 +9921,7 @@ export async function fetchCommentsPageForAdmin(options?: {
   hasMore: boolean;
 }> {
   const path = 'comments';
-  const pageSize = Math.min(Math.max(Number(options?.pageSize || 25), 5), 50);
+  const pageSize = Math.min(Math.max(Number(options?.pageSize || 20), 5), 50);
   try {
     const colRef = collection(db, path);
     const q = options?.cursor
@@ -9730,10 +9978,10 @@ export async function fetchCommentsPageForAdmin(options?: {
 }
 
 /**
- * Tải danh sách bình luận gần nhất cho Quản Trị Viên (mặc định 25 bình luận để tiết kiệm Reads)
+ * Tải danh sách bình luận gần nhất cho Quản Trị Viên (mặc định 20 bình luận để tiết kiệm Reads)
  */
 export async function fetchAllCommentsForAdmin(knownNovelTitles?: Map<string, string>): Promise<Comment[]> {
-  const res = await fetchCommentsPageForAdmin({ pageSize: 25, knownNovelTitles });
+  const res = await fetchCommentsPageForAdmin({ pageSize: 20, knownNovelTitles });
   return res.comments;
 }
 

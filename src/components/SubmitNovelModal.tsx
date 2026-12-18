@@ -2,6 +2,7 @@ import React, { useState, useRef, useMemo, useEffect } from 'react';
 import { MainCategory, UserProfile, Novel, SubmissionChapterDraft, GenreItem, StoryRole, YouTubeEpisode } from '../types';
 import { auth, checkIsAdmin, db } from '../firebase/config';
 import { doc, getDoc } from 'firebase/firestore';
+import { compressCoverImageFile } from '../utils/imageCompressor';
 import { 
   X, 
   Upload, 
@@ -210,50 +211,27 @@ export const SubmitNovelModal: React.FC<SubmitNovelModalProps> = ({
 
   if (!isOpen) return null;
 
-  // Xử lý tải ảnh bìa từ máy
-  const handleCoverFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
+  // Xử lý tải ảnh bìa từ máy (tự nén Canvas tối đa 320px WebP 0.65)
+  const handleCoverFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const inputEl = e.target;
+    const file = inputEl.files?.[0];
     if (!file) return;
 
     if (!file.type.startsWith('image/')) {
       alert('Vui lòng chọn tệp hình ảnh hợp lệ (PNG, JPG, WEBP).');
+      inputEl.value = '';
       return;
     }
 
     setCoverFileName(file.name);
-    const reader = new FileReader();
-    reader.onload = (event) => {
-      const rawData = event.target?.result as string;
-      if (!rawData) return;
-
-      const img = new Image();
-      img.onload = () => {
-        const canvas = document.createElement('canvas');
-        const maxW = 500;
-        const maxH = 750;
-        let width = img.width;
-        let height = img.height;
-
-        if (width > maxW || height > maxH) {
-          const ratio = Math.min(maxW / width, maxH / height);
-          width = Math.round(width * ratio);
-          height = Math.round(height * ratio);
-        }
-
-        canvas.width = width;
-        canvas.height = height;
-        const ctx = canvas.getContext('2d');
-        if (ctx) {
-          ctx.drawImage(img, 0, 0, width, height);
-          const compressed = canvas.toDataURL('image/jpeg', 0.85);
-          setCoverImage(compressed);
-        } else {
-          setCoverImage(rawData);
-        }
-      };
-      img.src = rawData;
-    };
-    reader.readAsDataURL(file);
+    try {
+      const compressed = await compressCoverImageFile(file);
+      setCoverImage(compressed);
+    } catch (err: any) {
+      alert(err?.message || 'Không thể xử lý ảnh bìa. Vui lòng chọn lại ảnh khác.');
+    } finally {
+      inputEl.value = '';
+    }
   };
 
   const handleToggleGenre = (genreName: string) => {
