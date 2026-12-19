@@ -14,6 +14,7 @@ import {
   rejectTopUpTransactionInFirestore,
   fetchPendingTopUpRequestsForAdmin,
   fetchTopUpRequestsByMonthPageFromFirestore,
+  fetchTopUpMonthlyStatsFromFirestore,
   fetchTopUpRequestsByGmailFromFirestore,
   fetchWithdrawalRequestsByMonthFromFirestore,
   fetchWithdrawalRequestsByGmailFromFirestore,
@@ -34,7 +35,8 @@ import {
   getVietnamDateKey,
   updateNovelMetadataInFirestore,
   runAdminAutoCleanupInFirestore,
-  type FinanceStats
+  type FinanceStats,
+  type MonthlyTopUpStats
 } from '../firebase/services';
 import { safeGetItem, safeSetItem } from '../utils/safeStorage';
 import {
@@ -399,6 +401,10 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
   const [isLoadingMoreTopUpMonth, setIsLoadingMoreTopUpMonth] = useState<boolean>(false);
   const [pendingTopUpRequestsList, setPendingTopUpRequestsList] = useState<TopUpRequest[]>([]);
   const pendingTopUpsLoadedRef = useRef<boolean>(false);
+  const [monthlyTopUpStatsCache, setMonthlyTopUpStatsCache] = useState<
+    Record<string, MonthlyTopUpStats | null>
+  >({});
+  const [loadingTopUpStatsMonth, setLoadingTopUpStatsMonth] = useState<string | null>(null);
   const [loadingTopUpMonth, setLoadingTopUpMonth] = useState<string | null>(null);
   const [globalGmailSearchEmail, setGlobalGmailSearchEmail] = useState<string | null>(null);
   const [globalGmailResults, setGlobalGmailResults] = useState<TopUpRequest[]>([]);
@@ -419,33 +425,71 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
   const [isLoadingFinanceStats, setIsLoadingFinanceStats] = useState<boolean>(false);
   const financeStatsLoadedRef = useRef<boolean>(false);
 
-  const loadMonthTopUps = async (monthKey: string, forceRefresh = false) => {
+  const loadMonthTopUpStats = async (monthKey: string, forceRefresh = false) => {
     if (!monthKey) return;
-    if (!forceRefresh && monthlyTopUpCache[monthKey] !== undefined && pendingTopUpsLoadedRef.current) {
+    if (!forceRefresh && monthlyTopUpStatsCache[monthKey] !== undefined) {
       return;
     }
-    setLoadingTopUpMonth(monthKey);
+    setLoadingTopUpStatsMonth(monthKey);
+    try {
+      const stats = await fetchTopUpMonthlyStatsFromFirestore(monthKey);
+      setMonthlyTopUpStatsCache((prev) => ({
+        ...prev,
+        [monthKey]: stats,
+      }));
+    } catch {
+      setMonthlyTopUpStatsCache((prev) => ({
+        ...prev,
+        [monthKey]: prev[monthKey] ?? null,
+      }));
+    } finally {
+      setLoadingTopUpStatsMonth((prev) => (prev === monthKey ? null : prev));
+    }
+  };
+
+  const loadMonthTopUps = async (monthKey: string, forceRefresh = false) => {
+    if (!monthKey) return;
+    const needListFetch =
+      forceRefresh || monthlyTopUpCache[monthKey] === undefined || !pendingTopUpsLoadedRef.current;
+    const needStatsFetch = forceRefresh || monthlyTopUpStatsCache[monthKey] === undefined;
+    if (!needListFetch && !needStatsFetch) {
+      return;
+    }
+    if (needListFetch) {
+      setLoadingTopUpMonth(monthKey);
+    }
     try {
       const needPendingFetch = forceRefresh || !pendingTopUpsLoadedRef.current;
-      const [pageRes, pendingRows] = await Promise.all([
-        fetchTopUpRequestsByMonthPageFromFirestore(monthKey, 20, null),
+      const [pageRes, pendingRows, monthStats] = await Promise.all([
+        needListFetch
+          ? fetchTopUpRequestsByMonthPageFromFirestore(monthKey, 20, null)
+          : Promise.resolve(null),
         needPendingFetch ? fetchPendingTopUpRequestsForAdmin() : Promise.resolve(null),
+        needStatsFetch ? fetchTopUpMonthlyStatsFromFirestore(monthKey) : Promise.resolve(undefined),
       ]);
-      setMonthlyTopUpCache((prev) => ({
-        ...prev,
-        [monthKey]: Array.isArray(pageRes?.requests) ? pageRes.requests : [],
-      }));
-      setMonthlyTopUpCursors((prev) => ({
-        ...prev,
-        [monthKey]: pageRes?.lastDoc || null,
-      }));
-      setMonthlyTopUpHasMore((prev) => ({
-        ...prev,
-        [monthKey]: Boolean(pageRes?.hasMore),
-      }));
+      if (pageRes) {
+        setMonthlyTopUpCache((prev) => ({
+          ...prev,
+          [monthKey]: Array.isArray(pageRes?.requests) ? pageRes.requests : [],
+        }));
+        setMonthlyTopUpCursors((prev) => ({
+          ...prev,
+          [monthKey]: pageRes?.lastDoc || null,
+        }));
+        setMonthlyTopUpHasMore((prev) => ({
+          ...prev,
+          [monthKey]: Boolean(pageRes?.hasMore),
+        }));
+      }
       if (pendingRows !== null) {
         pendingTopUpsLoadedRef.current = true;
         setPendingTopUpRequestsList(Array.isArray(pendingRows) ? pendingRows : []);
+      }
+      if (monthStats !== undefined) {
+        setMonthlyTopUpStatsCache((prev) => ({
+          ...prev,
+          [monthKey]: monthStats,
+        }));
       }
     } catch (err: any) {
       console.warn(`Lỗi tải danh sách nạp xu tháng ${monthKey}:`, err);
@@ -521,10 +565,12 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
         });
     }
 
-    // Chỉ truy vấn Firebase đúng tháng đang chọn (20 đơn đầu tiên) + đầy đủ đơn pending nếu chưa tải
+    // Chỉ truy vấn Firebase đúng tháng đang chọn (20 đơn đầu tiên), đầy đủ đơn pending & tổng hợp doanh thu tháng
     if (
       !globalGmailSearchEmail &&
-      (monthlyTopUpCache[selectedTopUpMonth] === undefined || !pendingTopUpsLoadedRef.current)
+      (monthlyTopUpCache[selectedTopUpMonth] === undefined ||
+        !pendingTopUpsLoadedRef.current ||
+        monthlyTopUpStatsCache[selectedTopUpMonth] === undefined)
     ) {
       loadMonthTopUps(selectedTopUpMonth);
     }
@@ -1198,10 +1244,18 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
 
   const vnStartOfDayMs = getVietnamStartOfDayMs();
 
-  // Tính doanh thu & Xu đã duyệt theo THÁNG ĐANG CHỌN bằng useMemo (luôn gọi cố định trên mọi lần render, 0 Reads phát sinh)
+  // Tính doanh thu & Xu đã duyệt theo THÁNG ĐANG CHỌN bằng kết quả Aggregate từ Firestore (toàn bộ tháng, không bị giới hạn 20 đơn)
   const selectedTopUpMonthLabel = formatYearMonthMmYyyy(selectedTopUpMonth);
   const selectedMonthTopUpStats = useMemo(() => {
     if (!isOpen) return { vnd: 0, xu: 0, count: 0 };
+    const serverAggStats = monthlyTopUpStatsCache[selectedTopUpMonth];
+    if (serverAggStats) {
+      return {
+        vnd: serverAggStats.totalVnd,
+        xu: serverAggStats.totalXu,
+        count: serverAggStats.approvedCount,
+      };
+    }
     const sourceRows =
       monthlyTopUpCache[selectedTopUpMonth] ??
       safeTopUpRequests.filter(
@@ -1218,7 +1272,7 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
       }
     }
     return { vnd, xu, count };
-  }, [isOpen, monthlyTopUpCache, selectedTopUpMonth, safeTopUpRequests]);
+  }, [isOpen, monthlyTopUpStatsCache, monthlyTopUpCache, selectedTopUpMonth, safeTopUpRequests]);
 
   // Tính doanh thu & Xu đã duyệt HÔM NAY từ cache tháng hiện tại bằng useMemo (0 Reads phát sinh)
   const { todayRevenueVnd, todayXuApproved } = useMemo(() => {
@@ -1462,12 +1516,20 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
     return true;
   });
 
-  // Đếm 4 tab trạng thái trong phạm vi đang lọc (Chờ duyệt luôn phản ánh đủ toàn bộ đơn pending)
+  const hasActiveLocalTopUpSubFilter = Boolean(
+    globalGmailSearchEmail || selectedTopUpDate || appliedGmailFilter.trim()
+  );
+  const serverSelectedMonthStats = monthlyTopUpStatsCache[selectedTopUpMonth];
+
+  // Đếm 4 tab trạng thái trong phạm vi đang lọc (Chờ duyệt luôn phản ánh đủ toàn bộ đơn pending; Đã duyệt dùng tổng thực tế cả tháng từ máy chủ khi không lọc ngày/Gmail)
   const topUpTabCounts = {
     pending: globalGmailSearchEmail
       ? scopedTopUpRequests.filter((r) => r.status === 'pending').length
       : scopedPendingRequests.length,
-    approved: scopedTopUpRequests.filter((r) => r.status === 'approved').length,
+    approved:
+      !hasActiveLocalTopUpSubFilter && serverSelectedMonthStats
+        ? serverSelectedMonthStats.approvedCount
+        : scopedTopUpRequests.filter((r) => r.status === 'approved').length,
     rejected: scopedTopUpRequests.filter((r) => r.status === 'rejected').length,
     all: scopedTopUpRequests.length,
   };
@@ -1699,7 +1761,10 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
     if (selectedTopUpDate && !selectedTopUpDate.startsWith(nextMonth)) {
       setSelectedTopUpDate('');
     }
-    if (monthlyTopUpCache[nextMonth] === undefined) {
+    if (
+      monthlyTopUpCache[nextMonth] === undefined ||
+      monthlyTopUpStatsCache[nextMonth] === undefined
+    ) {
       loadMonthTopUps(nextMonth);
     }
   };
@@ -1711,7 +1776,10 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
       const monthFromDate = nextDate.slice(0, 7);
       if (monthFromDate !== selectedTopUpMonth) {
         setSelectedTopUpMonth(monthFromDate);
-        if (monthlyTopUpCache[monthFromDate] === undefined) {
+        if (
+          monthlyTopUpCache[monthFromDate] === undefined ||
+          monthlyTopUpStatsCache[monthFromDate] === undefined
+        ) {
           loadMonthTopUps(monthFromDate);
         }
       }
@@ -1755,10 +1823,11 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
     setGlobalGmailResults([]);
   };
 
-  // Xử lý duyệt nạp xu nguyên tử (1 Write cập nhật bill + cộng Xu ví User, không xóa, không re-fetch)
+  // Xử lý duyệt nạp xu nguyên tử (1 Write cập nhật bill + cộng Xu ví User, không xóa, không re-fetch danh sách)
   const handleApprove = async (docId: string) => {
     const targetReq =
       activeTopUpSourceList.find((r) => r.id === docId) ||
+      pendingTopUpRequestsList.find((r) => r.id === docId) ||
       safeTopUpRequests.find((r) => r.id === docId);
     if (!targetReq) return;
 
@@ -1787,6 +1856,25 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
         totalApprovedXu: (prev?.totalApprovedXu || 0) + (Number(approvedResult.xuAmount) || 0),
         updatedAt: approvedNow,
       }));
+
+      // Cập nhật tức thì & đồng bộ lại thống kê Aggregate tháng từ máy chủ Firestore (1 Read, ~0 KB)
+      const orderMonthKey = getVietnamYearMonthKey(toTimestampMs(targetReq.createdAt) || approvedNow);
+      setMonthlyTopUpStatsCache((prev) => {
+        const existing = prev[orderMonthKey];
+        if (!existing) return prev;
+        return {
+          ...prev,
+          [orderMonthKey]: {
+            totalVnd: existing.totalVnd + (Number(approvedResult.amountVnd) || 0),
+            totalXu: existing.totalXu + (Number(approvedResult.xuAmount) || 0),
+            approvedCount: existing.approvedCount + 1,
+          },
+        };
+      });
+      void loadMonthTopUpStats(selectedTopUpMonth, true);
+      if (orderMonthKey !== selectedTopUpMonth && monthlyTopUpStatsCache[orderMonthKey] !== undefined) {
+        void loadMonthTopUpStats(orderMonthKey, true);
+      }
 
       onApproveRequest(docId, {
         alreadyProcessedInFirestore: true,
@@ -2477,12 +2565,14 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
                     Doanh Thu Tháng {selectedTopUpMonthLabel}
                   </div>
                   <div className="text-sm sm:text-xl font-black text-pink-600 mt-1 tabular-nums break-words">
-                    {loadingTopUpMonth === selectedTopUpMonth && monthlyTopUpCache[selectedTopUpMonth] === undefined
+                    {(loadingTopUpStatsMonth === selectedTopUpMonth || loadingTopUpMonth === selectedTopUpMonth) &&
+                    monthlyTopUpStatsCache[selectedTopUpMonth] === undefined &&
+                    monthlyTopUpCache[selectedTopUpMonth] === undefined
                       ? '...'
                       : `${selectedMonthTopUpStats.vnd.toLocaleString('vi-VN')} VNĐ`}
                   </div>
                   <div className="text-[11px] font-semibold text-slate-500 mt-0.5 tabular-nums truncate">
-                    {selectedMonthTopUpStats.xu.toLocaleString('vi-VN')} Xu ({selectedMonthTopUpStats.count} đơn)
+                    {selectedMonthTopUpStats.xu.toLocaleString('vi-VN')} Xu ({selectedMonthTopUpStats.count.toLocaleString('vi-VN')} đơn)
                   </div>
                 </div>
 

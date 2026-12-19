@@ -21,6 +21,7 @@ import {
   getCountFromServer,
   getAggregateFromServer,
   sum,
+  count,
   serverTimestamp,
   deleteField,
   type QueryDocumentSnapshot,
@@ -6811,6 +6812,64 @@ export async function fetchTopUpRequestsByMonthPageFromFirestore(
     console.warn(`Lỗi tải phân trang topup_requests tháng ${yearMonth}:`, error);
     handleFirestoreError(error, OperationType.LIST, path);
     return { requests: [], lastDoc: null, hasMore: false };
+  }
+}
+
+export interface MonthlyTopUpStats {
+  totalVnd: number;
+  totalXu: number;
+  approvedCount: number;
+}
+
+/**
+ * PHÍA ADMIN: Tính thống kê Doanh Thu Tháng và Tổng số đơn Đã duyệt trong tháng (YYYY-MM)
+ * trực tiếp trên máy chủ Firestore bằng getAggregateFromServer (sum + count), KHÔNG gắn limit(20)
+ * và KHÔNG tải document / ảnh bill về trình duyệt (tốn 1 Read, ~0 KB băng thông).
+ */
+export async function fetchTopUpMonthlyStatsFromFirestore(
+  yearMonth: string
+): Promise<MonthlyTopUpStats | null> {
+  const path = 'topup_requests';
+  const { startMs, endMs } = getVietnamMonthRangeMs(yearMonth);
+  try {
+    if (!auth.currentUser) return null;
+    const colRef = collection(db, path);
+    const approvedMonthQuery = query(
+      colRef,
+      where('status', '==', 'approved'),
+      where('createdAt', '>=', startMs),
+      where('createdAt', '<', endMs)
+    );
+    const aggSnap = await getAggregateFromServer(approvedMonthQuery, {
+      totalVnd: sum('amountVnd'),
+      totalXu: sum('xuAmount'),
+      approvedCount: count(),
+    });
+    const data = aggSnap.data();
+    return {
+      totalVnd: Math.max(0, Number(data?.totalVnd) || 0),
+      totalXu: Math.max(0, Number(data?.totalXu) || 0),
+      approvedCount: Math.max(0, Number(data?.approvedCount) || 0),
+    };
+  } catch (error: any) {
+    const code = String(error?.code || '').toLowerCase();
+    const rawMsg = String(error?.message || error || '');
+    if (
+      code.includes('failed-precondition') ||
+      rawMsg.toLowerCase().includes('index') ||
+      rawMsg.includes('The query requires an index')
+    ) {
+      console.error(
+        `====================================================================\n` +
+          `🚨 [FIRESTORE COMPOSITE INDEX REQUIRED - fetchTopUpMonthlyStatsFromFirestore]\n` +
+          `Click trực tiếp vào link bên dưới để tạo Index trên Firebase Console:\n\n` +
+          `${rawMsg}\n` +
+          `====================================================================`
+      );
+    } else {
+      console.warn(`Lỗi tổng hợp doanh thu nạp xu tháng ${yearMonth}:`, error);
+    }
+    return null;
   }
 }
 
