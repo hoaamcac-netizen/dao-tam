@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { Novel, UserProfile } from '../types';
 import { checkIsAdmin } from '../firebase/config';
+import { getDisplayAuthor } from '../utils/displayAuthor';
 import { X, Heart, CheckCircle2, AlertCircle } from 'lucide-react';
 
 interface NominateNovelModalProps {
@@ -99,7 +100,7 @@ export const NominateNovelModal: React.FC<NominateNovelModalProps> = ({
               {novel.title}
             </h3>
             <p className="text-xs text-slate-700 font-medium mt-0.5">
-              Tác giả: <span className="text-pink-600 font-bold">{novel.author}</span>
+              Tác giả: <span className="text-pink-600 font-bold">{getDisplayAuthor(novel.author, isAdmin)}</span>
             </p>
             <div className="flex items-center gap-2 mt-2">
               <span className="px-2.5 py-0.5 rounded-full bg-pink-100 text-pink-700 border border-pink-300 text-[11px] font-extrabold flex items-center gap-1 shadow-2xs">

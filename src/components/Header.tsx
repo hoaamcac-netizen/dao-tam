@@ -32,6 +32,7 @@ import { PWAHeaderInstallButton } from './PWAInstallPrompt';
 import { FilterMenu } from './FilterMenu';
 import type { CategoryFilterId } from '../data/genreConfig';
 import { removeVietnameseTones, isNovelPubliclyVisible } from '../utils/rulesAndVoices';
+import { getDisplayAuthor } from '../utils/displayAuthor';
 import { useAuth } from '../contexts/AuthContext';
 
 interface HeaderProps {
@@ -954,7 +955,7 @@ export const Header: React.FC<HeaderProps> = ({
                           {novel.title}
                         </div>
                         <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                          {novel.author}
+                          {getDisplayAuthor(novel.author, isAdmin)}
                         </div>
                       </div>
                     </div>

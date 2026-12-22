@@ -21,6 +21,8 @@ import {
   PurchasedStorySummary,
 } from '../firebase/services';
 import { formatXu, normalizeStoryId } from '../utils/rulesAndVoices';
+import { checkIsAdmin } from '../firebase/config';
+import { getDisplayAuthor } from '../utils/displayAuthor';
 import { safeGetItem, safeJsonParse, saveNovelsToStorage } from '../utils/safeStorage';
 
 interface UserPurchasedNovelsPageProps {
@@ -629,7 +631,7 @@ export const UserPurchasedNovelsPage: React.FC<UserPurchasedNovelsPageProps> = (
                         {item.storyTitle}
                       </h3>
                       <p className="text-[11px] text-slate-500 dark:text-slate-400 line-clamp-1">
-                        {item.storyAuthor}
+                        {getDisplayAuthor(item.storyAuthor, checkIsAdmin(user?.email))}
                       </p>
                       {item.storyEditor && (
                         <p className="text-[10px] text-pink-600/80 dark:text-pink-400/80 font-medium line-clamp-1">

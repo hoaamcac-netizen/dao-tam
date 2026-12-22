@@ -27,6 +27,8 @@ import {
   filterOutDummyChapters,
   isUserOwnerOrAdmin,
 } from '../utils/rulesAndVoices';
+import { checkIsAdmin } from '../firebase/config';
+import { getDisplayAuthor } from '../utils/displayAuthor';
 
 interface NovelYouTubePageProps {
   novel: Novel;
@@ -266,7 +268,7 @@ export const NovelYouTubePage: React.FC<NovelYouTubePageProps> = ({
                   {novel.title}
                 </h1>
                 <p className="text-xs text-slate-500 dark:text-slate-300 mt-0.5">
-                  Tác giả: <strong className="text-slate-800 dark:text-white">{novel.author || 'Đang cập nhật'}</strong>
+                  Tác giả: <strong className="text-slate-800 dark:text-white">{getDisplayAuthor(novel.author, checkIsAdmin(user?.email))}</strong>
                   {activeEpisode && (
                     <>
                       {' · '}Đang chọn:{' '}

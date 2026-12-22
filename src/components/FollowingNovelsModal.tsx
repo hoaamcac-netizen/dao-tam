@@ -1,6 +1,8 @@
 import React, { useState } from 'react';
 import { Novel, UserProfile } from '../types';
 import { X, Bell, UserCheck, BookOpen, ExternalLink, Search, User } from 'lucide-react';
+import { checkIsAdmin } from '../firebase/config';
+import { getDisplayAuthor } from '../utils/displayAuthor';
 
 interface FollowingNovelsModalProps {
   isOpen: boolean;
@@ -122,7 +124,7 @@ export const FollowingNovelsModal: React.FC<FollowingNovelsModalProps> = ({
                       {novel.title}
                     </h4>
                     <p className="text-[11px] text-slate-500 truncate mt-0.5">
-                      {novel.author}
+                      {getDisplayAuthor(novel.author, checkIsAdmin(user?.email))}
                     </p>
                     <div className="mt-2 pt-2 border-t border-slate-100 dark:border-slate-700/60 flex items-center justify-between text-[11px] text-slate-400">
                       <span>{novel?.chapters?.length || novel?.totalChapters || 0} chương</span>

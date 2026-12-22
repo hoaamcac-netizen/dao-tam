@@ -6821,18 +6821,28 @@ export interface MonthlyTopUpStats {
   approvedCount: number;
 }
 
+export interface MonthlyTopUpStatsResult {
+  stats: MonthlyTopUpStats | null;
+  error: string | null;
+  missingIndexUrl: string | null;
+}
+
 /**
  * PHÍA ADMIN: Tính thống kê Doanh Thu Tháng và Tổng số đơn Đã duyệt trong tháng (YYYY-MM)
  * trực tiếp trên máy chủ Firestore bằng getAggregateFromServer (sum + count), KHÔNG gắn limit(20)
  * và KHÔNG tải document / ảnh bill về trình duyệt (tốn 1 Read, ~0 KB băng thông).
+ * - KHÔNG fallback âm thầm về danh sách phân trang 20 đơn.
+ * - Nếu thiếu Composite Index: in link tạo index ra console.error và trả về missingIndexUrl để UI nhắc nhở.
  */
-export async function fetchTopUpMonthlyStatsFromFirestore(
+export async function fetchTopUpMonthlyStatsResultFromFirestore(
   yearMonth: string
-): Promise<MonthlyTopUpStats | null> {
+): Promise<MonthlyTopUpStatsResult> {
   const path = 'topup_requests';
   const { startMs, endMs } = getVietnamMonthRangeMs(yearMonth);
   try {
-    if (!auth.currentUser) return null;
+    if (!auth.currentUser) {
+      return { stats: null, error: 'Chưa đăng nhập tài khoản Admin.', missingIndexUrl: null };
+    }
     const colRef = collection(db, path);
     const approvedMonthQuery = query(
       colRef,
@@ -6847,13 +6857,19 @@ export async function fetchTopUpMonthlyStatsFromFirestore(
     });
     const data = aggSnap.data();
     return {
-      totalVnd: Math.max(0, Number(data?.totalVnd) || 0),
-      totalXu: Math.max(0, Number(data?.totalXu) || 0),
-      approvedCount: Math.max(0, Number(data?.approvedCount) || 0),
+      stats: {
+        totalVnd: Math.max(0, Number(data?.totalVnd) || 0),
+        totalXu: Math.max(0, Number(data?.totalXu) || 0),
+        approvedCount: Math.max(0, Number(data?.approvedCount) || 0),
+      },
+      error: null,
+      missingIndexUrl: null,
     };
   } catch (error: any) {
     const code = String(error?.code || '').toLowerCase();
     const rawMsg = String(error?.message || error || '');
+    const indexUrlMatch = rawMsg.match(/https:\/\/console\.firebase\.google\.com[^\s"'`)]+/i);
+    const missingIndexUrl = indexUrlMatch ? indexUrlMatch[0] : null;
     if (
       code.includes('failed-precondition') ||
       rawMsg.toLowerCase().includes('index') ||
@@ -6861,16 +6877,31 @@ export async function fetchTopUpMonthlyStatsFromFirestore(
     ) {
       console.error(
         `====================================================================\n` +
-          `🚨 [FIRESTORE COMPOSITE INDEX REQUIRED - fetchTopUpMonthlyStatsFromFirestore]\n` +
+          `🚨 [FIRESTORE COMPOSITE INDEX REQUIRED - fetchTopUpMonthlyStatsResultFromFirestore]\n` +
           `Click trực tiếp vào link bên dưới để tạo Index trên Firebase Console:\n\n` +
-          `${rawMsg}\n` +
+          `${missingIndexUrl || rawMsg}\n` +
           `====================================================================`
       );
-    } else {
-      console.warn(`Lỗi tổng hợp doanh thu nạp xu tháng ${yearMonth}:`, error);
+      return {
+        stats: null,
+        error: 'Thiếu Composite Index Firestore để cộng tổng doanh thu tháng.',
+        missingIndexUrl,
+      };
     }
-    return null;
+    console.error(`Lỗi tổng hợp doanh thu nạp xu tháng ${yearMonth}:`, error);
+    return {
+      stats: null,
+      error: rawMsg || 'Không thể tải thống kê doanh thu tháng từ máy chủ.',
+      missingIndexUrl: null,
+    };
   }
+}
+
+export async function fetchTopUpMonthlyStatsFromFirestore(
+  yearMonth: string
+): Promise<MonthlyTopUpStats | null> {
+  const res = await fetchTopUpMonthlyStatsResultFromFirestore(yearMonth);
+  return res.stats;
 }
 
 /**

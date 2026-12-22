@@ -21,6 +21,7 @@ import {
   calculateFullBookPricing,
 } from '../utils/rulesAndVoices';
 import { checkIsAdmin } from '../firebase/config';
+import { getDisplayAuthor } from '../utils/displayAuthor';
 import { safeSetItem } from '../utils/safeStorage';
 import { useAudio } from '../contexts/AudioContext';
 import { resolveNovelYouTubeEpisodes } from '../utils/youtube';
@@ -399,8 +400,9 @@ export const NovelDetail: React.FC<NovelDetailProps> = ({
     return num.toLocaleString('en-US');
   };
 
-  // Author & Uploader
-  const authorName = novel.author || 'Đang cập nhật';
+  // Author & Uploader (Ẩn tên tác giả thật với độc giả, chỉ hiện cho Admin)
+  const rawAuthorName = novel.author || 'Đang cập nhật';
+  const authorName = getDisplayAuthor(novel.author, isAdmin);
   const uploaderName = getNovelUploaderName(novel);
 
   // Latest chapter
@@ -767,12 +769,18 @@ export const NovelDetail: React.FC<NovelDetailProps> = ({
                 {/* 1. Tên tác giả */}
                 <div className="flex items-center gap-2">
                   <span className="text-slate-700 dark:text-slate-300 font-bold min-w-[75px]">Tác giả:</span>
-                  <button
-                    onClick={() => onOpenAuthorShowcase && onOpenAuthorShowcase(authorName, 'author')}
-                    className="font-bold text-pink-600 dark:text-pink-400 hover:underline cursor-pointer flex items-center gap-1 text-sm"
-                  >
-                    <span>{authorName}</span>
-                  </button>
+                  {isAdmin ? (
+                    <button
+                      onClick={() => onOpenAuthorShowcase && onOpenAuthorShowcase(rawAuthorName, 'author')}
+                      className="font-bold text-pink-600 dark:text-pink-400 hover:underline cursor-pointer flex items-center gap-1 text-sm"
+                    >
+                      <span>{authorName}</span>
+                    </button>
+                  ) : (
+                    <span className="font-bold text-slate-600 dark:text-slate-300 flex items-center gap-1 text-sm">
+                      {authorName}
+                    </span>
+                  )}
                 </div>
 
                 {/* 2. Tên nhà đăng */}

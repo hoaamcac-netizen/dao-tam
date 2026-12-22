@@ -1,5 +1,7 @@
 import React, { useState } from 'react';
 import { Novel, UserProfile, NovelReport } from '../types';
+import { checkIsAdmin } from '../firebase/config';
+import { getDisplayAuthor } from '../utils/displayAuthor';
 import { 
   X, 
   AlertTriangle, 
@@ -145,7 +147,7 @@ export const ReportNovelModal: React.FC<ReportNovelModalProps> = ({
                 {novel.title}
               </div>
               <div className="text-xs text-slate-500 dark:text-slate-400 truncate mt-0.5">
-                Tác giả: <strong className="text-pink-600 dark:text-sky-300">{novel.author}</strong>
+                Tác giả: <strong className="text-pink-600 dark:text-sky-300">{getDisplayAuthor(novel.author, checkIsAdmin(user?.email))}</strong>
                 {novel.editor ? ` • Edit: ${novel.editor}` : ''}
               </div>
               <div className="text-[11px] text-slate-400 mt-0.5">

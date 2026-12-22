@@ -6,6 +6,8 @@ import {
   readLocalSavedNovelsFromStorage,
 } from '../firebase/services';
 import { normalizeStoryId } from '../utils/rulesAndVoices';
+import { checkIsAdmin } from '../firebase/config';
+import { getDisplayAuthor } from '../utils/displayAuthor';
 import { safeGetItem, safeJsonParse } from '../utils/safeStorage';
 
 interface SavedNovelsModalProps {
@@ -313,7 +315,7 @@ export const SavedNovelsModal: React.FC<SavedNovelsModalProps> = ({
                         {entry.title}
                       </h4>
                     </div>
-                    <p className="text-[11px] text-slate-500 mt-1 truncate">{entry.author}</p>
+                    <p className="text-[11px] text-slate-500 mt-1 truncate">{getDisplayAuthor(entry.author, checkIsAdmin(user?.email))}</p>
                     <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
                       <span className="inline-block px-1.5 py-0.5 rounded text-[10px] font-semibold bg-slate-100 dark:bg-slate-700 text-slate-600 dark:text-slate-300">
                         {entry.totalChapters} chương

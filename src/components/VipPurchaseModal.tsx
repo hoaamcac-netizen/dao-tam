@@ -1,6 +1,8 @@
 import React, { useState, useMemo } from 'react';
 import { Novel, Chapter, UserProfile } from '../types';
 import { calculateFullBookPricing, formatXu } from '../utils/rulesAndVoices';
+import { checkIsAdmin } from '../firebase/config';
+import { getDisplayAuthor } from '../utils/displayAuthor';
 import {
   X,
   Lock,
@@ -156,7 +158,7 @@ export const VipPurchaseModal: React.FC<VipPurchaseModalProps> = ({
               {novel.title}
             </h4>
             <div className="text-xs text-pink-700 dark:text-pink-300 font-bold mt-0.5">
-              Tác giả: {novel.author}
+              Tác giả: {getDisplayAuthor(novel.author, checkIsAdmin(user?.email))}
               {novel.editor ? ` • Editor: ${novel.editor}` : ''}
             </div>
             <div className="text-[11px] text-slate-600 dark:text-slate-300 font-medium mt-1 flex items-center gap-2 flex-wrap">

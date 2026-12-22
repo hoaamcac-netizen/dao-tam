@@ -1,6 +1,8 @@
 import React, { useState } from 'react';
 import { Novel, UserProfile } from '../types';
 import { X, Heart, Eye, BookOpen, ExternalLink, Search } from 'lucide-react';
+import { checkIsAdmin } from '../firebase/config';
+import { getDisplayAuthor } from '../utils/displayAuthor';
 
 interface InterestedNovelsModalProps {
   isOpen: boolean;
@@ -117,7 +119,7 @@ export const InterestedNovelsModal: React.FC<InterestedNovelsModalProps> = ({
                     {novel.title}
                   </h4>
                   <p className="text-[11px] text-slate-500 truncate mt-0.5">
-                    Tác giả: {novel.author}
+                    Tác giả: {getDisplayAuthor(novel.author, checkIsAdmin(user?.email))}
                   </p>
                   <div className="mt-2 pt-2 border-t border-slate-100 dark:border-slate-700/60 flex items-center justify-between text-[11px] text-slate-400">
                     <span>{novel?.chapters?.length || novel?.totalChapters || 0} chương</span>
