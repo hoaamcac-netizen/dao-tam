@@ -27,7 +27,13 @@ import { DaoTamLogo } from './DaoTamLogo';
 import { UserDropdown } from './UserDropdown';
 import { INITIAL_HOT_GENRES } from '../data/genres';
 import { auth, checkIsAdmin } from '../firebase/config';
-import { resetUserUnreadNotifCount } from '../firebase/services';
+import {
+  resetUserUnreadNotifCount,
+  getLastNotificationFetchError,
+  mergeNotificationsLists,
+  toNotificationTimestampMs,
+  type NotificationIndexErrorInfo,
+} from '../firebase/services';
 import { PWAHeaderInstallButton } from './PWAInstallPrompt';
 import { FilterMenu } from './FilterMenu';
 import type { CategoryFilterId } from '../data/genreConfig';
@@ -150,6 +156,8 @@ export const Header: React.FC<HeaderProps> = ({
   const [isGenreDropdownOpen, setIsGenreDropdownOpen] = useState(false);
   const [isNotifDropdownOpen, setIsNotifDropdownOpen] = useState(false);
   const [isNotifLoading, setIsNotifLoading] = useState(false);
+  const [notifIndexError, setNotifIndexError] = useState<NotificationIndexErrorInfo | null>(null);
+  const [freshBellNotifs, setFreshBellNotifs] = useState<AppNotification[] | null>(null);
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
   const [isSearchFocused, setIsSearchFocused] = useState(false);
   const [isMobileSearchOpen, setIsMobileSearchOpen] = useState(false);
@@ -160,6 +168,8 @@ export const Header: React.FC<HeaderProps> = ({
   const notifDropdownRef = useRef<HTMLDivElement>(null);
   const searchContainerRef = useRef<HTMLDivElement>(null);
   const mobileSearchRef = useRef<HTMLDivElement>(null);
+  const prevUnreadNotifRef = useRef<number>(0);
+  const isNotifRefreshingRef = useRef<boolean>(false);
 
   // BẮT BUỘC: Chỉ cấp quyền Admin cho ĐÚNG 2 email: hoaamcac@gmail.com và meoyeutien22@gmail.com
   const isStrictAdmin = checkIsAdmin(user?.email);
@@ -169,6 +179,52 @@ export const Header: React.FC<HeaderProps> = ({
   // Tối ưu 0 Reads tại Header: sử dụng trực tiếp pendingCount truyền từ App (không gọi lặp 5 truy vấn getDocs ở Header)
   const totalAlerts = pendingCount;
   const alertBadgeLabel = totalAlerts > 99 ? '99+' : String(totalAlerts);
+
+  const currentUser = authCurrentUser && authCurrentUser.id !== 'guest' ? authCurrentUser : user;
+  const currentUserId = currentUser && currentUser.id !== 'guest' ? String(currentUser.id) : '';
+  // Số đỏ trên biểu tượng chuông đọc trực tiếp từ currentUser.unreadNotifCount (AuthContext realtime), KHÔNG đếm mảng notifications cục bộ
+  const unreadNotifCount =
+    currentUser && currentUser.id !== 'guest'
+      ? Math.max(0, Number(currentUser.unreadNotifCount ?? 0))
+      : 0;
+
+  const notifications: AppNotification[] = React.useMemo(() => {
+    const profileNotifs = Array.isArray(currentUser?.notifications) ? currentUser.notifications : [];
+    const merged = mergeNotificationsLists(profileNotifs, Array.isArray(freshBellNotifs) ? freshBellNotifs : []);
+    return merged.slice(0, 20);
+  }, [currentUser?.notifications, freshBellNotifs]);
+
+  const loadFreshNotificationsOnce = React.useCallback(async () => {
+    const fetchHandler = onRefreshNotifications || refreshAuthNotifications || onOpenNotificationsBell;
+    if (!fetchHandler || isNotifRefreshingRef.current) return;
+    isNotifRefreshingRef.current = true;
+    setIsNotifLoading(true);
+    try {
+      const result = await fetchHandler();
+      if (Array.isArray(result)) {
+        setFreshBellNotifs(result.slice(0, 20));
+      }
+      setNotifIndexError(getLastNotificationFetchError());
+    } finally {
+      isNotifRefreshingRef.current = false;
+      setIsNotifLoading(false);
+    }
+  }, [onRefreshNotifications, refreshAuthNotifications, onOpenNotificationsBell]);
+
+  // Xóa cache tạm trong Header khi đổi tài khoản / đăng xuất
+  useEffect(() => {
+    setFreshBellNotifs(null);
+    setNotifIndexError(null);
+    prevUnreadNotifRef.current = 0;
+  }, [currentUserId]);
+
+  // Nếu có thông báo mới (badge tăng) trong lúc dropdown đang mở -> tải lại đúng 1 lần (deps nguyên thủy, không lặp)
+  useEffect(() => {
+    if (isNotifDropdownOpen && unreadNotifCount > prevUnreadNotifRef.current) {
+      void loadFreshNotificationsOnce();
+    }
+    prevUnreadNotifRef.current = unreadNotifCount;
+  }, [isNotifDropdownOpen, unreadNotifCount]);
 
   // Instant live search matches (strictly title and author, accent-insensitive)
   const liveSearchResults = React.useMemo(() => {
@@ -232,13 +288,6 @@ export const Header: React.FC<HeaderProps> = ({
   }, []);
 
   const activeGenreList = Array.isArray(genres) && (genres?.length || 0) > 0 ? genres : (INITIAL_HOT_GENRES || []);
-  const currentUser = authCurrentUser && authCurrentUser.id !== 'guest' ? authCurrentUser : user;
-  const notifications: AppNotification[] = Array.isArray(currentUser?.notifications) ? currentUser.notifications : [];
-  // Số đỏ trên biểu tượng chuông đọc trực tiếp từ currentUser.unreadNotifCount (AuthContext realtime), KHÔNG đếm mảng notifications cục bộ
-  const unreadNotifCount =
-    currentUser && currentUser.id !== 'guest'
-      ? Math.max(0, Number(currentUser.unreadNotifCount ?? 0))
-      : 0;
   const hasUnreadItemsInList = (notifications || []).some((n) => !n?.isRead);
 
   const activeCategoryId: CategoryFilterId = isShortStoryActive
@@ -465,15 +514,7 @@ export const Header: React.FC<HeaderProps> = ({
                       currentUser.email
                     ).catch(() => {});
                   }
-                  const fetchHandler = onRefreshNotifications || refreshAuthNotifications || onOpenNotificationsBell;
-                  if (fetchHandler) {
-                    setIsNotifLoading(true);
-                    try {
-                      await fetchHandler();
-                    } finally {
-                      setIsNotifLoading(false);
-                    }
-                  }
+                  await loadFreshNotificationsOnce();
                 }
               }}
               className="relative w-9 h-9 sm:w-auto sm:h-auto p-2 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:text-pink-600 dark:hover:text-pink-400 transition-all cursor-pointer shadow-2xs flex items-center justify-center"
@@ -512,6 +553,24 @@ export const Header: React.FC<HeaderProps> = ({
                 </div>
 
                 <div className="flex-1 min-h-0 max-h-[60vh] sm:max-h-80 overflow-y-auto overscroll-contain divide-y divide-slate-100 dark:divide-slate-800">
+                  {notifIndexError && isAdmin && (
+                    <div className="px-3.5 py-2.5 bg-amber-50 dark:bg-amber-950/60 border-b border-amber-200 dark:border-amber-800 text-[11px] font-semibold text-amber-900 dark:text-amber-200 leading-snug">
+                      <span>{notifIndexError.message}</span>
+                      {notifIndexError.missingIndexUrl && (
+                        <>
+                          {' '}
+                          <a
+                            href={notifIndexError.missingIndexUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="underline font-bold text-amber-950 dark:text-amber-100 hover:text-pink-600"
+                          >
+                            Tạo Index
+                          </a>
+                        </>
+                      )}
+                    </div>
+                  )}
                   {isNotifLoading && (notifications?.length || 0) === 0 ? (
                     <div className="p-6 text-center text-xs text-slate-500 dark:text-slate-400">
                       Đang tải thông báo...
@@ -552,8 +611,12 @@ export const Header: React.FC<HeaderProps> = ({
                           <div className="flex-1 min-w-0 space-y-1">
                             <div className="font-bold text-slate-900 dark:text-white flex items-start justify-between gap-2">
                               <span className="break-words leading-snug">{n.title}</span>
-                              <span className="text-[10px] font-normal text-slate-400 flex-shrink-0 mt-0.5">
-                                {new Date(n.createdAt).toLocaleDateString('vi-VN')}
+                              <span className="text-[10px] font-normal text-slate-400 flex-shrink-0 mt-0.5 tabular-nums">
+                                {(() => {
+                                  const ts = toNotificationTimestampMs(n.createdAt);
+                                  if (!ts) return '';
+                                  return new Date(ts).toLocaleDateString('vi-VN');
+                                })()}
                               </span>
                             </div>
                             <p className="text-slate-600 dark:text-slate-300 text-[11px] leading-relaxed break-words whitespace-normal">

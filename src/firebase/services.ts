@@ -1381,6 +1381,53 @@ export async function syncUserProfile(firebaseUser: FirebaseUser): Promise<UserP
   }
 }
 
+export interface NotificationIndexErrorInfo {
+  message: string;
+  missingIndexUrl: string | null;
+}
+
+let lastNotificationFetchError: NotificationIndexErrorInfo | null = null;
+
+export function getLastNotificationFetchError(): NotificationIndexErrorInfo | null {
+  return lastNotificationFetchError;
+}
+
+/**
+ * Chuẩn hóa an toàn mọi kiểu thời gian (number ms/giây, Firestore Timestamp, Date, ISO/numeric string)
+ * về Unix timestamp (milliseconds). Trả về 0 nếu không hợp lệ để tránh NaN làm hỏng thứ tự sắp xếp.
+ */
+export function toNotificationTimestampMs(value: any): number {
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    if (value <= 0) return 0;
+    return value < 1e11 ? Math.round(value * 1000) : value;
+  }
+  if (value && typeof value.toMillis === 'function') {
+    const ms = Number(value.toMillis());
+    return Number.isFinite(ms) && ms > 0 ? ms : 0;
+  }
+  if (value && typeof value.seconds === 'number' && Number.isFinite(value.seconds)) {
+    const nanos = typeof value.nanoseconds === 'number' ? value.nanoseconds : 0;
+    return Math.round(value.seconds * 1000 + nanos / 1e6);
+  }
+  if (value instanceof Date) {
+    const ms = value.getTime();
+    return Number.isFinite(ms) && ms > 0 ? ms : 0;
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return 0;
+    if (/^\d+(\.\d+)?$/.test(trimmed)) {
+      const n = Number(trimmed);
+      if (Number.isFinite(n) && n > 0) {
+        return n < 1e11 ? Math.round(n * 1000) : n;
+      }
+    }
+    const parsed = Date.parse(trimmed);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+  }
+  return 0;
+}
+
 /**
  * Hợp nhất danh sách thông báo (từ user doc và collection notifications), loại trùng và sắp xếp mới nhất lên đầu
  */
@@ -1391,25 +1438,31 @@ export function mergeNotificationsLists(
   const byId = new Map<string, UserNotification>();
   for (const item of [...collectionNotifs, ...docNotifs]) {
     if (!item || !item.id) continue;
+    const normalizedCreatedAt = toNotificationTimestampMs(item.createdAt);
     const prev = byId.get(item.id);
     if (!prev) {
-      byId.set(item.id, item);
+      byId.set(item.id, {
+        ...item,
+        createdAt: normalizedCreatedAt,
+      });
     } else {
+      const prevTs = toNotificationTimestampMs(prev.createdAt);
       byId.set(item.id, {
         ...prev,
         ...item,
+        createdAt: Math.max(prevTs, normalizedCreatedAt),
         isRead: Boolean(prev.isRead || item.isRead),
       });
     }
   }
   return Array.from(byId.values()).sort(
-    (a, b) => Number(b.createdAt || 0) - Number(a.createdAt || 0)
+    (a, b) => toNotificationTimestampMs(b.createdAt) - toNotificationTimestampMs(a.createdAt)
   );
 }
 
 /**
  * Đọc tối đa 20 thông báo mới nhất của user từ collection 'notifications' khi mở Chuông
- * (chỉ dùng getDocs 1 lần khi bấm mở chuông, hỗ trợ khớp cả authUid lẫn legacy docId, không dùng onSnapshot)
+ * (chỉ dùng getDocs 1 lần khi bấm mở chuông, hỗ trợ khớp authUid, legacy docId; KHÔNG fallback limit(20) không orderBy).
  */
 export async function fetchUserNotificationsFromCollection(
   userId: string,
@@ -1417,11 +1470,23 @@ export async function fetchUserNotificationsFromCollection(
 ): Promise<UserNotification[]> {
   const currentUser = auth.currentUser;
   if (!currentUser || !userId || userId === 'guest') return [];
+  lastNotificationFetchError = null;
   try {
     const NOTIF_FETCH_LIMIT = 20;
+    const cleanEmail = String(currentUser.email || '').trim().toLowerCase();
+    const legacyEmailDocId =
+      checkIsAdmin(cleanEmail) && cleanEmail.includes('@')
+        ? `usr-${cleanEmail.replace(/[^a-zA-Z0-9]/g, '_')}`
+        : undefined;
     const queryIds = Array.from(
-      new Set([userId, alternateDocId].filter((v): v is string => Boolean(v && v !== 'guest')))
+      new Set(
+        [userId, alternateDocId, legacyEmailDocId].filter(
+          (v): v is string => Boolean(v && v !== 'guest')
+        )
+      )
     );
+    let missingIndexDetected = false;
+
     const snapshots = await Promise.all(
       queryIds.map(async (uid) => {
         try {
@@ -1435,53 +1500,100 @@ export async function fetchUserNotificationsFromCollection(
           );
         } catch (err: any) {
           const code = String(err?.code || '').toLowerCase();
-          const msg = String(err?.message || '').toLowerCase();
-          if (code.includes('failed-precondition') || msg.includes('index')) {
-            return await getDocs(
-              query(
-                collection(db, 'notifications'),
-                where('userId', '==', uid),
-                limit(NOTIF_FETCH_LIMIT)
-              )
-            ).catch(() => null);
+          const rawMsg = String(err?.message || err || '');
+          const msgLower = rawMsg.toLowerCase();
+          if (
+            code.includes('failed-precondition') ||
+            msgLower.includes('index') ||
+            rawMsg.includes('The query requires an index')
+          ) {
+            missingIndexDetected = true;
+            const indexUrlMatch = rawMsg.match(/https:\/\/console\.firebase\.google\.com[^\s"'`)]+/i);
+            const missingIndexUrl = indexUrlMatch ? indexUrlMatch[0] : null;
+            console.error(
+              `====================================================================\n` +
+                `🚨 [FIRESTORE COMPOSITE INDEX REQUIRED - fetchUserNotificationsFromCollection]\n` +
+                `Collection: notifications | Fields: userId ASC, createdAt DESC\n` +
+                `Click trực tiếp vào link bên dưới để tạo Index trên Firebase Console:\n\n` +
+                `${missingIndexUrl || rawMsg}\n` +
+                `====================================================================`
+            );
+            lastNotificationFetchError = {
+              message: 'Thiếu Composite Index Firestore cho danh sách thông báo mới nhất.',
+              missingIndexUrl,
+            };
+            return null;
           }
-          console.warn(`Lỗi query notifications cho userId=${uid}:`, err?.message || err);
+          console.error(`Lỗi query notifications cho userId=${uid}:`, rawMsg);
+          if (!lastNotificationFetchError) {
+            lastNotificationFetchError = {
+              message: rawMsg || 'Không thể tải danh sách thông báo từ máy chủ.',
+              missingIndexUrl: null,
+            };
+          }
           return null;
         }
       })
     );
+
     const mergedMap = new Map<string, UserNotification>();
+    const upsertItem = (rawItem: Record<string, any>, fallbackId: string, fallbackUid: string) => {
+      const itemId = String(rawItem.id || fallbackId || '').trim();
+      if (!itemId) return;
+      const createdAtMs = toNotificationTimestampMs(rawItem.createdAt);
+      const item: UserNotification = {
+        id: itemId,
+        userId: rawItem.userId ? String(rawItem.userId) : fallbackUid,
+        title: String(rawItem.title || 'Thông báo hệ thống'),
+        message: String(rawItem.message || ''),
+        type: (rawItem.type || 'system') as UserNotification['type'],
+        createdAt: createdAtMs,
+        isRead: Boolean(rawItem.isRead),
+        novelId: rawItem.novelId ? String(rawItem.novelId) : undefined,
+      };
+      const existing = mergedMap.get(itemId);
+      if (!existing || toNotificationTimestampMs(item.createdAt) >= toNotificationTimestampMs(existing.createdAt)) {
+        mergedMap.set(itemId, {
+          ...(existing || {}),
+          ...item,
+          isRead: Boolean(existing?.isRead || item.isRead),
+        });
+      }
+    };
+
     for (const snap of snapshots) {
       if (!snap) continue;
       for (const d of snap.docs || []) {
-        const data = d.data() as Record<string, any>;
-        const itemId = String(data.id || d.id);
-        const createdAtMs =
-          typeof data.createdAt === 'number'
-            ? data.createdAt
-            : data.createdAt?.toMillis?.() ||
-              (typeof data.createdAt?.seconds === 'number' ? data.createdAt.seconds * 1000 : Date.now());
-        const item: UserNotification = {
-          id: itemId,
-          userId: data.userId ? String(data.userId) : userId,
-          title: String(data.title || 'Thông báo hệ thống'),
-          message: String(data.message || ''),
-          type: (data.type || 'system') as UserNotification['type'],
-          createdAt: Number(createdAtMs || Date.now()),
-          isRead: Boolean(data.isRead),
-          novelId: data.novelId ? String(data.novelId) : undefined,
-        };
-        const existing = mergedMap.get(itemId);
-        if (!existing || Number(item.createdAt || 0) > Number(existing.createdAt || 0)) {
-          mergedMap.set(itemId, item);
+        upsertItem((d.data() || {}) as Record<string, any>, d.id, userId);
+      }
+    }
+
+    // Nếu thiếu Composite Index (KHÔNG chạy fallback limit(20) thiếu orderBy vì sẽ cắt mất thông báo mới 23-24/12):
+    // Đọc tạm mảng notifications trong users/{docId} (1 doc read) để lấy các thông báo mới đã được ghi kèm user doc.
+    if (missingIndexDetected) {
+      const userDocSnaps = await Promise.all(
+        queryIds.map((docId) => getDoc(doc(db, 'users', docId)).catch(() => null))
+      );
+      for (const userSnap of userDocSnaps) {
+        if (!userSnap || !userSnap.exists()) continue;
+        const userDocData = (userSnap.data() || {}) as Record<string, any>;
+        const arr = Array.isArray(userDocData.notifications) ? userDocData.notifications : [];
+        for (const rawNotif of arr) {
+          if (!rawNotif || typeof rawNotif !== 'object') continue;
+          upsertItem(rawNotif as Record<string, any>, String(rawNotif.id || ''), userSnap.id);
         }
       }
     }
+
     return Array.from(mergedMap.values())
-      .sort((a, b) => Number(b.createdAt || 0) - Number(a.createdAt || 0))
+      .sort((a, b) => toNotificationTimestampMs(b.createdAt) - toNotificationTimestampMs(a.createdAt))
       .slice(0, NOTIF_FETCH_LIMIT);
-  } catch (err) {
+  } catch (err: any) {
     console.error('Lỗi tải notifications collection:', err);
+    lastNotificationFetchError = {
+      message: err?.message || 'Lỗi tải danh sách thông báo.',
+      missingIndexUrl: null,
+    };
     return [];
   }
 }
@@ -2015,13 +2127,16 @@ export async function grantStoryAccessToUserByAdmin(params: {
 
     const receiverUid = String(userData.uid || targetUserId).trim();
     const receiverEmail = String(userData.email || '').trim().toLowerCase();
-    await setDoc(notifDocRef, {
-      ...notifItem,
-      userId: receiverUid,
-      targetDocId: targetUserId,
-      grantedIds: idsToGrant,
-      adminEmail: adminEmail.toLowerCase().trim(),
-    }).catch((err) => console.error('Lỗi ghi notification grantStoryAccessToUserByAdmin:', err));
+    await setDoc(
+      notifDocRef,
+      cleanUndefinedFields({
+        ...notifItem,
+        userId: receiverUid,
+        targetDocId: targetUserId,
+        grantedIds: idsToGrant,
+        adminEmail: adminEmail.toLowerCase().trim(),
+      })
+    ).catch((err) => console.error('Lỗi ghi notification grantStoryAccessToUserByAdmin:', err));
     await syncAlternateUnreadNotifCount(targetUserId, receiverUid, 1, receiverEmail);
 
     return { grantedIds: idsToGrant, notifItem };
