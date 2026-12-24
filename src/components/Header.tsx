@@ -330,14 +330,41 @@ export const Header: React.FC<HeaderProps> = ({
       </div>
 
       {/* Main Navigation Bar */}
-      <div className="max-w-7xl mx-auto px-2 sm:px-6 lg:px-8 min-h-14 sm:min-h-16 py-1.5 flex items-center justify-between gap-2 flex-wrap">
-        {/* Brand Logo: ĐẠO TÂM */}
-        <div 
-          onClick={onHomeClick}
-          className="cursor-pointer flex-shrink-0"
-          title="Về Trang Chủ Đạo Tâm"
-        >
-          <DaoTamLogo size="md" />
+      <div className="max-w-7xl mx-auto px-2 sm:px-6 lg:px-8 min-h-14 sm:min-h-16 py-1.5 flex items-center justify-between gap-1.5 sm:gap-2 flex-nowrap md:flex-wrap">
+        {/* Left Group: Brand Logo + Mobile 'Thể loại' button sát bên phải logo */}
+        <div className="flex items-center gap-1.5 shrink-0">
+          <div
+            onClick={onHomeClick}
+            className="cursor-pointer flex-shrink-0"
+            title="Về Trang Chủ Đạo Tâm"
+          >
+            <DaoTamLogo size="md" className="[&_img]:h-8 [&_img]:sm:h-10 [&_img]:md:h-12" />
+          </div>
+
+          <div ref={mobileGenreRef} className="md:hidden shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                setIsGenreDropdownOpen((prev) => {
+                  const next = !prev;
+                  if (next) setIsMobileMenuOpen(false);
+                  return next;
+                });
+              }}
+              aria-expanded={isGenreDropdownOpen}
+              aria-label="Chọn thể loại"
+              className={`px-2.5 py-1.5 text-xs font-medium whitespace-nowrap rounded-full border flex items-center gap-1 transition cursor-pointer ${
+                isGenreDropdownOpen
+                  ? 'bg-pink-600 text-white border-pink-500 shadow-sm'
+                  : selectedGenre
+                  ? 'bg-pink-50 dark:bg-pink-950/60 text-pink-700 dark:text-pink-300 border-pink-300 dark:border-pink-700'
+                  : 'bg-slate-100/90 dark:bg-slate-800/90 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700 hover:bg-slate-200/80 dark:hover:bg-slate-700'
+              }`}
+            >
+              <Layers className="w-3.5 h-3.5 shrink-0" />
+              <span>Thể loại</span>
+            </button>
+          </div>
         </div>
 
         {/* Navigation items (Trang chủ, Truyện mới, Hoàn thành, Thể loại) */}
@@ -459,8 +486,8 @@ export const Header: React.FC<HeaderProps> = ({
           </div>
         </nav>
 
-        {/* Action Controls - Mobile ưu tiên Logo, Thông báo, Darkmode, Admin (nếu có quyền), Avatar & Hamburger Menu */}
-        <div className="flex items-center gap-2 flex-shrink-0">
+        {/* Action Controls - Mobile ưu tiên Logo, Thể loại | Thông báo, Darkmode, Admin (nếu có quyền), Avatar & Hamburger Menu */}
+        <div className="flex items-center gap-1 sm:gap-1.5 md:gap-2 shrink-0">
           
           {/* Nút Điểm Danh Hằng Ngày trên PC (md:+) — Nếu là 1 trong 2 Admin: return null (ẩn hoàn toàn) */}
           {(() => {
@@ -517,7 +544,7 @@ export const Header: React.FC<HeaderProps> = ({
                   await loadFreshNotificationsOnce();
                 }
               }}
-              className="relative w-9 h-9 sm:w-auto sm:h-auto p-2 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:text-pink-600 dark:hover:text-pink-400 transition-all cursor-pointer shadow-2xs flex items-center justify-center"
+              className="relative w-8 h-8 sm:w-9 sm:h-9 md:w-auto md:h-auto p-1.5 sm:p-2 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:text-pink-600 dark:hover:text-pink-400 transition-all cursor-pointer shadow-2xs flex items-center justify-center"
               title="Thông báo hệ thống"
             >
               <Bell className="w-4 h-4" />
@@ -648,7 +675,7 @@ export const Header: React.FC<HeaderProps> = ({
           <button
             type="button"
             onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}
-            className={`flex w-9 h-9 sm:w-auto sm:h-auto p-2 sm:px-3 sm:py-1.5 rounded-full sm:rounded-xl text-xs font-bold items-center justify-center gap-1.5 transition-all cursor-pointer shadow-xs flex-shrink-0 ${
+            className={`flex w-8 h-8 sm:w-9 sm:h-9 md:w-auto md:h-auto p-1.5 sm:p-2 md:px-3 md:py-1.5 rounded-full md:rounded-xl text-xs font-bold items-center justify-center gap-1.5 transition-all cursor-pointer shadow-xs flex-shrink-0 ${
               theme === 'dark'
                 ? 'bg-slate-800 text-pink-300 border border-pink-500/40 hover:bg-slate-700 hover:text-white'
                 : 'bg-amber-50 text-amber-700 border border-amber-200/60 hover:bg-amber-100 hover:text-amber-800'
@@ -658,12 +685,12 @@ export const Header: React.FC<HeaderProps> = ({
             {theme === 'dark' ? (
               <>
                 <Moon className="w-4 h-4 text-pink-400" />
-                <span className="hidden sm:inline text-[11px] font-bold">Ban Đêm</span>
+                <span className="hidden md:inline text-[11px] font-bold">Ban Đêm</span>
               </>
             ) : (
               <>
                 <Sun className="w-4 h-4 text-amber-500" />
-                <span className="hidden sm:inline text-[11px] font-bold">Ban Ngày</span>
+                <span className="hidden md:inline text-[11px] font-bold">Ban Ngày</span>
               </>
             )}
           </button>
@@ -681,7 +708,7 @@ export const Header: React.FC<HeaderProps> = ({
             </div>
           ) : (
             /* Đã đăng nhập: Hiện nút Admin (nếu thuộc 2 email Admin) + Avatar Dropdown LUÔN HIỂN THỊ ở góc phải Mobile */
-            <div className="flex items-center gap-2 flex-shrink-0">
+            <div className="flex items-center gap-1 sm:gap-1.5 md:gap-2 flex-shrink-0">
               {isAdmin && (
                 <>
                   {/* PC (md:, lg:) nút Admin */}
@@ -705,7 +732,7 @@ export const Header: React.FC<HeaderProps> = ({
                     type="button"
                     onClick={onOpenAdmin}
                     aria-label="Mở trang Quản trị Admin"
-                    className="md:hidden relative w-9 h-9 p-1.5 rounded-xl bg-pink-50 dark:bg-pink-950/50 text-pink-600 dark:text-pink-300 border border-pink-200 dark:border-pink-800 flex items-center justify-center transition active:scale-95 cursor-pointer flex-shrink-0 overflow-visible"
+                    className="md:hidden relative w-8 h-8 sm:w-9 sm:h-9 p-1.5 rounded-xl bg-pink-50 dark:bg-pink-950/50 text-pink-600 dark:text-pink-300 border border-pink-200 dark:border-pink-800 flex items-center justify-center transition active:scale-95 cursor-pointer flex-shrink-0 overflow-visible"
                     title="Quản trị hệ thống"
                   >
                     <ShieldCheck className="w-5 h-5" />
@@ -753,10 +780,16 @@ export const Header: React.FC<HeaderProps> = ({
           {/* Nút Hamburger Menu trên Mobile (< md) để gom điều hướng phụ tránh vỡ khung */}
           <button
             type="button"
-            onClick={() => setIsMobileMenuOpen((prev) => !prev)}
+            onClick={() => {
+              setIsMobileMenuOpen((prev) => {
+                const next = !prev;
+                if (next) setIsGenreDropdownOpen(false);
+                return next;
+              });
+            }}
             aria-label={isMobileMenuOpen ? 'Đóng menu' : 'Mở menu'}
             aria-expanded={isMobileMenuOpen}
-            className="md:hidden relative w-9 h-9 p-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 flex items-center justify-center transition active:scale-95 cursor-pointer flex-shrink-0"
+            className="md:hidden relative w-8 h-8 sm:w-9 sm:h-9 p-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 flex items-center justify-center transition active:scale-95 cursor-pointer flex-shrink-0"
           >
             {isMobileMenuOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
             {!isMobileMenuOpen && unreadChatCount > 0 && (
@@ -816,19 +849,6 @@ export const Header: React.FC<HeaderProps> = ({
               <CheckCircle2 className="w-3.5 h-3.5" />
               <span>Hoàn thành</span>
             </button>
-            <div ref={mobileGenreRef}>
-              <button
-                type="button"
-                onClick={() => {
-                  setIsGenreDropdownOpen((prev) => !prev);
-                  setIsMobileMenuOpen(false);
-                }}
-                className="px-3 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-slate-200 text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
-              >
-                <Layers className="w-3.5 h-3.5 text-pink-600" />
-                <span>{selectedGenre || 'Thể loại'}</span>
-              </button>
-            </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -888,11 +908,11 @@ export const Header: React.FC<HeaderProps> = ({
         </div>
       )}
 
-      {/* Khối Dropdown 'Thể loại' dành riêng cho Mobile (Yêu cầu bắt buộc 4) */}
+      {/* Khối Dropdown 'Thể loại' dành riêng cho Mobile */}
       {isGenreDropdownOpen && (
-        <div 
+        <div
           ref={mobileGenreDropdownMenuRef}
-          className="md:hidden absolute left-0 w-full z-50 top-full bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-200 border-b border-slate-200 dark:border-slate-800 shadow-2xl p-4 max-h-[75vh] overflow-y-auto animate-in fade-in slide-in-from-top-2 duration-150 scrollbar-thin"
+          className="md:hidden absolute left-3 right-3 z-[60] top-full mt-1.5 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-200 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-2xl p-4 max-h-[65vh] overflow-y-auto animate-in fade-in slide-in-from-top-2 duration-150 scrollbar-thin"
         >
           <div className="flex items-center justify-between pb-2.5 mb-3 border-b border-slate-100 dark:border-slate-800">
             <span className="text-xs font-bold text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
