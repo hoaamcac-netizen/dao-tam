@@ -2,7 +2,7 @@ import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react'
 import { Novel, UserProfile } from '../types';
 import { Trophy, Sparkles, ChevronLeft, ChevronRight } from 'lucide-react';
 import StoryCard, { StoryCardNovel } from './StoryCard';
-import { isNovelPubliclyVisible } from '../utils/rulesAndVoices';
+import { isNovelPubliclyVisible, isNovelScheduledInFuture } from '../utils/rulesAndVoices';
 
 export type MainCategoryLabel = 'Đam Mỹ' | 'Truyện Nam' | 'Truyện Nữ';
 
@@ -83,13 +83,14 @@ export const TopNominatedSection: React.FC<TopNominatedSectionProps> = ({
   novels,
   onSelectNovel,
 }) => {
-  // Sắp xếp theo số lượt đề cử/hoa giảm dần và lấy top 12
+  const nowMs = useMemo(() => Date.now(), []);
+  // Sắp xếp theo số lượt đề cử/hoa giảm dần và lấy top 12 (loại bỏ truyện ẩn và chưa tới giờ đăng)
   const top12Novels = useMemo(() => {
     return [...(novels || [])]
-      .filter((n) => isNovelPubliclyVisible(n))
+      .filter((n) => n && n.isHidden !== true && !isNovelScheduledInFuture(n, nowMs) && isNovelPubliclyVisible(n, nowMs))
       .sort((a, b) => (b.flowerCount || 0) - (a.flowerCount || 0))
       .slice(0, 12);
-  }, [novels]);
+  }, [novels, nowMs]);
 
   const [mobileSlide, setMobileSlide] = useState<number>(0);
   const [desktopSlide, setDesktopSlide] = useState<number>(0);

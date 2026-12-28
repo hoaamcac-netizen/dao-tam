@@ -107,6 +107,9 @@ export interface Novel {
   mp3HangNgaCount?: number;
   latestPublishAt?: number;
   scheduledPublishAt?: number | null;
+  scheduledAt?: number | string | { toMillis?: () => number; seconds?: number } | null;
+  publishAt?: number | string | { toMillis?: () => number; seconds?: number } | null;
+  releaseAt?: number | string | { toMillis?: () => number; seconds?: number } | null;
   latestPublicUpdate?: number;
   publicChapterCount?: number;
   flowerCount?: number; // Số hoa được bạn đọc và BQT đề cử

@@ -36,6 +36,7 @@ import {
   isChapterScheduledPending,
   computeNovelChapterScheduleSummary,
   isNovelPubliclyVisible,
+  isNovelScheduledInFuture,
   getNovelEffectiveSortTime,
   isUserOwnerOrAdmin,
   getChapterPublishAt,
@@ -4175,7 +4176,8 @@ function DaoTamApp() {
         if (n.id !== novelId) return n;
         const patched = patchChaptersList(n.chapters) || [];
         const flags = deriveVoiceFlags(patched, n);
-        return { ...n, ...flags, chapters: patched, updatedAt: Date.now() };
+        // CHỈ cập nhật audio — KHÔNG ghi đè updatedAt / lịch hẹn giờ / trạng thái công khai
+        return { ...n, ...flags, chapters: patched };
       });
       saveNovelsToStorage(next);
       return next;
@@ -4185,13 +4187,13 @@ function DaoTamApp() {
       if (!prev || prev.id !== novelId) return prev;
       const patched = patchChaptersList(prev.chapters) || [];
       const flags = deriveVoiceFlags(patched, prev);
-      return { ...prev, ...flags, chapters: patched, updatedAt: Date.now() };
+      return { ...prev, ...flags, chapters: patched };
     });
     setEditingNovel((prev) => {
       if (!prev || prev.id !== novelId) return prev;
       const patched = patchChaptersList(prev.chapters) || [];
       const flags = deriveVoiceFlags(patched, prev);
-      return { ...prev, ...flags, chapters: patched, updatedAt: Date.now() };
+      return { ...prev, ...flags, chapters: patched };
     });
     setSelectedChapter((prev) =>
       prev &&
@@ -4300,7 +4302,8 @@ function DaoTamApp() {
         if (n.id !== novelId) return n;
         const patched = patchChaptersList(n.chapters) || [];
         const flags = deriveBatchFlags(patched, n);
-        return { ...n, ...flags, chapters: patched, updatedAt: Date.now() };
+        // CHỈ cập nhật audio — KHÔNG ghi đè updatedAt / lịch hẹn giờ / trạng thái công khai
+        return { ...n, ...flags, chapters: patched };
       });
       saveNovelsToStorage(next);
       return next;
@@ -4310,13 +4313,13 @@ function DaoTamApp() {
       if (!prev || prev.id !== novelId) return prev;
       const patched = patchChaptersList(prev.chapters) || [];
       const flags = deriveBatchFlags(patched, prev);
-      return { ...prev, ...flags, chapters: patched, updatedAt: Date.now() };
+      return { ...prev, ...flags, chapters: patched };
     });
     setEditingNovel((prev) => {
       if (!prev || prev.id !== novelId) return prev;
       const patched = patchChaptersList(prev.chapters) || [];
       const flags = deriveBatchFlags(patched, prev);
-      return { ...prev, ...flags, chapters: patched, updatedAt: Date.now() };
+      return { ...prev, ...flags, chapters: patched };
     });
     setSelectedChapter((prev) => {
       if (!prev) return prev;
@@ -4741,13 +4744,21 @@ function DaoTamApp() {
 
 
 
+  // Lấy mốc thời gian hiện tại 1 lần khi mở trang/đổi tab/đổi mục (không chạy vòng lặp setInterval)
+  const publicFilterNowMs = useMemo(
+    () => Date.now(),
+    [currentTab, currentNovelPage, selectedMainCategory, selectedGenre, isShortStoryMode]
+  );
+
   // STRICT 4 MAIN CATEGORIES FILTERING (Truyện Nam, Truyện Nữ, Đam Mỹ, Truyện Sáng Tác) & SORTING
   const filteredAndSortedNovels = useMemo(() => {
     let list = Array.isArray(novels) ? [...novels] : [];
 
-    // 0. Lọc trực tiếp ở client (0 Reads): CHỈ hiển thị truyện KHÔNG bị ẩn thủ công VÀ đã có ít nhất 1 chương công khai
-    const nowMs = Date.now();
-    list = list.filter((n) => isNovelPubliclyVisible(n, nowMs));
+    // 0. Lọc trực tiếp ở client (0 Reads): loại bỏ tuyệt đối truyện isHidden === true HOẶC chưa tới giờ hẹn đăng
+    const nowMs = publicFilterNowMs;
+    list = list.filter(
+      (n) => n && n.isHidden !== true && !isNovelScheduledInFuture(n, nowMs) && isNovelPubliclyVisible(n, nowMs)
+    );
 
     // 1. Khi đang có từ khóa tìm kiếm: CHỈ khớp đúng Tên truyện hoặc Tác giả (có dấu / không dấu)
     if (searchQuery.trim()) {
@@ -4837,7 +4848,7 @@ function DaoTamApp() {
     }
 
     return list;
-  }, [novels, selectedMainCategory, selectedGenre, searchQuery, currentTab, isShortStoryMode]);
+  }, [novels, selectedMainCategory, selectedGenre, searchQuery, currentTab, isShortStoryMode, publicFilterNowMs]);
 
   // Phân trang tự động theo màn hình: Desktop 5 cột -> 25 truyện/trang; Mobile 2 cột -> 24 truyện/trang
   const NOVELS_PER_PAGE = isMobileViewport ? 24 : 25;
@@ -5772,7 +5783,9 @@ function DaoTamApp() {
 
               {/* Right Column: TOP 10 TRUYỆN HOT TRONG NGÀY */}
               <Top10HotSidebar
-                novels={(novels || []).filter((n) => isNovelPubliclyVisible(n))}
+                novels={(novels || []).filter(
+                  (n) => n && n.isHidden !== true && !isNovelScheduledInFuture(n, publicFilterNowMs) && isNovelPubliclyVisible(n, publicFilterNowMs)
+                )}
                 onSelectNovel={(n) => handleSelectNovel(n)}
                 onSelectCreator={handleSelectCreator}
               />

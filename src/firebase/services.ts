@@ -61,9 +61,12 @@ import {
   computeNovelChapterScheduleSummary,
   getNovelEffectiveSortTime,
   getNovelLatestPublishAt,
+  getNovelScheduledAtMs,
   isChapterScheduledPending,
   isNovelPubliclyVisible,
+  isNovelScheduledInFuture,
   normalizeStoryId,
+  parseScheduleTimestampMs,
 } from '../utils/rulesAndVoices';
 import {
   safeSetItem,
@@ -4188,17 +4191,31 @@ function normalizeNovelDocMetadata(docSnap: { id: string; data: () => any }): No
 
   const nowMs = Date.now();
   const scheduleSummary = computeNovelChapterScheduleSummary(lightweightChapters, nowMs);
-  const resolvedPublicChapterCount =
-    lightweightChapters.length > 0
-      ? scheduleSummary.publicChapterCount
-      : typeof (novelData as any).publicChapterCount === 'number' && Number.isFinite((novelData as any).publicChapterCount)
-      ? Number((novelData as any).publicChapterCount)
-      : undefined;
-  const rawDocScheduledAt = resolveTimestampMs((novelData as any).scheduledPublishAt) || undefined;
-  const resolvedScheduledPublishAt =
-    lightweightChapters.length > 0
-      ? scheduleSummary.earliestFuturePublishAt ?? (rawDocScheduledAt && rawDocScheduledAt > nowMs ? rawDocScheduledAt : null)
-      : rawDocScheduledAt ?? ((novelData as any).scheduledPublishAt === null ? null : undefined);
+  const rawDocScheduledPublishAt = parseScheduleTimestampMs((novelData as any).scheduledPublishAt);
+  const rawDocScheduledAt = parseScheduleTimestampMs((novelData as any).scheduledAt);
+  const rawDocPublishAt = parseScheduleTimestampMs((novelData as any).publishAt);
+  const rawDocReleaseAt = parseScheduleTimestampMs((novelData as any).releaseAt);
+  const normalizedNovelScheduleMs = getNovelScheduledAtMs(novelData);
+  const isDocFutureScheduled = isNovelScheduledInFuture(
+    {
+      ...novelData,
+      chapters: lightweightChapters,
+      scheduledPublishAt: rawDocScheduledPublishAt ?? null,
+    },
+    nowMs
+  );
+  const resolvedPublicChapterCount = isDocFutureScheduled
+    ? 0
+    : lightweightChapters.length > 0
+    ? scheduleSummary.publicChapterCount
+    : typeof (novelData as any).publicChapterCount === 'number' && Number.isFinite((novelData as any).publicChapterCount)
+    ? Number((novelData as any).publicChapterCount)
+    : undefined;
+  const resolvedScheduledPublishAt = isDocFutureScheduled
+    ? normalizedNovelScheduleMs ?? scheduleSummary.earliestFuturePublishAt ?? null
+    : lightweightChapters.length > 0
+    ? scheduleSummary.earliestFuturePublishAt ?? (rawDocScheduledPublishAt && rawDocScheduledPublishAt > nowMs ? rawDocScheduledPublishAt : null)
+    : normalizedNovelScheduleMs ?? ((novelData as any).scheduledPublishAt === null ? null : undefined);
   const resolvedLatestPublicUpdate =
     resolveTimestampMs((novelData as any).latestPublicUpdate) || undefined;
 
@@ -4278,6 +4295,9 @@ function normalizeNovelDocMetadata(docSnap: { id: string; data: () => any }): No
     latestPublishAt,
     ...(resolvedPublicChapterCount !== undefined ? { publicChapterCount: resolvedPublicChapterCount } : {}),
     ...(resolvedScheduledPublishAt !== undefined ? { scheduledPublishAt: resolvedScheduledPublishAt } : {}),
+    ...(rawDocScheduledAt !== undefined ? { scheduledAt: rawDocScheduledAt } : {}),
+    ...(rawDocPublishAt !== undefined ? { publishAt: rawDocPublishAt } : {}),
+    ...(rawDocReleaseAt !== undefined ? { releaseAt: rawDocReleaseAt } : {}),
     ...(resolvedLatestPublicUpdate !== undefined ? { latestPublicUpdate: resolvedLatestPublicUpdate } : {}),
   } as Novel;
 }
@@ -4389,10 +4409,11 @@ export async function fetchTop10DailyHotNovelsFromFirestore(forceRefresh: boolea
     }
     const cached = getCachedTop10DailyHotIfFresh();
     if (Array.isArray(cached) && cached.length > 0) {
+      const nowMs = Date.now();
       const top10Cached = sortNovelsByDailyViewsDesc(
-        cached.filter((n) => n && isNovelPubliclyVisible(n))
+        cached.filter((n) => n && !n.isHidden && !isNovelScheduledInFuture(n, nowMs) && isNovelPubliclyVisible(n, nowMs))
       ).slice(0, 10);
-      top10DailyHotMemoryCache = { list: top10Cached, cachedAt: Date.now() };
+      top10DailyHotMemoryCache = { list: top10Cached, cachedAt: nowMs };
       return top10Cached;
     }
   }
@@ -4403,15 +4424,16 @@ export async function fetchTop10DailyHotNovelsFromFirestore(forceRefresh: boolea
 
   inflightTop10DailyHotPromise = (async () => {
     try {
+      const nowMs = Date.now();
       const novelsCol = collection(db, 'novels');
       const snap = await getDocs(query(novelsCol, orderBy('dailyViews', 'desc'), limit(20)));
       const normalized = (snap?.docs || [])
         .map((docSnap) => normalizeNovelDocMetadata(docSnap))
-        .filter((n) => n && n.id && n.title && isNovelPubliclyVisible(n));
+        .filter((n) => n && n.id && n.title && !n.isHidden && !isNovelScheduledInFuture(n, nowMs) && isNovelPubliclyVisible(n, nowMs));
       const top10 = sortNovelsByDailyViewsDesc(normalized).slice(0, 10);
       if (top10.length > 0) {
         saveTop10DailyHotToStorage(top10);
-        top10DailyHotMemoryCache = { list: top10, cachedAt: Date.now() };
+        top10DailyHotMemoryCache = { list: top10, cachedAt: nowMs };
       }
       return top10;
     } catch (error) {
@@ -5347,20 +5369,22 @@ export async function saveNovelToFirestore(
   const audioFlags = computeNovelAudioFlags(chapters, novel);
   const latestPublishAt = getNovelLatestPublishAt(novel, chapters) || undefined;
   const scheduleSummary = computeNovelChapterScheduleSummary(chapters, nowTs);
-  const nextScheduledPublishAt =
-    chapters.length > 0
-      ? scheduleSummary.earliestFuturePublishAt ??
-        (typeof novel.scheduledPublishAt === 'number' && novel.scheduledPublishAt > nowTs
-          ? novel.scheduledPublishAt
-          : null)
-      : novel.scheduledPublishAt ?? null;
-  const resolvedPublicCount =
-    chapters.length > 0
-      ? scheduleSummary.publicChapterCount
-      : typeof novel.publicChapterCount === 'number'
-      ? novel.publicChapterCount
-      : effectiveTotalChapters;
-  const hasPublicRightNow = resolvedPublicCount > 0;
+  const novelScheduledMs = getNovelScheduledAtMs(novel);
+  const isNovelFuture = isNovelScheduledInFuture({ ...novel, chapters }, nowTs);
+  const nextScheduledPublishAt = isNovelFuture
+    ? novelScheduledMs ?? scheduleSummary.earliestFuturePublishAt ?? null
+    : chapters.length > 0
+    ? scheduleSummary.earliestFuturePublishAt ??
+      (novelScheduledMs !== undefined && novelScheduledMs > nowTs ? novelScheduledMs : null)
+    : novelScheduledMs ?? (novel.scheduledPublishAt === null ? null : null);
+  const resolvedPublicCount = isNovelFuture
+    ? 0
+    : chapters.length > 0
+    ? scheduleSummary.publicChapterCount
+    : typeof novel.publicChapterCount === 'number'
+    ? novel.publicChapterCount
+    : effectiveTotalChapters;
+  const hasPublicRightNow = !isNovelFuture && resolvedPublicCount > 0;
   const nextUpdatedAt = hasPublicRightNow
     ? (novel.updatedAt || nowTs)
     : (novel.updatedAt || novel.createdAt || nowTs);
@@ -5488,7 +5512,9 @@ export async function saveNovelWithInitialChaptersBatch(
   const audioFlags = computeNovelAudioFlags(cleanChapters, novel);
   const latestPublishAt = getNovelLatestPublishAt(novel, cleanChapters) || undefined;
   const initScheduleSummary = computeNovelChapterScheduleSummary(cleanChapters, nowTs);
-  const initHasPublic = initScheduleSummary.publicChapterCount > 0;
+  const initNovelScheduledMs = getNovelScheduledAtMs(novel);
+  const initIsFuture = isNovelScheduledInFuture({ ...novel, chapters: cleanChapters }, nowTs);
+  const initHasPublic = !initIsFuture && initScheduleSummary.publicChapterCount > 0;
 
   const novelPayload = cleanUndefinedFields({
     ...novel,
@@ -5498,7 +5524,7 @@ export async function saveNovelWithInitialChaptersBatch(
     totalChapters: effectiveTotal,
     latestChapterTitle: latestInfo.latestChapterTitle,
     latestChapterNumber: latestInfo.latestChapterNumber || effectiveTotal,
-    lastUpdated: 'Vừa xong',
+    lastUpdated: initIsFuture ? 'Đang hẹn giờ' : 'Vừa xong',
     updatedAt: initHasPublic ? nowTs : (novel.updatedAt || novel.createdAt || nowTs),
     lastChapterUpdatedAt: initHasPublic ? (novel.lastChapterUpdatedAt || nowTs) : (novel.lastChapterUpdatedAt || novel.createdAt || nowTs),
     chapters: strippedChapters,
@@ -5520,10 +5546,11 @@ export async function saveNovelWithInitialChaptersBatch(
     youtubeLink: typeof novel.youtubeLink === 'string' ? novel.youtubeLink.trim() : '',
     isYoutubeVipLocked: Boolean(novel.isYoutubeVipLocked),
     latestPublishAt,
-    scheduledPublishAt:
-      initScheduleSummary.earliestFuturePublishAt ??
-      (typeof novel.scheduledPublishAt === 'number' && novel.scheduledPublishAt > nowTs ? novel.scheduledPublishAt : null),
-    publicChapterCount: initScheduleSummary.publicChapterCount,
+    scheduledPublishAt: initIsFuture
+      ? (initNovelScheduledMs ?? initScheduleSummary.earliestFuturePublishAt ?? null)
+      : (initScheduleSummary.earliestFuturePublishAt ??
+        (initNovelScheduledMs !== undefined && initNovelScheduledMs > nowTs ? initNovelScheduledMs : null)),
+    publicChapterCount: initIsFuture ? 0 : initScheduleSummary.publicChapterCount,
     latestPublicUpdate: initHasPublic ? nowTs : novel.latestPublicUpdate,
   });
 
@@ -5953,17 +5980,17 @@ export async function updateChapterAudioUrlInFirestore(
           mp3NamMinhCount: resolvedMaleCount,
           mp3HangNgaCount: resolvedFemaleCount,
         };
+        // CHỈ cập nhật audio & mảng chapters — TUYỆT ĐỐI KHÔNG ghi đè updatedAt / lịch hẹn giờ / publishStatus / publicChapterCount
         await setDoc(
           novelRef,
           {
             chapters: updatedChapters,
             ...syncedMetaPatch,
-            updatedAt: nowTs,
           },
           { merge: true }
         );
       } else {
-        const nextFlags: Record<string, any> = { updatedAt: nowTs };
+        const nextFlags: Record<string, any> = {};
         if (overrideCounts) {
           nextFlags.mp3NamMinhCount = Math.max(0, overrideCounts.mp3NamMinhCount);
           nextFlags.mp3HangNgaCount = Math.max(0, overrideCounts.mp3HangNgaCount);
@@ -5993,7 +6020,9 @@ export async function updateChapterAudioUrlInFirestore(
             : {}),
           ...(typeof nextFlags.hasAudio === 'boolean' ? { hasAudio: nextFlags.hasAudio } : {}),
         };
-        await setDoc(novelRef, nextFlags, { merge: true });
+        if (Object.keys(nextFlags).length > 0) {
+          await setDoc(novelRef, nextFlags, { merge: true });
+        }
       }
     }
     // Cập nhật trực tiếp link mới vào cache localStorage/sessionStorage (0 Reads phát sinh)
@@ -6028,9 +6057,9 @@ export async function ensureNovelAudioVoiceFlagInFirestore(
 ): Promise<void> {
   if (!novelId) return;
   try {
+    // CHỈ bật cờ audio — KHÔNG ghi đè updatedAt / lịch hẹn giờ / publishStatus của truyện
     const payload: Record<string, any> = {
       hasAudio: true,
-      updatedAt: Date.now(),
     };
     if (voice === 'female') {
       payload.hasFemaleAudio = true;
@@ -6207,13 +6236,13 @@ export async function batchUpdateChapterAudioLinksInFirestore(
         mp3HangNgaCount: resolvedFemaleCount,
       };
 
+      // CHỈ cập nhật audio & mảng chapters — TUYỆT ĐỐI KHÔNG ghi đè updatedAt / lịch hẹn giờ / publishStatus / publicChapterCount
       await withTimeout(
         setDoc(
           novelRef,
           {
             chapters: updatedChapters,
             ...syncedMetaPatch,
-            updatedAt: nowTs,
           },
           { merge: true }
         ),
@@ -6227,7 +6256,7 @@ export async function batchUpdateChapterAudioLinksInFirestore(
       const anyFemaleAdded = validItems.some(
         (i) => typeof i.audioUrlFemale === 'string' && i.audioUrlFemale.trim().length > 0
       );
-      const patchFlags: Record<string, any> = { updatedAt: nowTs };
+      const patchFlags: Record<string, any> = {};
       if (overrideCounts) {
         patchFlags.mp3NamMinhCount = Math.max(0, overrideCounts.mp3NamMinhCount);
         patchFlags.mp3HangNgaCount = Math.max(0, overrideCounts.mp3HangNgaCount);
@@ -6254,11 +6283,13 @@ export async function batchUpdateChapterAudioLinksInFirestore(
           : {}),
         ...(typeof patchFlags.hasAudio === 'boolean' ? { hasAudio: patchFlags.hasAudio } : {}),
       };
-      await withTimeout(
-        setDoc(novelRef, patchFlags, { merge: true }),
-        15000,
-        'Đồng bộ cờ giọng MP3 lên truyện'
-      );
+      if (Object.keys(patchFlags).length > 0) {
+        await withTimeout(
+          setDoc(novelRef, patchFlags, { merge: true }),
+          15000,
+          'Đồng bộ cờ giọng MP3 lên truyện'
+        );
+      }
     }
   }
 

@@ -37,7 +37,7 @@ import {
 import { PWAHeaderInstallButton } from './PWAInstallPrompt';
 import { FilterMenu } from './FilterMenu';
 import type { CategoryFilterId } from '../data/genreConfig';
-import { removeVietnameseTones, isNovelPubliclyVisible } from '../utils/rulesAndVoices';
+import { removeVietnameseTones, isNovelPubliclyVisible, isNovelScheduledInFuture } from '../utils/rulesAndVoices';
 import { getDisplayAuthor } from '../utils/displayAuthor';
 import { useAuth } from '../contexts/AuthContext';
 
@@ -233,8 +233,9 @@ export const Header: React.FC<HeaderProps> = ({
     if (!q) return [];
     const qWords = noAccentsQ.split(/\s+/).filter(Boolean);
     const safeNovels = Array.isArray(allNovels) ? allNovels : [];
+    const nowMs = Date.now();
     return safeNovels
-      .filter((n) => n && isNovelPubliclyVisible(n))
+      .filter((n) => n && n.isHidden !== true && !isNovelScheduledInFuture(n, nowMs) && isNovelPubliclyVisible(n, nowMs))
       .filter((novel) => {
         const titleRaw = (novel.title || '').toLowerCase();
         const titleNoAccents = removeVietnameseTones(titleRaw);

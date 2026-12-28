@@ -10,7 +10,7 @@ import {
 import { db } from '../firebase/config';
 import { Novel } from '../types';
 import { safeGetItem, safeJsonParse } from '../utils/safeStorage';
-import { isNovelPubliclyVisible } from '../utils/rulesAndVoices';
+import { isNovelPubliclyVisible, isNovelScheduledInFuture, parseScheduleTimestampMs } from '../utils/rulesAndVoices';
 import { 
   Search, 
   Sparkles, 
@@ -66,6 +66,12 @@ function transformDocToNovel(docSnap: QueryDocumentSnapshot<DocumentData>): Nove
     lastChapterUpdatedAt: Number(data.lastChapterUpdatedAt || data.updatedAt || Date.now()),
     lastUpdated: data.lastUpdated || new Date().toISOString(),
     hasAudio: Boolean(data.hasAudio),
+    isHidden: Boolean(data.isHidden),
+    scheduledPublishAt: parseScheduleTimestampMs(data.scheduledPublishAt) ?? null,
+    scheduledAt: parseScheduleTimestampMs(data.scheduledAt) ?? null,
+    publishAt: parseScheduleTimestampMs(data.publishAt) ?? null,
+    releaseAt: parseScheduleTimestampMs(data.releaseAt) ?? null,
+    publicChapterCount: typeof data.publicChapterCount === 'number' && Number.isFinite(data.publicChapterCount) ? data.publicChapterCount : undefined,
     fullBookPriceXu: Number(data.fullBookPriceXu || 0),
     chapters: Array.isArray(data.chapters) ? data.chapters : [],
   };
@@ -116,8 +122,9 @@ export function searchNovelsSmart(novels: Novel[], rawQuery: string): Novel[] {
 
   const scoredList: { novel: Novel; score: number }[] = [];
 
+  const nowMs = Date.now();
   for (const novel of (novels || [])) {
-    if (!novel || !isNovelPubliclyVisible(novel)) continue;
+    if (!novel || novel.isHidden === true || isNovelScheduledInFuture(novel, nowMs) || !isNovelPubliclyVisible(novel, nowMs)) continue;
 
     const rawTitle = cleanPunctuation(novel.title || '').toLowerCase();
     const noAccentsTitle = removeVietnameseTones(rawTitle);
@@ -216,28 +223,31 @@ export const SearchBar: React.FC<SearchBarProps> = ({ novels: initialNovels = []
     try {
       let combinedNovels: Novel[] = [];
 
+      const nowMs = Date.now();
+      const isVisible = (n: Novel) =>
+        Boolean(n && n.isHidden !== true && !isNovelScheduledInFuture(n, nowMs) && isNovelPubliclyVisible(n, nowMs));
       if ((initialNovels?.length || 0) > 0) {
-        combinedNovels = initialNovels.filter((n) => n && isNovelPubliclyVisible(n));
-        memoryNovelsCache = { list: combinedNovels, cachedAt: Date.now() };
+        combinedNovels = initialNovels.filter(isVisible);
+        memoryNovelsCache = { list: combinedNovels, cachedAt: nowMs };
       } else {
         const cachedRaw = safeGetItem('dao_tam_novels');
         const cachedList = cachedRaw ? safeJsonParse<Novel[]>(cachedRaw, []) : [];
         if (Array.isArray(cachedList) && cachedList.length > 0) {
-          combinedNovels = cachedList.filter((n) => n && isNovelPubliclyVisible(n));
-          memoryNovelsCache = { list: combinedNovels, cachedAt: Date.now() };
+          combinedNovels = cachedList.filter(isVisible);
+          memoryNovelsCache = { list: combinedNovels, cachedAt: nowMs };
         } else if (
           memoryNovelsCache &&
           memoryNovelsCache.list.length > 0 &&
-          Date.now() - memoryNovelsCache.cachedAt < SEARCH_MEMORY_CACHE_TTL_MS
+          nowMs - memoryNovelsCache.cachedAt < SEARCH_MEMORY_CACHE_TTL_MS
         ) {
-          combinedNovels = memoryNovelsCache.list.filter((n) => n && isNovelPubliclyVisible(n));
+          combinedNovels = memoryNovelsCache.list.filter(isVisible);
         } else {
           try {
             const novelsCol = collection(db, 'novels');
             const snap = await getDocs(query(novelsCol, limit(100)));
             const loaded = (snap?.docs || [])
               .map((docSnap) => transformDocToNovel(docSnap))
-              .filter((n) => isNovelPubliclyVisible(n));
+              .filter(isVisible);
             combinedNovels = loaded;
             if (loaded.length > 0) {
               memoryNovelsCache = { list: loaded, cachedAt: Date.now() };

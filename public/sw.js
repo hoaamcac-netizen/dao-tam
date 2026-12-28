@@ -1,21 +1,18 @@
 /**
  * ==============================================================================
- * SERVICE WORKER AN TOÀN CHO ĐẠO TÂM PWA (Vercel Next.js / Vite React)
+ * SERVICE WORKER AN TOÀN CHO ĐẠO TÂM PWA (Cloudflare Pages / Vite React)
  * ==============================================================================
- * NGUYÊN TẮC BẢO VỆ DỮ LIỆU THỜI GIAN THỰC & VÍ XU / TÀI CHÍNH:
- * 1. CHỈ CACHE TÀI NGUYÊN TĨNH (CSS, JS bundles, font chữ, icon, ảnh tĩnh).
- * 2. TUYỆT ĐỐI KHÔNG CACHE BẤT KỲ LỜI GỌI FIRESTORE / FIREBASE NÀO HOẶC TRANG/API VÍ XU:
- *    - Toàn bộ kết nối firestore.googleapis.com, Firebase Auth, /api/*,
- *      /tu-truyen-cua-ban, /tu-truyen, /profile, /admin, /topup, /vip, /wallet
- *      được BỎ QUA HOÀN TOÀN (Network-Only) để số dư Xu và giao dịch nạp tiền
- *      luôn đồng bộ tức thì sau mỗi lần F5 trên cả Mobile lẫn Desktop.
- * 3. BỎ QUA MỌI METHOD KHÔNG PHẢI GET (POST, PUT, DELETE, PATCH).
+ * 1. Tăng CACHE_NAME mỗi khi cập nhật chiến lược để xóa sạch cache cũ trên mobile.
+ * 2. skipWaiting() ở install + clients.claim() & xóa mọi cache khác CACHE_NAME ở activate.
+ * 3. NETWORK FIRST cho navigation, index.html, file .js/.mjs/.css để không bao giờ kẹt giao diện cũ.
+ * 4. TUYỆT ĐỐI KHÔNG CACHE mọi request API, Firestore, Firebase Auth, googleapis.com, firebaseio.com.
+ * 5. Bỏ qua mọi method không phải GET.
  * ==============================================================================
  */
 
-const CACHE_NAME = 'daotam-static-cache-v5';
+const CACHE_NAME = 'daotam-cache-v3';
 
-// Danh sách các tài nguyên tĩnh cơ bản của App Shell
+// Chỉ precache các icon/manifest nhẹ (KHÔNG precache index.html hay JS/CSS cũ)
 const PRECACHE_ASSETS = [
   '/favicon.ico',
   '/favicon.png',
@@ -23,13 +20,13 @@ const PRECACHE_ASSETS = [
   '/apple-touch-icon.png',
   '/manifest-icon-192.png',
   '/manifest-icon-512.png',
-  '/site.webmanifest',
-  '/manifest.json',
 ];
 
-// Danh sách các domain và đường dẫn TUYỆT ĐỐI KHÔNG ĐƯỢC CACHE (Network Only)
-const REALTIME_EXCLUSION_PATTERNS = [
+// Domain và đường dẫn TUYỆT ĐỐI KHÔNG ĐƯỢC CACHE (Network Only)
+const NETWORK_ONLY_PATTERNS = [
   'firestore.googleapis.com',
+  'firebaseio.com',
+  'googleapis.com',
   'identitytoolkit.googleapis.com',
   'securetoken.googleapis.com',
   'firebase.googleapis.com',
@@ -39,12 +36,6 @@ const REALTIME_EXCLUSION_PATTERNS = [
   'google.firestore',
   'channel?VER=',
   '/api/',
-  '/api/vip',
-  '/api/author',
-  '/api/user',
-  '/api/wallet',
-  '/api/topup',
-  '/api/auth',
   '/tu-truyen-cua-ban',
   '/tu-truyen',
   '/profile',
@@ -57,7 +48,7 @@ const REALTIME_EXCLUSION_PATTERNS = [
   'chrome-extension',
 ];
 
-// 1. Cài đặt Service Worker và precache các file tĩnh cơ bản
+// 1. Cài đặt Service Worker & kích hoạt ngay không chờ đóng tab cũ
 self.addEventListener('install', (event) => {
   event.waitUntil(
     caches
@@ -71,7 +62,7 @@ self.addEventListener('install', (event) => {
   );
 });
 
-// 2. Kích hoạt và dọn dẹp triệt để toàn bộ các cache phiên bản cũ
+// 2. Kích hoạt, chiếm quyền kiểm soát ngay & xóa toàn bộ cache phiên bản cũ
 self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches
@@ -90,62 +81,109 @@ self.addEventListener('activate', (event) => {
   );
 });
 
-// 3. Xử lý Intercept Fetch
+// 3. Intercept Fetch: Network-First cho HTML / JS / CSS; Bypass tuyệt đối API & Firestore
 self.addEventListener('fetch', (event) => {
   const req = event.request;
   const url = req.url;
 
-  // BỎ QUA các yêu cầu không phải GET (chẳng hạn mutation, POST Firestore, API nạp/mở khóa)
   if (req.method !== 'GET') {
     return;
   }
 
-  // BỎ QUA TUYỆT ĐỐI mọi request thuộc Firestore / Firebase realtime, API & trang Ví Xu / Tài chính
-  const isRealtimeOrFinancialRequest = REALTIME_EXCLUSION_PATTERNS.some((pattern) =>
-    url.includes(pattern)
-  );
-  if (isRealtimeOrFinancialRequest) {
-    // Không đọc/ghi cache trình duyệt hay Service Worker cho dữ liệu user/tiền
+  let parsedUrl;
+  try {
+    parsedUrl = new URL(url);
+  } catch {
     return;
   }
 
-  // Đối với request mở trang HTML (Navigation / F5): Network-Only (no-store) để không bao giờ kẹt số dư cũ trên Mobile
-  if (req.mode === 'navigate') {
+  // Tuyệt đối không cache các request API / Firestore / Firebase / googleapis.com
+  const isExcluded = NETWORK_ONLY_PATTERNS.some((pattern) => url.includes(pattern));
+  if (isExcluded) {
+    return;
+  }
+
+  const pathname = parsedUrl.pathname || '';
+
+  // Luôn bỏ qua SW cache cho chính sw.js và các file manifest
+  if (
+    pathname === '/sw.js' ||
+    pathname === '/manifest.json' ||
+    pathname === '/site.webmanifest' ||
+    pathname === '/manifest.webmanifest'
+  ) {
+    event.respondWith(fetch(req, { cache: 'no-store' }));
+    return;
+  }
+
+  // Network First cho request điều hướng (navigate) và index.html
+  const isHtmlRequest =
+    req.mode === 'navigate' ||
+    pathname === '/' ||
+    pathname === '/index.html';
+
+  if (isHtmlRequest) {
     event.respondWith(
-      fetch(req, { cache: 'no-store' }).catch(() => {
-        return caches.match('/index.html') || caches.match('/');
-      })
+      fetch(req, { cache: 'no-store' })
+        .then((networkResponse) => {
+          if (networkResponse && networkResponse.ok && parsedUrl.origin === self.location.origin) {
+            const copy = networkResponse.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put('/index.html', copy)).catch(() => {});
+          }
+          return networkResponse;
+        })
+        .catch(() => {
+          return caches.match('/index.html') || caches.match('/');
+        })
     );
     return;
   }
 
-  // Chỉ cache tài nguyên tĩnh đã hash hoặc media/font không đổi (JS/CSS không thuộc API, Web Fonts, Ảnh)
-  const isStaticAsset =
-    url.match(/\.(js|css|png|jpg|jpeg|svg|webp|woff|woff2|ttf|eot)$/i) ||
-    url.includes('fonts.googleapis.com') ||
-    url.includes('fonts.gstatic.com');
+  // Network First cho toàn bộ file JS / CSS (cập nhật giao diện mới ngay khi online, fallback cache khi mất mạng)
+  const isCodeOrStyleAsset = /\.(js|mjs|css)$/i.test(pathname);
+  if (isCodeOrStyleAsset) {
+    event.respondWith(
+      fetch(req, { cache: 'no-store' })
+        .then((networkResponse) => {
+          if (
+            networkResponse &&
+            networkResponse.status === 200 &&
+            parsedUrl.origin === self.location.origin
+          ) {
+            const copy = networkResponse.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put(req, copy)).catch(() => {});
+          }
+          return networkResponse;
+        })
+        .catch(() => caches.match(req))
+    );
+    return;
+  }
 
-  if (isStaticAsset) {
+  // Cache-First chỉ cho ảnh/icon/font tĩnh nhị phân cùng origin
+  const isStaticMediaAsset =
+    parsedUrl.origin === self.location.origin &&
+    /\.(png|jpg|jpeg|svg|webp|ico|woff|woff2|ttf|eot)$/i.test(pathname);
+
+  if (isStaticMediaAsset) {
     event.respondWith(
       caches.match(req).then((cachedResponse) => {
-        const fetchPromise = fetch(req)
-          .then((networkResponse) => {
-            if (networkResponse && networkResponse.status === 200) {
-              const responseClone = networkResponse.clone();
-              caches.open(CACHE_NAME).then((cache) => cache.put(req, responseClone));
-            }
-            return networkResponse;
-          })
-          .catch(() => null);
-
-        // Trả về cache ngay nếu có, đồng thời âm thầm fetch cập nhật phiên bản mới
-        return cachedResponse || fetchPromise;
+        if (cachedResponse) {
+          return cachedResponse;
+        }
+        return fetch(req).then((networkResponse) => {
+          if (networkResponse && networkResponse.status === 200) {
+            const copy = networkResponse.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put(req, copy)).catch(() => {});
+          }
+          return networkResponse;
+        });
       })
     );
   }
 });
 
-// 4. Xử lý khi người dùng bấm vào thông báo / thanh điều khiển nền trên điện thoại -> mở & focus đúng tab Đạo Tâm
+// 4. Xử lý khi người dùng bấm vào thông báo trên điện thoại -> mở & focus đúng tab Đạo Tâm
 self.addEventListener('notificationclick', (event) => {
   event.notification.close();
   const targetUrl =
@@ -155,13 +193,11 @@ self.addEventListener('notificationclick', (event) => {
     self.clients
       .matchAll({ type: 'window', includeUncontrolled: true })
       .then((clientList) => {
-        // Ưu tiên focus lại tab Đạo Tâm đang mở sẵn (đúng trang đang đọc truyện)
         for (const client of clientList) {
           if (client.url && client.url.startsWith(self.location.origin) && 'focus' in client) {
             return client.focus();
           }
         }
-        // Nếu chưa có tab nào mở thì mở cửa sổ mới
         if (self.clients.openWindow) {
           return self.clients.openWindow(targetUrl);
         }
@@ -169,4 +205,3 @@ self.addEventListener('notificationclick', (event) => {
       .catch(() => {})
   );
 });
-

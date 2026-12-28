@@ -1,6 +1,6 @@
 import React, { useState, useMemo, useRef } from 'react';
 import { Novel } from '../types';
-import { getNovelPublicVisibilityInfo, formatScheduleShort } from '../utils/rulesAndVoices';
+import { getNovelPublicVisibilityInfo, formatScheduleFull } from '../utils/rulesAndVoices';
 import { 
   Search, 
   Plus, 
@@ -234,7 +234,7 @@ export const NovelManagementTable: React.FC<NovelManagementTableProps> = ({
                         ) : visibilityInfo.isScheduledPending ? (
                           <span className="light-yellow-notice inline-flex items-center gap-1 bg-amber-100 dark:bg-amber-100 text-amber-900 dark:text-amber-900 border border-amber-300 text-[11px] font-bold px-2.5 py-0.5 rounded">
                             <Clock className="w-3 h-3 text-amber-900" />
-                            Đang hẹn giờ{visibilityInfo.nextScheduledAt ? ` (${formatScheduleShort(visibilityInfo.nextScheduledAt)})` : ''}
+                            Đang hẹn giờ{visibilityInfo.nextScheduledAt ? `: ${formatScheduleFull(visibilityInfo.nextScheduledAt)}` : ''}
                           </span>
                         ) : !visibilityInfo.hasPublicChapter ? (
                           <span className="inline-block bg-slate-200 text-slate-700 text-[11px] font-bold px-2.5 py-0.5 rounded">

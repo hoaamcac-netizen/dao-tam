@@ -4367,7 +4367,7 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
                           ) : visibilityInfo.isScheduledPending ? (
                             <span className="light-yellow-notice inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-bold bg-amber-100 dark:bg-amber-100 text-amber-900 dark:text-amber-900 border border-amber-300">
                               <Clock className="w-3 h-3 text-amber-900" />
-                              Đang hẹn giờ{visibilityInfo.nextScheduledAt ? ` (${formatScheduleShort(visibilityInfo.nextScheduledAt)})` : ''}
+                              Đang hẹn giờ{visibilityInfo.nextScheduledAt ? `: ${formatDateTimeDdMmYyyyHhMm(visibilityInfo.nextScheduledAt)}` : ''}
                             </span>
                           ) : !visibilityInfo.hasPublicChapter ? (
                             <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-bold bg-slate-100 text-slate-700 border border-slate-300">

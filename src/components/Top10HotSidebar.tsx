@@ -6,7 +6,7 @@ import {
 } from '../firebase/services';
 import { getCachedTop10DailyHotIfFresh } from '../utils/safeStorage';
 import { Novel } from '../types';
-import { getNovelChapterStats, isNovelPubliclyVisible } from '../utils/rulesAndVoices';
+import { getNovelChapterStats, isNovelPubliclyVisible, isNovelScheduledInFuture } from '../utils/rulesAndVoices';
 
 interface Top10HotSidebarProps {
   novels: Novel[];
@@ -57,6 +57,7 @@ export const Top10HotSidebar: React.FC<Top10HotSidebarProps> = ({
     };
   }, [novels.length, dailyTopFromDb.length]);
 
+  const nowMs = useMemo(() => Date.now(), []);
   // Dùng chung 1 nguồn chuẩn (Firestore orderBy dailyViews desc) & đồng nhất thứ tự trên mọi tài khoản/thiết bị
   const top10 = useMemo(() => {
     const primarySource =
@@ -67,9 +68,9 @@ export const Top10HotSidebar: React.FC<Top10HotSidebarProps> = ({
         : [];
 
     return sortNovelsByDailyViewsDesc(
-      primarySource.filter((n) => n && isNovelPubliclyVisible(n))
+      primarySource.filter((n) => n && n.isHidden !== true && !isNovelScheduledInFuture(n, nowMs) && isNovelPubliclyVisible(n, nowMs))
     ).slice(0, 10);
-  }, [dailyTopFromDb, novels]);
+  }, [dailyTopFromDb, novels, nowMs]);
 
   return (
     <aside className="w-full lg:w-80 flex-shrink-0 bg-white dark:bg-slate-800 rounded-2xl p-3.5 sm:p-5 shadow-[0_4px_20px_-4px_rgba(0,0,0,0.05)] dark:shadow-lg dark:shadow-black/40 h-fit relative lg:sticky lg:top-24 transition-colors overflow-hidden">

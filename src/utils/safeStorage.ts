@@ -78,6 +78,9 @@ export interface LightweightNovelStorage {
   mp3HangNgaCount?: number;
   latestPublishAt?: number;
   scheduledPublishAt?: number | null;
+  scheduledAt?: number | null;
+  publishAt?: number | null;
+  releaseAt?: number | null;
   latestPublicUpdate?: number;
   publicChapterCount?: number;
   editor?: string;
@@ -277,33 +280,82 @@ export function safeRemoveItem(key: string): void {
 export function stripNovelForStorage(novel: any): LightweightNovelStorage {
   const chaps = Array.isArray(novel?.chapters) ? novel.chapters : [];
   const nowMs = Date.now();
-  let publicChapterCount: number | undefined =
+  const parseTs = (val: any): number | undefined => {
+    if (val === null || val === undefined || val === '') return undefined;
+    if (typeof val === 'number') return Number.isFinite(val) && val > 0 ? val : undefined;
+    if (val instanceof Date) {
+      const ms = val.getTime();
+      return Number.isFinite(ms) && ms > 0 ? ms : undefined;
+    }
+    if (typeof val?.toMillis === 'function') {
+      try {
+        const ms = val.toMillis();
+        return typeof ms === 'number' && Number.isFinite(ms) && ms > 0 ? ms : undefined;
+      } catch {
+        return undefined;
+      }
+    }
+    if (typeof val?.seconds === 'number' && Number.isFinite(val.seconds)) {
+      return val.seconds > 0 ? val.seconds * 1000 : undefined;
+    }
+    if (typeof val === 'string') {
+      const t = val.trim();
+      if (!t) return undefined;
+      if (/^\d+$/.test(t)) {
+        const num = Number(t);
+        return Number.isFinite(num) && num > 0 ? num : undefined;
+      }
+      const parsed = Date.parse(t);
+      return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
+    }
+    return undefined;
+  };
+
+  const explicitNovelSched =
+    parseTs(novel?.scheduledAt) ?? parseTs(novel?.publishAt) ?? parseTs(novel?.releaseAt);
+  const rawDocScheduledPublishAt = parseTs(novel?.scheduledPublishAt);
+  let scheduledPublishAt: number | null | undefined =
+    rawDocScheduledPublishAt ??
+    explicitNovelSched ??
+    (novel?.scheduledPublishAt === null ? null : undefined);
+
+  const origPublicCount =
     typeof novel?.publicChapterCount === 'number' && Number.isFinite(novel.publicChapterCount)
       ? novel.publicChapterCount
       : undefined;
-  let scheduledPublishAt: number | null | undefined =
-    typeof novel?.scheduledPublishAt === 'number' && Number.isFinite(novel.scheduledPublishAt) && novel.scheduledPublishAt > 0
-      ? novel.scheduledPublishAt
-      : novel?.scheduledPublishAt === null
-      ? null
-      : undefined;
 
+  let publicChapterCount: number | undefined = origPublicCount;
   let latestPublicChap: any = null;
   if (chaps.length > 0) {
     let pubCount = 0;
     let earliestFuture: number | undefined = undefined;
+    let hasMatchingChapterSched = false;
     for (const c of chaps) {
       if (!c || c.isHidden) continue;
-      const pub = Number(c?.publishAt ?? c?.scheduledPublishAt ?? c?.publishedAt ?? 0);
-      if (Number.isFinite(pub) && pub > nowMs) {
+      const pub = parseTs(c?.publishAt ?? c?.scheduledPublishAt ?? c?.scheduledAt ?? c?.releaseAt ?? c?.publishedAt) ?? 0;
+      if (rawDocScheduledPublishAt && pub === rawDocScheduledPublishAt) {
+        hasMatchingChapterSched = true;
+      }
+      if (pub > nowMs) {
         if (earliestFuture === undefined || pub < earliestFuture) earliestFuture = pub;
       } else {
         pubCount += 1;
         latestPublicChap = c;
       }
     }
-    publicChapterCount = pubCount;
-    scheduledPublishAt = earliestFuture ?? (scheduledPublishAt && scheduledPublishAt > nowMs ? scheduledPublishAt : null);
+    const isWholeNovelScheduledFuture =
+      (explicitNovelSched !== undefined && explicitNovelSched > nowMs) ||
+      (rawDocScheduledPublishAt !== undefined &&
+        rawDocScheduledPublishAt > nowMs &&
+        (origPublicCount === 0 || (!hasMatchingChapterSched && (!earliestFuture || Math.abs(earliestFuture - rawDocScheduledPublishAt) > 60_000))));
+
+    if (isWholeNovelScheduledFuture) {
+      publicChapterCount = 0;
+      scheduledPublishAt = explicitNovelSched ?? rawDocScheduledPublishAt ?? earliestFuture ?? null;
+    } else {
+      publicChapterCount = pubCount;
+      scheduledPublishAt = earliestFuture ?? (scheduledPublishAt && scheduledPublishAt > nowMs ? scheduledPublishAt : null);
+    }
   }
 
   const latestCh = latestPublicChap || ((chaps?.length || 0) > 0 ? chaps[(chaps?.length || 0) - 1] : null);
@@ -480,6 +532,9 @@ export function stripNovelForStorage(novel: any): LightweightNovelStorage {
     ...(typeof mp3HangNgaCount === 'number' ? { mp3HangNgaCount } : {}),
     ...(typeof latestPublishAt === 'number' ? { latestPublishAt } : {}),
     ...(scheduledPublishAt !== undefined ? { scheduledPublishAt } : {}),
+    ...(parseTs(novel?.scheduledAt) !== undefined ? { scheduledAt: parseTs(novel?.scheduledAt) } : {}),
+    ...(parseTs(novel?.publishAt) !== undefined ? { publishAt: parseTs(novel?.publishAt) } : {}),
+    ...(parseTs(novel?.releaseAt) !== undefined ? { releaseAt: parseTs(novel?.releaseAt) } : {}),
     ...(typeof novel?.latestPublicUpdate === 'number' && Number.isFinite(novel.latestPublicUpdate)
       ? { latestPublicUpdate: novel.latestPublicUpdate }
       : {}),

@@ -8,8 +8,10 @@ import {
   fromDatetimeLocalInput,
   getChapterPublishAt,
   getNovelLatestPublishAt,
+  getNovelScheduledAtMs,
   isChapterScheduledPending,
   isChapterVisibleToReader,
+  isNovelScheduledInFuture,
   toDatetimeLocalInput,
 } from '../utils/rulesAndVoices';
 import {
@@ -104,6 +106,11 @@ const EditNovelModalContent: React.FC<Omit<EditNovelModalProps, 'novel'> & { nov
   const [isExclusive, setIsExclusive] = useState(!!novel.isExclusive);
   const [isShortStory, setIsShortStory] = useState(!!novel.isShortStory);
   const [isHidden, setIsHidden] = useState<boolean>(Boolean(novel.isHidden));
+  const [novelScheduledInput, setNovelScheduledInput] = useState<string>(() => {
+    const ms = getNovelScheduledAtMs(novel);
+    return ms ? toDatetimeLocalInput(ms) : '';
+  });
+  const [novelScheduleCleared, setNovelScheduleCleared] = useState<boolean>(false);
   const [youtubeEpisodesDraft, setYoutubeEpisodesDraft] = useState<YouTubeEpisodeDraft[]>(() =>
     novelToYouTubeEpisodeDrafts(novel)
   );
@@ -178,6 +185,9 @@ const EditNovelModalContent: React.FC<Omit<EditNovelModalProps, 'novel'> & { nov
       setIsExclusive(!!novel.isExclusive);
       setIsShortStory(!!novel.isShortStory);
       setIsHidden(Boolean(novel.isHidden));
+      const existingSchedMs = getNovelScheduledAtMs(novel);
+      setNovelScheduledInput(existingSchedMs ? toDatetimeLocalInput(existingSchedMs) : '');
+      setNovelScheduleCleared(false);
       setYoutubeEpisodesDraft(novelToYouTubeEpisodeDrafts(novel));
       setIsYoutubeVipLocked(Boolean(novel.isYoutubeVipLocked));
       setMainCategory(novel.mainCategory || 'dam-my');
@@ -665,6 +675,32 @@ const EditNovelModalContent: React.FC<Omit<EditNovelModalProps, 'novel'> & { nov
     const latestPublishAt = getNovelLatestPublishAt(undefined, safeChaps) || undefined;
     const audioCounts = computeChapterAudioCounts(safeChaps);
 
+    const nowSaveTs = Date.now();
+    const origNovelSchedMs = getNovelScheduledAtMs(novel);
+    const parsedInputSchedMs = novelScheduledInput.trim()
+      ? fromDatetimeLocalInput(novelScheduledInput)
+      : undefined;
+    // Giữ nguyên vẹn mốc hẹn giờ nếu Admin không chủ động xóa lịch
+    const effectiveNovelSchedMs = novelScheduleCleared
+      ? null
+      : parsedInputSchedMs !== undefined
+      ? parsedInputSchedMs
+      : origNovelSchedMs ?? null;
+    const isFutureScheduledNow =
+      typeof effectiveNovelSchedMs === 'number' &&
+      effectiveNovelSchedMs > nowSaveTs &&
+      isNovelScheduledInFuture(
+        {
+          ...novel,
+          chapters: safeChaps,
+          scheduledPublishAt: effectiveNovelSchedMs,
+          scheduledAt: novelScheduleCleared ? null : (parsedInputSchedMs ?? (novel as any).scheduledAt),
+          publishAt: novelScheduleCleared ? null : (novel as any).publishAt,
+          releaseAt: novelScheduleCleared ? null : (novel as any).releaseAt,
+        },
+        nowSaveTs
+      );
+
     const updatedNovel: Novel = {
       ...novel,
       title: title.trim(),
@@ -685,7 +721,7 @@ const EditNovelModalContent: React.FC<Omit<EditNovelModalProps, 'novel'> & { nov
       mainCategory,
       isOriginal: mainCategory === 'truyen-sang-tac',
       isHidden,
-      publishStatus: isHidden ? 'hidden' : 'published',
+      publishStatus: isHidden ? 'hidden' : (novel.publishStatus === 'pending_approval' || novel.publishStatus === 'rejected' ? novel.publishStatus : 'published'),
       status,
       coverImage: coverImage || 'https://images.unsplash.com/photo-1544716278-ca5e3f4abd8c?auto=format&fit=crop&w=400&q=80',
       description: description.trim(),
@@ -694,13 +730,22 @@ const EditNovelModalContent: React.FC<Omit<EditNovelModalProps, 'novel'> & { nov
       latestChapterTitle,
       latestChapterNumber: publicLatestChap?.number || 0,
       latestPublishAt,
+      scheduledPublishAt: effectiveNovelSchedMs,
+      ...(novelScheduleCleared
+        ? { scheduledAt: null, publishAt: null, releaseAt: null }
+        : {}),
+      ...(isFutureScheduledNow ? { publicChapterCount: 0 } : {}),
       ...(chapsLen > 0 ? audioCounts : {}),
       fullBookPriceXu: effectiveListedPrice,
       fullBookDiscountPriceXu: effectiveDiscountPrice,
       chapters,
-      updatedAt: hasChapterChanges ? Date.now() : (novel.updatedAt || Date.now()),
-      lastChapterUpdatedAt: hasChapterChanges ? Date.now() : (novel.lastChapterUpdatedAt ?? novel.updatedAt),
-      lastUpdated: hasChapterChanges ? 'Vừa xong' : (novel.lastUpdated || 'Vừa chỉnh sửa xong'),
+      updatedAt: !isFutureScheduledNow && hasChapterChanges ? nowSaveTs : (novel.updatedAt || nowSaveTs),
+      lastChapterUpdatedAt: !isFutureScheduledNow && hasChapterChanges ? nowSaveTs : (novel.lastChapterUpdatedAt ?? novel.updatedAt),
+      lastUpdated: isFutureScheduledNow
+        ? 'Đang hẹn giờ'
+        : hasChapterChanges
+        ? 'Vừa xong'
+        : (novel.lastUpdated || 'Vừa chỉnh sửa xong'),
     };
 
     savingRef.current = true;
@@ -1040,6 +1085,60 @@ const EditNovelModalContent: React.FC<Omit<EditNovelModalProps, 'novel'> & { nov
                     </label>
                   </div>
                 </div>
+
+                {/* Hẹn giờ đăng truyện cấp toàn truyện (giờ Việt Nam UTC+7) */}
+                {(() => {
+                  const previewSchedMs = novelScheduledInput.trim()
+                    ? fromDatetimeLocalInput(novelScheduledInput)
+                    : undefined;
+                  const isFuturePreview =
+                    typeof previewSchedMs === 'number' && previewSchedMs > Date.now();
+                  return (
+                    <div className={`p-3.5 rounded-2xl border transition ${
+                      isFuturePreview
+                        ? 'bg-amber-50 border-amber-300 dark:bg-amber-950/30 dark:border-amber-700'
+                        : 'bg-slate-50 border-slate-200 dark:bg-slate-800/60 dark:border-slate-700'
+                    }`}>
+                      <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+                        <label className="text-xs font-bold text-slate-800 dark:text-slate-100 flex items-center gap-1.5">
+                          <Clock className="w-3.5 h-3.5 text-amber-600" />
+                          Hẹn giờ đăng truyện (giờ Việt Nam)
+                        </label>
+                        {isFuturePreview && previewSchedMs && (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-bold bg-amber-200 text-amber-950">
+                            Đang hẹn giờ: {formatScheduleFull(previewSchedMs)}
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                        <input
+                          type="datetime-local"
+                          value={novelScheduledInput}
+                          onChange={(e) => {
+                            setNovelScheduledInput(e.target.value);
+                            setNovelScheduleCleared(e.target.value.trim() === '');
+                          }}
+                          className="flex-1 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded-xl px-3 py-2 text-xs sm:text-sm font-semibold text-slate-900 dark:text-slate-100 focus:outline-none focus:border-amber-500"
+                        />
+                        {novelScheduledInput && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setNovelScheduledInput('');
+                              setNovelScheduleCleared(true);
+                            }}
+                            className="px-3 py-2 rounded-xl bg-white hover:bg-rose-50 text-rose-600 border border-rose-200 text-xs font-bold cursor-pointer transition whitespace-nowrap"
+                          >
+                            Xóa lịch
+                          </button>
+                        )}
+                      </div>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1.5">
+                        Khi đang hẹn giờ tương lai, truyện sẽ tự ẩn khỏi Trang chủ (kể cả khi bạn cập nhật MP3) và tự động hiện ra đúng phút hẹn.
+                      </p>
+                    </div>
+                  );
+                })()}
 
                 {/* CHỈ hiển thị khung Audio / Video YouTube khi ĐỒNG THỜI là Admin VÀ công tắc Truyện Ngắn đang BẬT */}
                 {isAdmin && isShortStory && (

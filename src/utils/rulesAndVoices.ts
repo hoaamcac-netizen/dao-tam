@@ -1105,15 +1105,90 @@ export function removeVietnameseTones(str: string): string {
 }
 
 /**
- * Trả về mốc thời gian hẹn giờ xuất bản (epoch ms) của chương nếu có (hỗ trợ cả publishAt và scheduledPublishAt).
+ * Chuyển đổi an toàn mọi định dạng mốc thời gian hẹn giờ (Firestore Timestamp, {seconds}, Date, number ms, numeric/ISO string) về epoch ms.
+ */
+export function parseScheduleTimestampMs(val: any): number | undefined {
+  if (val === null || val === undefined || val === '') return undefined;
+  if (typeof val === 'number') {
+    return Number.isFinite(val) && val > 0 ? val : undefined;
+  }
+  if (val instanceof Date) {
+    const ms = val.getTime();
+    return Number.isFinite(ms) && ms > 0 ? ms : undefined;
+  }
+  if (typeof val?.toMillis === 'function') {
+    try {
+      const ms = val.toMillis();
+      return typeof ms === 'number' && Number.isFinite(ms) && ms > 0 ? ms : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  if (typeof val?.seconds === 'number' && Number.isFinite(val.seconds)) {
+    const nanos = typeof val?.nanoseconds === 'number' && Number.isFinite(val.nanoseconds) ? val.nanoseconds : 0;
+    const ms = val.seconds * 1000 + Math.floor(nanos / 1_000_000);
+    return ms > 0 ? ms : undefined;
+  }
+  if (typeof val === 'string') {
+    const trimmed = val.trim();
+    if (!trimmed) return undefined;
+    if (/^\d+$/.test(trimmed)) {
+      const num = Number(trimmed);
+      return Number.isFinite(num) && num > 0 ? num : undefined;
+    }
+    const parsed = Date.parse(trimmed);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
+  }
+  return undefined;
+}
+
+/**
+ * Lấy mốc thời gian hẹn giờ phát hành cấp truyện (epoch ms), hỗ trợ scheduledPublishAt, scheduledAt, publishAt, releaseAt.
+ */
+export function getNovelScheduledAtMs(novel?: Partial<Novel> | Record<string, any> | null): number | undefined {
+  if (!novel) return undefined;
+  const candidates = [
+    (novel as any).scheduledAt,
+    (novel as any).publishAt,
+    (novel as any).releaseAt,
+    (novel as any).scheduledPublishAt,
+  ];
+  for (const c of candidates) {
+    const ms = parseScheduleTimestampMs(c);
+    if (ms !== undefined) return ms;
+  }
+  return undefined;
+}
+
+/**
+ * Lấy mốc hẹn giờ tường minh cấp truyện KHÔNG bao gồm scheduledPublishAt (vốn có thể được tự suy ra từ chương kế tiếp của truyện đang ra).
+ */
+function getExplicitNovelLevelScheduleMs(novel?: Partial<Novel> | Record<string, any> | null): number | undefined {
+  if (!novel) return undefined;
+  const candidates = [
+    (novel as any).scheduledAt,
+    (novel as any).publishAt,
+    (novel as any).releaseAt,
+  ];
+  for (const c of candidates) {
+    const ms = parseScheduleTimestampMs(c);
+    if (ms !== undefined) return ms;
+  }
+  return undefined;
+}
+
+/**
+ * Trả về mốc thời gian hẹn giờ xuất bản (epoch ms) của chương nếu có (hỗ trợ cả publishAt, scheduledPublishAt, scheduledAt, releaseAt, publishedAt).
  */
 export function getChapterPublishAt(chapter?: Partial<Chapter> | null): number | undefined {
   if (!chapter) return undefined;
-  const raw = chapter.publishAt ?? chapter.scheduledPublishAt ?? (chapter as any).publishedAt;
-  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
-    return raw;
-  }
-  return undefined;
+  const raw =
+    chapter.publishAt ??
+    chapter.scheduledPublishAt ??
+    (chapter as any).scheduledAt ??
+    (chapter as any).releaseAt ??
+    (chapter as any).publishedAt;
+  return parseScheduleTimestampMs(raw);
 }
 
 /**
@@ -1188,8 +1263,79 @@ export function computeNovelChapterScheduleSummary(
 }
 
 /**
+ * Hàm thuần dùng chung kiểm tra truyện có đang hẹn giờ phát hành ở tương lai hay không.
+ * Hỗ trợ mọi kiểu dữ liệu thời gian (Timestamp, number ms, string) và mọi tên trường (scheduledAt, publishAt, releaseAt, scheduledPublishAt).
+ * Không ẩn nhầm truyện ĐÃ công khai chỉ vì có chương kế tiếp đang hẹn giờ (khi scheduledPublishAt trùng với earliestFuturePublishAt của chương tương lai và truyện đã có chương công khai).
+ */
+export function isNovelScheduledInFuture(
+  novel?: Partial<Novel> | Record<string, any> | null,
+  nowMs: number = Date.now()
+): boolean {
+  if (!novel) return false;
+
+  const explicitLevelMs = getExplicitNovelLevelScheduleMs(novel);
+  if (explicitLevelMs !== undefined && explicitLevelMs > nowMs) {
+    return true;
+  }
+
+  const rawScheduledPublishAt = parseScheduleTimestampMs((novel as any).scheduledPublishAt);
+  const chaptersList = Array.isArray((novel as any).chapters) ? (novel as any).chapters : [];
+  const docPublicCount =
+    typeof (novel as any).publicChapterCount === 'number' && Number.isFinite((novel as any).publicChapterCount)
+      ? Number((novel as any).publicChapterCount)
+      : undefined;
+
+  if (chaptersList.length > 0) {
+    const summary = computeNovelChapterScheduleSummary(chaptersList, nowMs);
+
+    // Trường hợp toàn bộ chương đang hẹn giờ tương lai (chưa có chương công khai)
+    if (summary.publicChapterCount === 0) {
+      if (summary.earliestFuturePublishAt !== undefined && summary.earliestFuturePublishAt > nowMs) {
+        return true;
+      }
+      if (rawScheduledPublishAt !== undefined && rawScheduledPublishAt > nowMs) {
+        return true;
+      }
+      return false;
+    }
+
+    // Có chương không mang publishAt tương lai: phân biệt truyện ĐANG RA (scheduledPublishAt = chương kế tiếp)
+    // với truyện ĐÃ LÊN LỊCH CẤP TRUYỆN (scheduledPublishAt > nowMs nhưng KHÔNG khớp chương tương lai nào)
+    if (rawScheduledPublishAt !== undefined && rawScheduledPublishAt > nowMs) {
+      const matchesFutureChapter =
+        summary.earliestFuturePublishAt !== undefined &&
+        Math.abs(summary.earliestFuturePublishAt - rawScheduledPublishAt) <= 60_000;
+      const hasAnyExplicitChapterSchedule = chaptersList.some((c: any) => {
+        const p = getChapterPublishAt(c);
+        return p !== undefined && p === rawScheduledPublishAt;
+      });
+      if (!matchesFutureChapter && !hasAnyExplicitChapterSchedule) {
+        return true;
+      }
+      if (docPublicCount === 0) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // Khi không có mảng chapters trong bộ nhớ (bản metadata gọn)
+  if (rawScheduledPublishAt !== undefined && rawScheduledPublishAt > nowMs) {
+    if (docPublicCount === 0 || docPublicCount === undefined) {
+      return true;
+    }
+    if (String((novel as any).lastUpdated || '').trim().toLowerCase() === 'đang hẹn giờ') {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+/**
  * Đánh giá trạng thái hiển thị công khai của một bộ truyện ở phía client (0 Reads, không polling):
  * - Ẩn hoàn toàn với độc giả nếu isHidden === true (hoặc publishStatus === 'hidden').
+ * - Ẩn hoàn toàn với độc giả nếu truyện đang hẹn giờ ở tương lai (isNovelScheduledInFuture).
  * - Ẩn hoàn toàn với độc giả nếu truyện chưa có chương công khai nào (0 chương, hoặc toàn bộ chương đều hẹn giờ tương lai).
  * - Tương thích ngược 100% với các bộ truyện cũ đã công khai trước đây (chưa có trường isHidden / publicChapterCount / scheduledPublishAt).
  */
@@ -1216,18 +1362,27 @@ export function getNovelPublicVisibilityInfo(
   }
 
   const isManuallyHidden = Boolean(novel.isHidden === true || novel.publishStatus === 'hidden');
-  const rawScheduledAt =
-    typeof novel.scheduledPublishAt === 'number' && Number.isFinite(novel.scheduledPublishAt) && novel.scheduledPublishAt > 0
-      ? novel.scheduledPublishAt
-      : undefined;
+  const rawScheduledAt = getNovelScheduledAtMs(novel);
+  const scheduledFuture = isNovelScheduledInFuture(novel, nowMs);
 
   const chaptersList = Array.isArray(novel.chapters) ? novel.chapters : [];
   let hasPublicChapter = false;
-  let isScheduledPending = false;
-  let nextScheduledAt: number | undefined = undefined;
+  let isScheduledPending = scheduledFuture;
+  let nextScheduledAt: number | undefined = scheduledFuture ? rawScheduledAt : undefined;
   let latestPublicChapterPublishAt: number | undefined = undefined;
 
-  if (chaptersList.length > 0) {
+  if (scheduledFuture) {
+    if (chaptersList.length > 0) {
+      const summary = computeNovelChapterScheduleSummary(chaptersList, nowMs);
+      nextScheduledAt =
+        getExplicitNovelLevelScheduleMs(novel) ??
+        rawScheduledAt ??
+        summary.earliestFuturePublishAt;
+    } else {
+      nextScheduledAt = rawScheduledAt;
+    }
+    hasPublicChapter = false;
+  } else if (chaptersList.length > 0) {
     const summary = computeNovelChapterScheduleSummary(chaptersList, nowMs);
     hasPublicChapter = summary.publicChapterCount > 0;
     latestPublicChapterPublishAt = summary.latestPublicChapterPublishAt;
@@ -1270,7 +1425,7 @@ export function getNovelPublicVisibilityInfo(
       latestNum <= 0 &&
       (rawLatestTitle === '' || rawLatestTitle === 'chưa có chương');
 
-    if (rawScheduledAt !== undefined && rawScheduledAt > nowMs && isExplicitlyEmpty) {
+    if (rawScheduledAt !== undefined && rawScheduledAt > nowMs) {
       hasPublicChapter = false;
       isScheduledPending = true;
       nextScheduledAt = rawScheduledAt;
@@ -1317,18 +1472,21 @@ export function getNovelPublicVisibilityInfo(
     hasPublicChapter,
     isScheduledPending,
     nextScheduledAt,
-    isPubliclyVisible: !isManuallyHidden && hasPublicChapter,
+    isPubliclyVisible: !isManuallyHidden && !isScheduledPending && hasPublicChapter,
     effectivePublicSortTime,
   };
 }
 
 /**
- * Chỉ hiển thị cho độc giả khi truyện KHÔNG bị ẩn thủ công VÀ đã có ít nhất 1 chương công khai.
+ * Chỉ hiển thị cho độc giả khi truyện KHÔNG bị ẩn thủ công, KHÔNG đang hẹn giờ tương lai, VÀ đã có ít nhất 1 chương công khai.
  */
 export function isNovelPubliclyVisible(
   novel?: Partial<Novel> | null,
   nowMs: number = Date.now()
 ): boolean {
+  if (!novel) return false;
+  if (novel.isHidden === true || novel.publishStatus === 'hidden') return false;
+  if (isNovelScheduledInFuture(novel, nowMs)) return false;
   return getNovelPublicVisibilityInfo(novel, nowMs).isPubliclyVisible;
 }
 
@@ -1514,44 +1672,63 @@ function pad2(n: number): string {
   return String(n).padStart(2, '0');
 }
 
+const VIETNAM_TZ_OFFSET_MS = 7 * 60 * 60 * 1000;
+
 /**
- * Định dạng ngắn: DD/MM HH:mm
+ * Định dạng ngắn theo giờ Việt Nam (UTC+7): DD/MM HH:mm
  */
 export function formatScheduleShort(ms?: number | null): string {
-  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms <= 0) return '';
-  const d = new Date(ms);
-  if (Number.isNaN(d.getTime())) return '';
-  return `${pad2(d.getDate())}/${pad2(d.getMonth() + 1)} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+  const safeMs = parseScheduleTimestampMs(ms);
+  if (safeMs === undefined) return '';
+  const vn = new Date(safeMs + VIETNAM_TZ_OFFSET_MS);
+  if (Number.isNaN(vn.getTime())) return '';
+  return `${pad2(vn.getUTCDate())}/${pad2(vn.getUTCMonth() + 1)} ${pad2(vn.getUTCHours())}:${pad2(vn.getUTCMinutes())}`;
 }
 
 /**
- * Định dạng đầy đủ: DD/MM/YYYY HH:mm
+ * Định dạng đầy đủ theo giờ Việt Nam (UTC+7): DD/MM/YYYY HH:mm
  */
 export function formatScheduleFull(ms?: number | null): string {
-  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms <= 0) return '';
-  const d = new Date(ms);
-  if (Number.isNaN(d.getTime())) return '';
-  return `${pad2(d.getDate())}/${pad2(d.getMonth() + 1)}/${d.getFullYear()} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+  const safeMs = parseScheduleTimestampMs(ms);
+  if (safeMs === undefined) return '';
+  const vn = new Date(safeMs + VIETNAM_TZ_OFFSET_MS);
+  if (Number.isNaN(vn.getTime())) return '';
+  return `${pad2(vn.getUTCDate())}/${pad2(vn.getUTCMonth() + 1)}/${vn.getUTCFullYear()} ${pad2(vn.getUTCHours())}:${pad2(vn.getUTCMinutes())}`;
 }
 
 /**
- * Chuyển timestamp ms sang chuỗi YYYY-MM-DDTHH:mm cho input datetime-local (giờ địa phương).
+ * Chuyển timestamp ms (hoặc Timestamp/string) sang chuỗi YYYY-MM-DDTHH:mm theo giờ Việt Nam (UTC+7) cho input datetime-local.
  */
-export function toDatetimeLocalInput(ms?: number | null): string {
-  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms <= 0) return '';
-  const d = new Date(ms);
-  if (Number.isNaN(d.getTime())) return '';
-  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}T${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+export function toDatetimeLocalInput(ms?: any): string {
+  const safeMs = parseScheduleTimestampMs(ms);
+  if (safeMs === undefined) return '';
+  const vn = new Date(safeMs + VIETNAM_TZ_OFFSET_MS);
+  if (Number.isNaN(vn.getTime())) return '';
+  return `${vn.getUTCFullYear()}-${pad2(vn.getUTCMonth() + 1)}-${pad2(vn.getUTCDate())}T${pad2(vn.getUTCHours())}:${pad2(vn.getUTCMinutes())}`;
 }
 
 /**
- * Chuyển chuỗi YYYY-MM-DDTHH:mm từ input datetime-local sang timestamp ms.
+ * Chuyển chuỗi YYYY-MM-DDTHH:mm (theo giờ Việt Nam UTC+7) từ input datetime-local sang timestamp ms.
  */
 export function fromDatetimeLocalInput(val?: string | null): number | undefined {
   if (!val || typeof val !== 'string') return undefined;
   const trimmed = val.trim();
   if (!trimmed) return undefined;
-  const parsed = new Date(trimmed).getTime();
+  const match = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?/);
+  if (match) {
+    const [, y, m, d, hh, mm, ss] = match;
+    const utcMs = Date.UTC(
+      Number(y),
+      Number(m) - 1,
+      Number(d),
+      Number(hh),
+      Number(mm),
+      Number(ss || 0)
+    );
+    const epochMs = utcMs - VIETNAM_TZ_OFFSET_MS;
+    return Number.isFinite(epochMs) && epochMs > 0 ? epochMs : undefined;
+  }
+  const parsed = Date.parse(trimmed);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
 }
 
