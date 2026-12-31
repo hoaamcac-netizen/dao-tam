@@ -10,7 +10,7 @@
  * ==============================================================================
  */
 
-const CACHE_NAME = 'daotam-cache-v3';
+const CACHE_NAME = 'daotam-vip-patch-v4';
 
 // Chỉ precache các icon/manifest nhẹ (KHÔNG precache index.html hay JS/CSS cũ)
 const PRECACHE_ASSETS = [
@@ -36,6 +36,14 @@ const NETWORK_ONLY_PATTERNS = [
   'google.firestore',
   'channel?VER=',
   '/api/',
+  '/api/mp3-proxy',
+  'github.com',
+  'githubusercontent.com',
+  '/releases/',
+  'catbox.moe',
+  'r2.dev',
+  'backblazeb2.com',
+  'b-cdn.net',
   '/tu-truyen-cua-ban',
   '/tu-truyen',
   '/profile',
@@ -81,7 +89,7 @@ self.addEventListener('activate', (event) => {
   );
 });
 
-// 3. Intercept Fetch: Network-First cho HTML / JS / CSS; Bypass tuyệt đối API & Firestore
+// 3. Intercept Fetch: Network-First cho HTML / JS / CSS; Bypass tuyệt đối API, Firestore & MP3/Audio
 self.addEventListener('fetch', (event) => {
   const req = event.request;
   const url = req.url;
@@ -97,17 +105,26 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Tuyệt đối không cache các request API / Firestore / Firebase / googleapis.com
+  const pathname = parsedUrl.pathname || '';
+
+  // Tuyệt đối không cache request âm thanh / MP3
+  const isAudioRequest =
+    req.destination === 'audio' ||
+    /\.(mp3|m4a|wav|ogg|aac)(\?|$)/i.test(pathname);
+  if (isAudioRequest) {
+    return;
+  }
+
+  // Tuyệt đối không cache các request API / Firestore / Firebase / googleapis.com / host lưu audio
   const isExcluded = NETWORK_ONLY_PATTERNS.some((pattern) => url.includes(pattern));
   if (isExcluded) {
     return;
   }
 
-  const pathname = parsedUrl.pathname || '';
-
-  // Luôn bỏ qua SW cache cho chính sw.js và các file manifest
+  // Luôn bỏ qua SW cache cho chính sw.js, version.json và các file manifest
   if (
     pathname === '/sw.js' ||
+    pathname === '/version.json' ||
     pathname === '/manifest.json' ||
     pathname === '/site.webmanifest' ||
     pathname === '/manifest.webmanifest'
