@@ -23,6 +23,8 @@ export const PWAInstallPrompt: React.FC<PWAInstallPromptProps> = () => {
     isMobile,
     hasNativePrompt,
     installError,
+    updateAvailable,
+    applyUpdateNow,
     promptInstall,
     clearError,
   } = usePWAInstall();
@@ -32,11 +34,6 @@ export const PWAInstallPrompt: React.FC<PWAInstallPromptProps> = () => {
   });
 
   const [showIOSModal, setShowIOSModal] = useState(false);
-
-  // Nếu người dùng đã cài đặt và đang chạy PWA standalone thì không cần hiển thị
-  if (isInstalled) {
-    return null;
-  }
 
   const handleDismiss = () => {
     setIsDismissed(true);
@@ -56,11 +53,39 @@ export const PWAInstallPrompt: React.FC<PWAInstallPromptProps> = () => {
     }
   };
 
+  const updateBanner = updateAvailable ? (
+    <div className="fixed top-4 inset-x-3 sm:inset-x-auto sm:right-6 sm:max-w-sm z-[120] animate-in fade-in slide-in-from-top-4 duration-300">
+      <div className="bg-emerald-600 text-white rounded-2xl p-3.5 shadow-2xl border border-emerald-400/50 flex items-center justify-between gap-3">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <Sparkles className="w-5 h-5 shrink-0 text-amber-200" />
+          <div className="text-xs font-bold leading-snug">
+            Đã có bản cập nhật mới — vui lòng tải lại để áp dụng bản vá bảo mật.
+          </div>
+        </div>
+        <button
+          type="button"
+          onClick={() => {
+            void applyUpdateNow();
+          }}
+          className="px-3 py-1.5 rounded-xl bg-white text-emerald-800 hover:bg-emerald-50 font-black text-xs shrink-0 shadow-xs cursor-pointer transition"
+        >
+          Cập nhật ngay
+        </button>
+      </div>
+    </div>
+  ) : null;
+
+  // Nếu người dùng đã cài đặt và đang chạy PWA standalone thì chỉ hiển thị banner cập nhật (nếu có)
+  if (isInstalled) {
+    return updateBanner;
+  }
+
   return (
     <>
+      {updateBanner}
       {/* ==============================================================
           BANNER CẢNH BÁO LỖI / THIẾT BỊ KHÔNG HỖ TRỢ:
-          BẮT BUỘC NỀN MÀU VÀNG, TUYỆT ĐỐI KHÔNG DÙNG MÀU ĐỎ THEO QUY CHUẨN
+          BẮT BUỘC NỀN MÀU VÀNG, TUYỆT ĐỐI KHÔNG DÙNG MÀU ĐỎ THEO QUY CHUỘN
           ============================================================== */}
       {installError && (
         <div className="fixed top-20 inset-x-3 sm:inset-x-auto sm:right-6 sm:max-w-md z-50 animate-in fade-in slide-in-from-top-4 duration-300">
