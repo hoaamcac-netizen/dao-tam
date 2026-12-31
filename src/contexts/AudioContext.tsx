@@ -23,6 +23,10 @@ import {
   isChapterVisibleToReader,
   formatScheduleFull,
   getChapterPublishAt,
+  canAccessChapterAudio,
+  isChapterVip,
+  VIP_AUDIO_BLOCKED_MESSAGE,
+  VIP_AUDIO_CURRENT_LOCKED_MESSAGE,
 } from '../utils/rulesAndVoices';
 import { safeGetItem, safeSetItem, safeJsonParse } from '../utils/safeStorage';
 import {
@@ -185,9 +189,29 @@ function readPrefetchedChapterFromSession(novelId: string, chapterId: string): P
   return null;
 }
 
+function clearAllPrefetchedChaptersFromSession(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const keysToRemove: string[] = [];
+    for (let i = 0; i < window.sessionStorage.length; i++) {
+      const k = window.sessionStorage.key(i);
+      if (k && k.startsWith(PREFETCH_CHAPTER_SESSION_PREFIX)) {
+        keysToRemove.push(k);
+      }
+    }
+    keysToRemove.forEach((k) => {
+      try {
+        window.sessionStorage.removeItem(k);
+      } catch {}
+    });
+  } catch {}
+}
+
 function writePrefetchedChapterToSession(novelId: string, chapter: Chapter): void {
   if (typeof window === 'undefined' || !novelId || !chapter?.id) return;
   if (typeof chapter.content !== 'string' || chapter.content.trim().length === 0) return;
+  // Tuyệt đối không lưu link MP3 của chương VIP vào sessionStorage để tránh rò rỉ URL qua tài khoản khác
+  const skipAudioUrls = isChapterVip(chapter);
   try {
     const key = `${PREFETCH_CHAPTER_SESSION_PREFIX}${novelId}::${chapter.id}`;
     const payload: Partial<Chapter> = {
@@ -197,14 +221,18 @@ function writePrefetchedChapterToSession(novelId: string, chapter: Chapter): voi
       slug: chapter.slug,
       content: chapter.content,
       wordCount: chapter.wordCount,
-      audioUrl: chapter.audioUrl,
-      audioUrlMale: chapter.audioUrlMale,
-      audioUrlFemale: chapter.audioUrlFemale,
-      mp3Url: chapter.mp3Url,
-      maleAudioUrl: chapter.maleAudioUrl,
-      audio: chapter.audio,
-      femaleAudioUrl: chapter.femaleAudioUrl,
-      mp3Female: chapter.mp3Female,
+      ...(skipAudioUrls
+        ? {}
+        : {
+            audioUrl: chapter.audioUrl,
+            audioUrlMale: chapter.audioUrlMale,
+            audioUrlFemale: chapter.audioUrlFemale,
+            mp3Url: chapter.mp3Url,
+            maleAudioUrl: chapter.maleAudioUrl,
+            audio: chapter.audio,
+            femaleAudioUrl: chapter.femaleAudioUrl,
+            mp3Female: chapter.mp3Female,
+          }),
     };
     window.sessionStorage.setItem(key, JSON.stringify(payload));
   } catch {}
@@ -397,6 +425,16 @@ function resolveEffectiveMp3LoadUrl(
   return forceReload ? appendSafeMp3RetryParam(chosen, retryAttempt) : chosen;
 }
 
+function clearNextMp3PreloadLink(): void {
+  if (typeof document === 'undefined') return;
+  try {
+    const existing = document.getElementById('daotam-next-mp3-preload');
+    if (existing && existing.parentNode) {
+      existing.parentNode.removeChild(existing);
+    }
+  } catch {}
+}
+
 function preloadNextMp3LinkHint(mp3Url: string): void {
   const cleanUrl = resolveEffectiveMp3LoadUrl((mp3Url || '').trim(), 0, false);
   if (typeof document === 'undefined' || !cleanUrl) return;
@@ -523,6 +561,8 @@ export interface AudioContextType {
   setIsMinimized: (minimized: boolean) => void;
   clearAudioError: () => void;
   clearFallbackNotice: () => void;
+  vipBlockedTarget: { novel: Novel; chapter: Chapter; isNextChapter: boolean } | null;
+  clearVipBlockedTarget: () => void;
   closeBar: () => void;
   playNextChapter: () => Promise<void>;
   playPrevChapter: () => Promise<void>;
@@ -531,11 +571,27 @@ export interface AudioContextType {
 const AudioContext = createContext<AudioContextType | null>(null);
 
 export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const { user, setUser } = useAuth();
+  const { user, setUser, loading: authLoading } = useAuth();
   const userRef = useRef<UserProfile | null>(user);
+  const authLoadingRef = useRef<boolean>(authLoading);
+  const prevAuthUidRef = useRef<string | null>(null);
+  const isStoppingForVipRef = useRef<boolean>(false);
+  const [vipBlockedTarget, setVipBlockedTarget] = useState<{
+    novel: Novel;
+    chapter: Chapter;
+    isNextChapter: boolean;
+  } | null>(null);
+
   useEffect(() => {
     userRef.current = user;
   }, [user]);
+
+  useEffect(() => {
+    authLoadingRef.current = authLoading;
+  }, [authLoading]);
+
+  const currentAuthUid =
+    user && user.isLoggedIn && user.id && user.id !== 'guest' ? String(user.id) : '';
   const lastSyncedDbSignatureRef = useRef<string>('');
   const lastSyncedFirestoreChapterRef = useRef<string>('');
 
@@ -1738,11 +1794,32 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     };
   }, []);
 
-  const isChapterPlayableNow = useCallback((novel: Novel | null, chapter: Chapter | null): boolean => {
-    if (!chapter) return false;
-    const isOwnerOrAdmin = isUserOwnerOrAdmin(userRef.current, novel);
-    return isChapterVisibleToReader(chapter, isOwnerOrAdmin, Date.now());
-  }, []);
+  const getChapterAccessDenialReason = useCallback(
+    (novel: Novel | null, chapter: Chapter | null): 'schedule' | 'vip' | null => {
+      if (!chapter) return 'schedule';
+      const isOwnerOrAdmin = isUserOwnerOrAdmin(userRef.current, novel);
+      if (!isChapterVisibleToReader(chapter, isOwnerOrAdmin, Date.now())) {
+        return 'schedule';
+      }
+      const allowed = canAccessChapterAudio(chapter, {
+        user: userRef.current,
+        novel,
+        isLoadingPermissions: authLoadingRef.current,
+      });
+      if (!allowed) {
+        return 'vip';
+      }
+      return null;
+    },
+    []
+  );
+
+  const isChapterPlayableNow = useCallback(
+    (novel: Novel | null, chapter: Chapter | null): boolean => {
+      return getChapterAccessDenialReason(novel, chapter) === null;
+    },
+    [getChapterAccessDenialReason]
+  );
 
   useEffect(() => {
     isChapterPlayableNowRef.current = isChapterPlayableNow;
@@ -2032,7 +2109,16 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const preloadChapterForAudio = useCallback(
     (novel: Novel, chapter: Chapter): Promise<QueuedAudioChunk[]> => {
       if (!isAudioModeRef.current) return Promise.resolve([]);
-      if (!isChapterPlayableNow(novel, chapter)) return Promise.resolve([]);
+      // Tuyệt đối không nạp trước nội dung / link MP3 hoặc gắn <link rel="preload"> cho chương bị khóa/VIP chưa mua
+      if (!isChapterPlayableNow(novel, chapter)) {
+        clearNextMp3PreloadLink();
+        if (nextChapterRef.current?.chapter.id === chapter.id) {
+          nextChapterRef.current = null;
+          nextAudioUrlRef.current = '';
+          prefetchedIdRef.current = '';
+        }
+        return Promise.resolve([]);
+      }
 
       const targetVoicePref = isUserExplicitDeviceVoiceRef.current
         ? 'device-fallback'
@@ -2252,17 +2338,32 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     if (!curNovel || !curChap) return;
     const nextChap = findNextChapterFor(curChap);
     if (nextChap) {
+      if (!isChapterPlayableNow(curNovel, nextChap)) {
+        clearNextMp3PreloadLink();
+        nextChapterRef.current = null;
+        nextAudioUrlRef.current = '';
+        prefetchedIdRef.current = '';
+        return;
+      }
       preloadChapterForAudio(curNovel, nextChap).catch(() => {});
       return;
     }
     resolveNeighborChapter(curNovel, curChap, 'next')
       .then(({ target }) => {
-        if (target && autoNextRef.current && isAudioModeRef.current) {
+        if (!target) return;
+        if (!isChapterPlayableNow(curNovel, target)) {
+          clearNextMp3PreloadLink();
+          nextChapterRef.current = null;
+          nextAudioUrlRef.current = '';
+          prefetchedIdRef.current = '';
+          return;
+        }
+        if (autoNextRef.current && isAudioModeRef.current) {
           preloadChapterForAudio(curNovel, target).catch(() => {});
         }
       })
       .catch(() => {});
-  }, [findNextChapterFor, preloadChapterForAudio, resolveNeighborChapter]);
+  }, [findNextChapterFor, isChapterPlayableNow, preloadChapterForAudio, resolveNeighborChapter]);
 
   useEffect(() => {
     preloadNextChapterRef.current = preloadNextChapter;
@@ -2385,6 +2486,8 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     nextChapterRef.current = null;
     nextAudioUrlRef.current = '';
     prefetchedIdRef.current = '';
+    clearNextMp3PreloadLink();
+    setVipBlockedTarget(null);
   }, [
     clearNetworkRecoveryTimer,
     clearSleepTimer,
@@ -2394,12 +2497,161 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     updateProgressBarDomNow,
   ]);
 
+  const enforceStopForVipLock = useCallback(
+    (novel: Novel, chapter: Chapter, isNextChapter: boolean) => {
+      if (isStoppingForVipRef.current) return;
+      isStoppingForVipRef.current = true;
+      try {
+        playbackSessionIdRef.current += 1;
+        activeChunkTokenRef.current = '';
+        activeAudioChapterIdRef.current = null;
+        activeAudioSrcRef.current = null;
+        clearNetworkRecoveryTimer();
+        clearSleepTimer();
+        pendingVisibilityRecoveryRef.current = null;
+        isVisibilityRecoveringRef.current = false;
+        mp3RetryHandlerRef.current = null;
+        networkRetryCountRef.current = 0;
+        isPlaybackActiveRef.current = false;
+        isDirectMp3Ref.current = false;
+        isLoadingRef.current = false;
+        inFlightChapterLoadKeyRef.current = null;
+        releaseAdvanceLock();
+        advanceErrorRetryCountRef.current = 0;
+
+        if (prefetchAbortRef.current) {
+          try {
+            prefetchAbortRef.current.abort();
+          } catch {}
+          prefetchAbortRef.current = null;
+        }
+
+        stopAllAudioOutputs(true);
+        backgroundAudioManager.pauseBackgroundPlayback();
+        clearNextMp3PreloadLink();
+        nextChapterRef.current = null;
+        nextAudioUrlRef.current = '';
+        prefetchedIdRef.current = '';
+        directMp3PreloadedForRef.current.clear();
+
+        setIsDirectMp3(false);
+        setActiveMp3Url(null);
+        setMp3CurrentTime(0);
+        setMp3Duration(0);
+        setIsPlaying(false);
+        setIsLoading(false);
+        setNetworkStatusMessage(null);
+        setFallbackNotice(null);
+        setVipBlockedTarget({ novel, chapter, isNextChapter });
+        setAudioError(
+          isNextChapter ? VIP_AUDIO_BLOCKED_MESSAGE : VIP_AUDIO_CURRENT_LOCKED_MESSAGE
+        );
+        setIsBarVisible(true);
+
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(
+            new CustomEvent('daotam:vip-audio-blocked', {
+              detail: { novel, chapter, isNextChapter },
+            })
+          );
+        }
+      } finally {
+        isStoppingForVipRef.current = false;
+      }
+    },
+    [clearNetworkRecoveryTimer, clearSleepTimer, releaseAdvanceLock, setIsBarVisible, stopAllAudioOutputs]
+  );
+
+  // Khi đăng xuất hoặc đổi sang tài khoản khác -> dừng phát ngay, xóa sạch src/preload/cache quyền & URL MP3 cũ
+  useEffect(() => {
+    const prevUid = prevAuthUidRef.current;
+    prevAuthUidRef.current = currentAuthUid;
+    if (prevUid === null || prevUid === currentAuthUid) return;
+
+    playbackSessionIdRef.current += 1;
+    activeChunkTokenRef.current = '';
+    activeAudioChapterIdRef.current = null;
+    activeAudioSrcRef.current = null;
+    inFlightChapterLoadKeyRef.current = null;
+    clearNetworkRecoveryTimer();
+    clearSleepTimer();
+    pendingVisibilityRecoveryRef.current = null;
+    isVisibilityRecoveringRef.current = false;
+    mp3RetryHandlerRef.current = null;
+    networkRetryCountRef.current = 0;
+    isPlaybackActiveRef.current = false;
+    isAudioModeRef.current = false;
+    isDirectMp3Ref.current = false;
+    isLoadingRef.current = false;
+    releaseAdvanceLock();
+    advanceErrorRetryCountRef.current = 0;
+
+    if (prefetchAbortRef.current) {
+      try {
+        prefetchAbortRef.current.abort();
+      } catch {}
+      prefetchAbortRef.current = null;
+    }
+
+    stopAllAudioOutputs(true);
+    backgroundAudioManager.stopBackgroundPlayback();
+    clearNextMp3PreloadLink();
+    clearAllPrefetchedChaptersFromSession();
+
+    preparedChaptersRef.current.clear();
+    preloadPromisesRef.current.clear();
+    directMp3PreloadedForRef.current.clear();
+    warmedMp3UrlsRef.current.clear();
+    missingChapterLookupRef.current.clear();
+    prefetchedIdsRef.current.clear();
+    nextChapterRef.current = null;
+    nextAudioUrlRef.current = '';
+    prefetchedIdRef.current = '';
+    queueChunksRef.current = [];
+    chunksRef.current = [];
+    activeNovelRef.current = null;
+    activeChapterRef.current = null;
+    currentChapterRef.current = null;
+    currentChunkIndexRef.current = -1;
+    activeQueueIndexRef.current = -1;
+    lastAutoAdvancedRef.current = null;
+
+    setActiveNovel(null);
+    setActiveChapter(null);
+    setChunks([]);
+    setCurrentChunkIndex(-1);
+    setIsAudioMode(false);
+    setIsDirectMp3(false);
+    setActiveMp3Url(null);
+    setSrtCues(null);
+    setMp3CurrentTime(0);
+    setMp3Duration(0);
+    setIsPlaying(false);
+    setIsLoading(false);
+    setNetworkStatusMessage(null);
+    setFallbackNotice(null);
+    setAudioError(null);
+    setVipBlockedTarget(null);
+    updateProgressBarDomNow(0);
+  }, [
+    currentAuthUid,
+    clearNetworkRecoveryTimer,
+    clearSleepTimer,
+    releaseAdvanceLock,
+    stopAllAudioOutputs,
+    updateProgressBarDomNow,
+  ]);
+
   const clearAudioError = useCallback(() => {
     setAudioError(null);
   }, []);
 
   const clearFallbackNotice = useCallback(() => {
     setFallbackNotice(null);
+  }, []);
+
+  const clearVipBlockedTarget = useCallback(() => {
+    setVipBlockedTarget(null);
   }, []);
 
   const playChunk = useCallback(
@@ -2440,6 +2692,15 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             ? findNextChapterFor(curChapNow) ||
               (prefetched && prefetched.novelId === curNovelNow?.id ? prefetched.chapter : null)
             : null;
+
+          // Chặn cứng auto-next ngay tại chương kế cận nếu là chương VIP chưa mua (tuyệt đối không nhảy cóc)
+          if (curNovelNow && nextChap) {
+            const nextDenial = getChapterAccessDenialReason(curNovelNow, nextChap);
+            if (nextDenial === 'vip') {
+              enforceStopForVipLock(curNovelNow, nextChap, true);
+              return;
+            }
+          }
 
           // Chuyển chương ĐỒNG BỘ ngay trong luồng kết thúc đoạn cuối (không chờ await gọi mạng)
           if (curNovelNow && nextChap && isChapterPlayableNow(curNovelNow, nextChap)) {
@@ -2977,7 +3238,9 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       applyPlaybackRateLock,
       broadcastAudioChapterChange,
       clearSleepTimer,
+      enforceStopForVipLock,
       findNextChapterFor,
+      getChapterAccessDenialReason,
       getLockedSelectedVoice,
       isChapterPlayableNow,
       releaseAdvanceLock,
@@ -3048,7 +3311,12 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         return;
       }
 
-      if (!isChapterPlayableNow(novel, chapter)) {
+      const directDenial = getChapterAccessDenialReason(novel, chapter);
+      if (directDenial === 'vip') {
+        enforceStopForVipLock(novel, chapter, Boolean(options?.isAutoAdvance));
+        return;
+      }
+      if (directDenial === 'schedule') {
         const pubAt = getChapterPublishAt(chapter);
         setAudioError(
           pubAt
@@ -3068,6 +3336,10 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
       const fallbackToDeviceTtsForChapter = async () => {
         if (sessionNonce !== playbackSessionIdRef.current || !isAudioModeRef.current) return;
+        if (getChapterAccessDenialReason(novel, chapter) === 'vip') {
+          enforceStopForVipLock(novel, chapter, Boolean(options?.isAutoAdvance));
+          return;
+        }
         clearNetworkRecoveryTimer();
         setNetworkStatusMessage(null);
         setAudioError(null);
@@ -3418,7 +3690,8 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           const resolved = await resolveNeighborChapter(novel, chapter, 'next');
           nextChap = resolved.target;
         }
-        if (!nextChap) {
+        if (!nextChap || !isChapterPlayableNow(novel, nextChap)) {
+          clearNextMp3PreloadLink();
           nextChapterRef.current = null;
           nextAudioUrlRef.current = '';
           prefetchedIdRef.current = '';
@@ -3675,9 +3948,19 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           return;
         }
 
-        if (!isChapterPlayableNow(curNovel, nextChap)) {
+        const nextDenial = getChapterAccessDenialReason(curNovel, nextChap);
+        if (nextDenial === 'vip') {
+          enforceStopForVipLock(curNovel, nextChap, true);
+          return;
+        }
+        if (nextDenial === 'schedule') {
           playbackSessionIdRef.current += 1;
+          stopSingleAudioElement(true);
           stopDeviceSpeechSynthesis();
+          clearNextMp3PreloadLink();
+          nextChapterRef.current = null;
+          nextAudioUrlRef.current = '';
+          prefetchedIdRef.current = '';
           releaseAdvanceLock();
           setIsPlaying(false);
           isLoadingRef.current = false;
@@ -3970,9 +4253,11 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       broadcastAudioChapterChange,
       clearNetworkRecoveryTimer,
       clearSleepTimer,
+      enforceStopForVipLock,
       ensureChapterMp3Hydrated,
       findNextChapterFor,
       formatVoiceArtistLabel,
+      getChapterAccessDenialReason,
       getLockedSelectedVoice,
       isChapterPlayableNow,
       preloadChapterForAudio,
@@ -3996,6 +4281,23 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       isAudioModeRef.current = true;
       setIsAudioMode(true);
       setIsBarVisible(true);
+
+      if (activeNovelRef.current && activeChapterRef.current) {
+        const denial = getChapterAccessDenialReason(
+          activeNovelRef.current,
+          activeChapterRef.current
+        );
+        if (denial === 'vip') {
+          enforceStopForVipLock(activeNovelRef.current, activeChapterRef.current, false);
+          return;
+        }
+        if (denial === 'schedule') {
+          stopAllAudioOutputs(true);
+          setIsPlaying(false);
+          setIsLoading(false);
+          return;
+        }
+      }
 
       if (isDirectMp3Ref.current && activeNovelRef.current && activeChapterRef.current) {
         const directUrl = resolveChapterVoiceAudioUrl(
@@ -4074,11 +4376,14 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     },
     [
       applyPlaybackRateLock,
+      enforceStopForVipLock,
       formatVoiceArtistLabel,
+      getChapterAccessDenialReason,
       playDirectMp3Url,
       releaseAdvanceLock,
       resolveQueueIndexForChapterChunk,
       setIsBarVisible,
+      stopAllAudioOutputs,
     ]
   );
 
@@ -4115,6 +4420,23 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     isAudioModeRef.current = true;
     setIsAudioMode(true);
     setIsBarVisible(true);
+
+    if (activeNovelRef.current && activeChapterRef.current) {
+      const denial = getChapterAccessDenialReason(
+        activeNovelRef.current,
+        activeChapterRef.current
+      );
+      if (denial === 'vip') {
+        enforceStopForVipLock(activeNovelRef.current, activeChapterRef.current, false);
+        return;
+      }
+      if (denial === 'schedule') {
+        stopAllAudioOutputs(true);
+        setIsPlaying(false);
+        setIsLoading(false);
+        return;
+      }
+    }
 
     if (isDirectMp3Ref.current && activeNovelRef.current && activeChapterRef.current) {
       const audio = audioRef.current;
@@ -4202,13 +4524,17 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     await playChunkRef.current(activeQueueIndexRef.current);
   }, [
     applyPlaybackRateLock,
-    ensureChapterMp3Hydrated,
-    formatVoiceArtistLabel,
-    getLockedSelectedVoice,
-    play,
-    playDirectMp3Url,
-    setIsBarVisible,
-  ]);
+      enforceStopForVipLock,
+      ensureChapterMp3Hydrated,
+      formatVoiceArtistLabel,
+      getChapterAccessDenialReason,
+      getLockedSelectedVoice,
+      play,
+      playDirectMp3Url,
+      setIsBarVisible,
+      stopAllAudioOutputs,
+    ]
+  );
 
   const retryCurrentChunk = useCallback(async () => {
     setAudioError(null);
@@ -4218,6 +4544,23 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     isAudioModeRef.current = true;
     setIsAudioMode(true);
     setIsBarVisible(true);
+
+    if (activeNovelRef.current && activeChapterRef.current) {
+      const denial = getChapterAccessDenialReason(
+        activeNovelRef.current,
+        activeChapterRef.current
+      );
+      if (denial === 'vip') {
+        enforceStopForVipLock(activeNovelRef.current, activeChapterRef.current, false);
+        return;
+      }
+      if (denial === 'schedule') {
+        stopAllAudioOutputs(true);
+        setIsPlaying(false);
+        setIsLoading(false);
+        return;
+      }
+    }
 
     if (isDirectMp3Ref.current && activeNovelRef.current && activeChapterRef.current) {
       const lockedVoice = getLockedSelectedVoice();
@@ -4260,11 +4603,14 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     setIsPlaying(true);
     await playChunkRef.current(targetQueueIdx);
   }, [
+    enforceStopForVipLock,
     ensureChapterMp3Hydrated,
+    getChapterAccessDenialReason,
     getLockedSelectedVoice,
     playDirectMp3Url,
     releaseAdvanceLock,
     setIsBarVisible,
+    stopAllAudioOutputs,
   ]);
 
   const togglePlay = useCallback(() => {
@@ -4277,6 +4623,16 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   const seekToChunk = useCallback(
     async (index: number) => {
+      if (activeNovelRef.current && activeChapterRef.current) {
+        const denial = getChapterAccessDenialReason(
+          activeNovelRef.current,
+          activeChapterRef.current
+        );
+        if (denial === 'vip') {
+          enforceStopForVipLock(activeNovelRef.current, activeChapterRef.current, false);
+          return;
+        }
+      }
       if (isDirectMp3Ref.current) return;
       if (index < 0 || index >= (chunksRef.current?.length || 0)) return;
       setAudioError(null);
@@ -4380,6 +4736,13 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         return;
       }
 
+      // Kiểm tra lại quyền nghe khi đổi giọng (Nam Minh <-> Hằng Nga)
+      const voiceDenial = getChapterAccessDenialReason(curNovel, curChap);
+      if (voiceDenial === 'vip') {
+        enforceStopForVipLock(curNovel, curChap, false);
+        return;
+      }
+
       const wasActive =
         isPlaybackActiveRef.current || isBarVisibleRef.current || Boolean(audioErrorRef.current);
       const shouldAutoPlay = isPlaybackActiveRef.current || Boolean(audioErrorRef.current);
@@ -4391,6 +4754,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       nextChapterRef.current = null;
       nextAudioUrlRef.current = '';
       prefetchedIdRef.current = '';
+      clearNextMp3PreloadLink();
       releaseAdvanceLock();
       advanceErrorRetryCountRef.current = 0;
 
@@ -4404,7 +4768,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         );
       }
     },
-    [releaseAdvanceLock, stopAllAudioOutputs]
+    [enforceStopForVipLock, getChapterAccessDenialReason, releaseAdvanceLock, stopAllAudioOutputs]
   );
 
   const setPlaybackRate = useCallback(
@@ -4502,11 +4866,16 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         return;
       }
 
-      // Chặn tuyệt đối phát MP3 / đọc trước đối với chương chưa đến giờ phát hành (hoặc đang ẩn) với độc giả
-      if (!isChapterPlayableNow(novel, chapter)) {
+      // Chặn tuyệt đối phát MP3 / đọc trước đối với chương VIP chưa mua HOẶC chương chưa đến giờ phát hành / đang ẩn
+      const chapterDenial = getChapterAccessDenialReason(novel, chapter);
+      if (chapterDenial === 'vip') {
+        enforceStopForVipLock(novel, chapter, Boolean(options?.isAutoAdvance));
+        return;
+      }
+      if (chapterDenial === 'schedule') {
         inFlightChapterLoadKeyRef.current = null;
         releaseAdvanceLock();
-        stopAllAudioOutputs(false);
+        stopAllAudioOutputs(true);
         const pubAt = getChapterPublishAt(chapter);
         setAudioError(
           pubAt
@@ -4517,6 +4886,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         setIsLoading(false);
         return;
       }
+      setVipBlockedTarget(null);
 
       if (userExplicitAction) {
         releaseAdvanceLock();
@@ -4982,6 +5352,21 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
                     textContent = fetched.content;
                     effectiveChapter.content = fetched.content;
                   }
+                  const fetchedAny = fetched as Record<string, any>;
+                  if (fetchedAny.isVip === true) effectiveChapter.isVip = true;
+                  const fetchedPriceRaw = fetchedAny.price ?? fetchedAny.priceXu ?? fetchedAny.xuPrice;
+                  const fetchedPriceNum = Number(fetchedPriceRaw);
+                  if (
+                    Number.isFinite(fetchedPriceNum) &&
+                    fetchedPriceNum > 0 &&
+                    !(Number(effectiveChapter.priceXu ?? 0) > 0)
+                  ) {
+                    effectiveChapter.priceXu = fetchedPriceNum;
+                  }
+                  if (getChapterAccessDenialReason(effectiveNovel, effectiveChapter) === 'vip') {
+                    enforceStopForVipLock(effectiveNovel, effectiveChapter, isAutoAdvance);
+                    return;
+                  }
                   let updatedLinks = false;
                   const audioKeys: Array<keyof Pick<
                     Chapter,
@@ -5127,7 +5512,9 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       acquireAdvanceLock,
       broadcastAudioChapterChange,
       clearNetworkRecoveryTimer,
+      enforceStopForVipLock,
       filterPlayableChapters,
+      getChapterAccessDenialReason,
       getLockedSelectedVoice,
       isChapterPlayableNow,
       playDirectMp3Url,
@@ -5168,7 +5555,17 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         curChapter,
         'next'
       );
-      if (!rawNextChap || !isChapterPlayableNow(curNovel, rawNextChap)) {
+      if (!rawNextChap) {
+        releaseAdvanceLock();
+        stop();
+        return;
+      }
+      const nextDenial = getChapterAccessDenialReason(curNovel, rawNextChap);
+      if (nextDenial === 'vip') {
+        enforceStopForVipLock(curNovel, rawNextChap, true);
+        return;
+      }
+      if (nextDenial === 'schedule') {
         releaseAdvanceLock();
         stop();
         return;
@@ -5216,7 +5613,9 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   }, [
     acquireAdvanceLock,
     broadcastAudioChapterChange,
+    enforceStopForVipLock,
     ensureChapterMp3Hydrated,
+    getChapterAccessDenialReason,
     getLockedSelectedVoice,
     isChapterPlayableNow,
     pause,
@@ -5250,7 +5649,15 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         'next'
       );
       if (clickNonce !== playbackSessionIdRef.current) return;
-      if (!rawNextChap || !isChapterPlayableNow(curNovel, rawNextChap)) {
+      if (!rawNextChap) {
+        return;
+      }
+      const nextDenial = getChapterAccessDenialReason(curNovel, rawNextChap);
+      if (nextDenial === 'vip') {
+        enforceStopForVipLock(curNovel, rawNextChap, true);
+        return;
+      }
+      if (nextDenial === 'schedule') {
         return;
       }
 
@@ -5292,7 +5699,9 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
   }, [
     broadcastAudioChapterChange,
+    enforceStopForVipLock,
     ensureChapterMp3Hydrated,
+    getChapterAccessDenialReason,
     getLockedSelectedVoice,
     isChapterPlayableNow,
     playChapter,
@@ -5326,7 +5735,15 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         'prev'
       );
       if (clickNonce !== playbackSessionIdRef.current) return;
-      if (!rawPrevChap || !isChapterPlayableNow(curNovel, rawPrevChap)) {
+      if (!rawPrevChap) {
+        return;
+      }
+      const prevDenial = getChapterAccessDenialReason(curNovel, rawPrevChap);
+      if (prevDenial === 'vip') {
+        enforceStopForVipLock(curNovel, rawPrevChap, false);
+        return;
+      }
+      if (prevDenial === 'schedule') {
         return;
       }
 
@@ -5361,7 +5778,9 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
   }, [
     broadcastAudioChapterChange,
+    enforceStopForVipLock,
     ensureChapterMp3Hydrated,
+    getChapterAccessDenialReason,
     getLockedSelectedVoice,
     isChapterPlayableNow,
     playChapter,
@@ -5517,6 +5936,8 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         setIsMinimized,
         clearAudioError,
         clearFallbackNotice,
+        vipBlockedTarget,
+        clearVipBlockedTarget,
         closeBar,
         playNextChapter: handlePlayNextChapter,
         playPrevChapter: handlePlayPrevChapter,
