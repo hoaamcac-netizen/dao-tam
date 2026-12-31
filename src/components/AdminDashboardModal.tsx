@@ -34,6 +34,7 @@ import {
   getVietnamYearMonthKey,
   getVietnamDateKey,
   updateNovelMetadataInFirestore,
+  publishNovelNowInFirestore,
   runAdminAutoCleanupInFirestore,
   type FinanceStats,
   type MonthlyTopUpStats
@@ -103,7 +104,8 @@ import {
   ZoomIn,
   ZoomOut,
   Download,
-  FileAudio
+  FileAudio,
+  Send
 } from 'lucide-react';
 import { DaoTamLogo } from './DaoTamLogo';
 import { AdminNovelMp3DrawerModal } from './AdminGitHubAudioManager';
@@ -186,6 +188,7 @@ interface AdminDashboardModalProps {
   };
   onSupportChatRead?: () => void;
   onSupportChatsSynced?: (unreadCount: number) => void;
+  onNovelPublishedNow?: (novelId: string, novelPatch: Partial<Novel>) => void;
 }
 
 export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
@@ -226,6 +229,7 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
   serverPendingCounts,
   onSupportChatRead,
   onSupportChatsSynced,
+  onNovelPublishedNow,
 }) => {
   const [activeTab, setActiveTab] = useState<'requests' | 'submissions' | 'payouts' | 'reports' | 'novels' | 'batch' | 'comments' | 'tools' | 'users' | 'support_chat' | 'global_banner'>('requests');
   const visitedTabsRef = useRef<Set<string>>(new Set());
@@ -247,6 +251,40 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
     text: string;
   } | null>(null);
   const isCleaningUpRef = useRef<boolean>(false);
+  const [publishingNowNovelId, setPublishingNowNovelId] = useState<string | null>(null);
+  const [publishNowConfirmNovel, setPublishNowConfirmNovel] = useState<Novel | null>(null);
+  const [publishNowNotice, setPublishNowNotice] = useState<{
+    type: 'success' | 'error';
+    text: string;
+  } | null>(null);
+  const isPublishingNowRef = useRef<boolean>(false);
+
+  const handleConfirmPublishNovelNow = async () => {
+    const target = publishNowConfirmNovel;
+    if (!target?.id || isPublishingNowRef.current || publishingNowNovelId) return;
+    isPublishingNowRef.current = true;
+    setPublishingNowNovelId(target.id);
+    setPublishNowNotice(null);
+    try {
+      const res = await publishNovelNowInFirestore(target.id, target);
+      setPublishNowConfirmNovel(null);
+      onNovelPublishedNow?.(target.id, res.novelPatch);
+      setPublishNowNotice({
+        type: 'success',
+        text: `Đã đăng ngay bộ truyện "${target.title}" và gỡ lịch hẹn cho ${res.publishedChapterCount} chương!`,
+      });
+    } catch (err: any) {
+      console.error('[AdminDashboardModal] Lỗi đăng ngay bộ truyện:', err);
+      setPublishNowConfirmNovel(null);
+      setPublishNowNotice({
+        type: 'error',
+        text: err?.message || 'Không thể đăng ngay bộ truyện. Vui lòng thử lại sau!',
+      });
+    } finally {
+      isPublishingNowRef.current = false;
+      setPublishingNowNovelId(null);
+    }
+  };
 
   const pruneExpiredRejectedTopUpsInCache = () => {
     const cutoffMs = Date.now() - 24 * 60 * 60 * 1000;
@@ -4255,6 +4293,31 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
              ========================================================================= */}
           {activeTab === 'novels' && (
             <div className="space-y-4 overflow-x-hidden">
+              {publishNowNotice && (
+                <div
+                  className={`p-3.5 rounded-2xl border text-xs font-bold flex items-center justify-between gap-2 shadow-xs ${
+                    publishNowNotice.type === 'success'
+                      ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                      : 'bg-rose-50 border-rose-200 text-rose-800'
+                  }`}
+                >
+                  <div className="flex items-center gap-2 min-w-0">
+                    {publishNowNotice.type === 'success' ? (
+                      <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                    ) : (
+                      <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+                    )}
+                    <span className="break-words">{publishNowNotice.text}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setPublishNowNotice(null)}
+                    className="p-1 rounded-lg hover:bg-black/5 cursor-pointer shrink-0"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-white p-3.5 sm:p-4 rounded-2xl border border-slate-200 shadow-xs overflow-x-hidden">
                 <div className="flex-1 min-w-0 sm:max-w-md relative">
                   <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
@@ -4459,6 +4522,28 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
                         <Headphones className="w-3.5 h-3.5 text-emerald-600" />
                         <span>MP3 Chương</span>
                       </button>
+
+                      {!visibilityInfo.isManuallyHidden && visibilityInfo.isScheduledPending && (
+                        <button
+                          type="button"
+                          disabled={Boolean(publishingNowNovelId)}
+                          onClick={() => setPublishNowConfirmNovel(novel)}
+                          className="min-h-[38px] px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white border border-emerald-700 text-xs font-extrabold flex items-center gap-1 cursor-pointer transition shadow-xs disabled:opacity-50 disabled:cursor-not-allowed"
+                          title="Gỡ lịch hẹn của truyện và toàn bộ chương để đăng ngay lên Trang chủ"
+                        >
+                          {publishingNowNovelId === novel.id ? (
+                            <>
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              <span>Đang đăng...</span>
+                            </>
+                          ) : (
+                            <>
+                              <Send className="w-3.5 h-3.5" />
+                              <span>Đăng ngay</span>
+                            </>
+                          )}
+                        </button>
+                      )}
 
                       {onOpenEditNovel && (
                         <button
@@ -6704,6 +6789,59 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {publishNowConfirmNovel && (
+        <div className="fixed inset-0 z-[140] bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl max-w-md w-full p-5 sm:p-6 shadow-2xl border border-emerald-200 space-y-4">
+            <h4 className="font-black text-slate-900 text-sm sm:text-base flex items-center gap-2">
+              <Send className="w-5 h-5 text-emerald-600 flex-shrink-0" />
+              Xác Nhận Đăng Ngay
+            </h4>
+            <p className="text-xs sm:text-sm text-slate-700 leading-relaxed">
+              Đăng ngay bộ truyện <strong>&ldquo;{publishNowConfirmNovel.title}&rdquo;</strong> và gỡ lịch hẹn của toàn bộ{' '}
+              <strong>
+                {Math.max(
+                  Array.isArray(publishNowConfirmNovel.chapters) ? publishNowConfirmNovel.chapters.length : 0,
+                  Number(publishNowConfirmNovel.totalChapters || 0)
+                )}{' '}
+                chương
+              </strong>{' '}
+              để hiển thị lên Trang chủ?
+            </p>
+            <p className="text-[11px] text-slate-500">
+              Nội dung chương, giá Xu/VIP và toàn bộ link MP3 (Nam Minh / Hằng Nga) sẽ được giữ nguyên 100%.
+            </p>
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                disabled={Boolean(publishingNowNovelId)}
+                onClick={() => setPublishNowConfirmNovel(null)}
+                className="min-h-[40px] px-4 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold cursor-pointer transition disabled:opacity-50"
+              >
+                Hủy
+              </button>
+              <button
+                type="button"
+                disabled={Boolean(publishingNowNovelId)}
+                onClick={handleConfirmPublishNovelNow}
+                className="min-h-[40px] px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-extrabold cursor-pointer transition flex items-center gap-1.5 shadow-sm disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                {publishingNowNovelId ? (
+                  <>
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    <span>Đang xuất bản...</span>
+                  </>
+                ) : (
+                  <>
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    <span>Xác nhận Đăng ngay</span>
+                  </>
+                )}
+              </button>
+            </div>
           </div>
         </div>
       )}

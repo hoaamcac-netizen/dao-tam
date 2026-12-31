@@ -11,6 +11,7 @@ import {
   formatScheduleShort,
   fromDatetimeLocalInput,
   getNovelLatestPublishAt,
+  getNovelScheduledAtMs,
   toDatetimeLocalInput,
 } from '../utils/rulesAndVoices';
 import { 
@@ -143,17 +144,28 @@ export const BatchUploadChaptersPage: React.FC<BatchUploadChaptersPageProps> = (
   const [copiedTemplate, setCopiedTemplate] = useState(false);
   const [feedbackMsg, setFeedbackMsg] = useState<{ text: string; type: 'success' | 'error' } | null>(null);
 
-  // Cấu hình Lịch đăng chương (Đăng ngay lập tức vs Lên lịch đăng tự động — hỗ trợ đăng cùng lúc 0p & nhiều chương mỗi đợt)
+  // Cấu hình Lịch đăng chương (Đăng ngay lập tức vs Lên lịch đăng tự động — tự động kế thừa lịch hẹn của bộ truyện nếu có)
+  const novelFutureSchedMs = useMemo(() => {
+    const ms = getNovelScheduledAtMs(novel);
+    return typeof ms === 'number' && ms > Date.now() ? ms : 0;
+  }, [novel]);
   const existingMaxPublishAt = useMemo(
     () => Math.max(getNovelLatestPublishAt(novel, cleanExistingChapters), remoteMaxPublishAt),
     [novel, cleanExistingChapters, remoteMaxPublishAt]
   );
-  const [scheduleMode, setScheduleMode] = useState<'immediate' | 'scheduled'>('immediate');
+  const [scheduleMode, setScheduleMode] = useState<'immediate' | 'scheduled'>(() =>
+    novelFutureSchedMs > 0 ? 'scheduled' : 'immediate'
+  );
   const [scheduleStartStr, setScheduleStartStr] = useState<string>(() => {
+    if (novelFutureSchedMs > 0) {
+      return toDatetimeLocalInput(novelFutureSchedMs);
+    }
     const base = Math.max(Date.now() + 30 * 60_000, getNovelLatestPublishAt(novel, cleanExistingChapters) + 60_000);
     return toDatetimeLocalInput(base);
   });
-  const [scheduleIntervalMinutes, setScheduleIntervalMinutes] = useState<number>(60);
+  const [scheduleIntervalMinutes, setScheduleIntervalMinutes] = useState<number>(() =>
+    novelFutureSchedMs > 0 ? 0 : 60
+  );
   const [chaptersPerBatch, setChaptersPerBatch] = useState<number>(1);
   const [customChapterPublishAt, setCustomChapterPublishAt] = useState<Record<string, number>>({});
 
@@ -162,12 +174,20 @@ export const BatchUploadChaptersPage: React.FC<BatchUploadChaptersPageProps> = (
     const minStart = Math.max(Date.now() + 30 * 60_000, existingMaxPublishAt + 60_000);
     setScheduleStartStr((prev) => {
       const parsed = fromDatetimeLocalInput(prev);
+      const isInheritingNovelSched = Boolean(
+        parsed &&
+          novelFutureSchedMs > 0 &&
+          Math.floor(parsed / 60_000) === Math.floor(novelFutureSchedMs / 60_000)
+      );
+      if (isInheritingNovelSched) {
+        return prev;
+      }
       if (!parsed || parsed < existingMaxPublishAt + 60_000) {
         return toDatetimeLocalInput(minStart);
       }
       return prev;
     });
-  }, [existingMaxPublishAt]);
+  }, [existingMaxPublishAt, novelFutureSchedMs]);
 
   // Tính toán thuần mốc giờ cho từng chương trực tiếp khi render (tuyệt đối không tạo useEffect gọi lại state hay Firebase)
   const scheduleValidation = useMemo(() => {
@@ -200,10 +220,15 @@ export const BatchUploadChaptersPage: React.FC<BatchUploadChaptersPageProps> = (
           : undefined;
       effectivePublishAtById[ch.id] = ts;
 
+      const isInheritingNovelSched = Boolean(
+        ts &&
+          novelFutureSchedMs > 0 &&
+          Math.floor(ts / 60_000) === Math.floor(novelFutureSchedMs / 60_000)
+      );
       let errMsg = '';
       if (!ts) {
         errMsg = 'Vui lòng chọn ngày giờ hợp lệ.';
-      } else if (existingMaxPublishAt > 0 && ts < existingMaxPublishAt + 60_000) {
+      } else if (!isInheritingNovelSched && existingMaxPublishAt > 0 && ts < existingMaxPublishAt + 60_000) {
         errMsg = `Phải trễ hơn mốc đã hẹn cao nhất hiện có ít nhất 1 phút (${formatScheduleFull(existingMaxPublishAt + 60_000)}).`;
       } else if (prevTs !== undefined && ts < prevTs) {
         errMsg = `Không được sớm hơn giờ đăng Chương ${prevChapNum} (${formatScheduleFull(prevTs)}).`;
@@ -235,6 +260,7 @@ export const BatchUploadChaptersPage: React.FC<BatchUploadChaptersPageProps> = (
     parsedChapters,
     customChapterPublishAt,
     existingMaxPublishAt,
+    novelFutureSchedMs,
   ]);
 
   const handleAutoSortSchedule = () => {
@@ -1135,6 +1161,12 @@ Nội dung chương 3 viết ở đây...`;
               <span>Lên lịch đăng tự động</span>
             </button>
           </div>
+
+          {novelFutureSchedMs > 0 && scheduleMode === 'scheduled' && (
+            <p className="text-[11px] font-semibold text-amber-800 bg-amber-50 border border-amber-200 rounded-xl px-3 py-2">
+              Bộ truyện đang hẹn giờ <strong>{formatScheduleFull(novelFutureSchedMs)}</strong> — các chương mới tự động kế thừa cùng mốc lịch này (bạn vẫn có thể đổi lịch riêng bên dưới nếu muốn).
+            </p>
+          )}
 
           {scheduleMode === 'scheduled' && (
             <div className="space-y-4 pt-2 border-t border-slate-100">

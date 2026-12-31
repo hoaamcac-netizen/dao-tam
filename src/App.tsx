@@ -4097,6 +4097,18 @@ function DaoTamApp() {
     }
   };
 
+  // Cập nhật ngay lập tức state & cache localStorage sau khi Admin bấm "Đăng ngay"
+  const handleNovelPublishedNow = (novelId: string, novelPatch: Partial<Novel>) => {
+    setNovels((prev) => {
+      const next = (prev || []).map((n) => (n.id === novelId ? { ...n, ...novelPatch } : n));
+      saveNovelsToStorage(next);
+      return next;
+    });
+    setSelectedNovel((prev) => (prev && prev.id === novelId ? { ...prev, ...novelPatch } : prev));
+    setEditingNovel((prev) => (prev && prev.id === novelId ? { ...prev, ...novelPatch } : prev));
+    showGlobalBanner('Đã đăng ngay bộ truyện và hiển thị lên đầu Trang chủ!', 'success');
+  };
+
   // Đồng bộ tức thì tất cả các trường link MP3 + cờ hasMaleAudio / hasFemaleAudio của 1 chương vào state của App
   const handleChapterAudioUpdated = (novelId: string, updatedChapter: Chapter) => {
     const cleanOpt = (v?: string) =>
@@ -5376,6 +5388,7 @@ function DaoTamApp() {
             novel={editingNovel}
             onSaveNovel={handleSaveEditedNovel}
             onChapterAudioUpdated={handleChapterAudioUpdated}
+            onNovelPublishedNow={handleNovelPublishedNow}
             genres={genres}
             onAddNewGenre={handleAddNewGenre}
             onHomeClick={handleReturnToHome}
@@ -5899,6 +5912,7 @@ function DaoTamApp() {
         serverPendingCounts={adminServerPendingCounts}
         onSupportChatRead={() => adjustAdminPendingCount('chats', -1)}
         onSupportChatsSynced={(unreadCount) => syncAdminPendingCategoryExact('chats', unreadCount)}
+        onNovelPublishedNow={handleNovelPublishedNow}
       />
 
       {/* Edit Novel & Chapters (Page View is primary in-web flow) */}
@@ -5914,6 +5928,7 @@ function DaoTamApp() {
           novel={editingNovel}
           onSaveNovel={handleSaveEditedNovel}
           onChapterAudioUpdated={handleChapterAudioUpdated}
+          onNovelPublishedNow={handleNovelPublishedNow}
           genres={genres}
           onAddNewGenre={handleAddNewGenre}
           onHomeClick={handleReturnToHome}

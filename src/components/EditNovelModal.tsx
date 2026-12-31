@@ -28,7 +28,9 @@ import {
   deleteBatchChaptersFromFirestore,
   toggleHideChapterInFirestore,
   toggleHideBatchChaptersInFirestore,
-  saveEditedChaptersToSubcollection
+  saveEditedChaptersToSubcollection,
+  syncNovelScheduleToChaptersInFirestore,
+  publishNovelNowInFirestore
 } from '../firebase/services';
 import { 
   X, 
@@ -62,7 +64,8 @@ import {
   Clock,
   Wand2,
   AlertCircle,
-  Youtube
+  Youtube,
+  Send
 } from 'lucide-react';
 
 export interface EditNovelModalProps {
@@ -75,6 +78,7 @@ export interface EditNovelModalProps {
   onAddNewGenre?: (name: string) => void;
   onSaveNovel: (updatedNovel: Novel) => Promise<void> | void;
   onChapterAudioUpdated?: (novelId: string, updatedChapter: Chapter) => void;
+  onNovelPublishedNow?: (novelId: string, novelPatch: Partial<Novel>) => void;
   onHomeClick?: () => void;
 }
 
@@ -93,6 +97,7 @@ const EditNovelModalContent: React.FC<Omit<EditNovelModalProps, 'novel'> & { nov
   onAddNewGenre,
   onSaveNovel,
   onChapterAudioUpdated,
+  onNovelPublishedNow,
   onHomeClick,
 }) => {
   const [activeTab, setActiveTab] = useState<'info' | 'chapters'>('info');
@@ -111,6 +116,9 @@ const EditNovelModalContent: React.FC<Omit<EditNovelModalProps, 'novel'> & { nov
     return ms ? toDatetimeLocalInput(ms) : '';
   });
   const [novelScheduleCleared, setNovelScheduleCleared] = useState<boolean>(false);
+  const [isPublishingNow, setIsPublishingNow] = useState<boolean>(false);
+  const [showPublishNowConfirm, setShowPublishNowConfirm] = useState<boolean>(false);
+  const isPublishingNowRef = useRef<boolean>(false);
   const [youtubeEpisodesDraft, setYoutubeEpisodesDraft] = useState<YouTubeEpisodeDraft[]>(() =>
     novelToYouTubeEpisodeDrafts(novel)
   );
@@ -139,6 +147,18 @@ const EditNovelModalContent: React.FC<Omit<EditNovelModalProps, 'novel'> & { nov
   const vipChaptersCount = useMemo(() => {
     return (chapters || []).filter((c) => c.isVip)?.length || 0;
   }, [chapters]);
+
+  const pendingScheduledChaptersCount = useMemo(() => {
+    return (chapters || []).filter((c) => isChapterScheduledPending(c)).length;
+  }, [chapters]);
+
+  const hasAnyActiveSchedule = useMemo(() => {
+    return (
+      novelScheduledInput.trim().length > 0 ||
+      Boolean(getNovelScheduledAtMs(novel)) ||
+      pendingScheduledChaptersCount > 0
+    );
+  }, [novelScheduledInput, novel, pendingScheduledChaptersCount]);
 
   const [fullBookPriceXu, setFullBookPriceXu] = useState<number>(() => {
     return novel.fullBookPriceXu || calculatedListedPrice || 0;
@@ -503,6 +523,15 @@ const EditNovelModalContent: React.FC<Omit<EditNovelModalProps, 'novel'> & { nov
     }
   };
 
+  const activeNovelFutureSchedMs = useMemo(() => {
+    if (novelScheduleCleared) return 0;
+    const parsedInput = novelScheduledInput.trim()
+      ? fromDatetimeLocalInput(novelScheduledInput)
+      : undefined;
+    const candidate = parsedInput !== undefined ? parsedInput : getNovelScheduledAtMs(novel);
+    return typeof candidate === 'number' && candidate > Date.now() ? candidate : 0;
+  }, [novelScheduleCleared, novelScheduledInput, novel]);
+
   const editScheduleBounds = useMemo(() => {
     if (!editingChapter) {
       return { prevMaxTs: 0, nextMinTs: Infinity, error: '', selectedTs: undefined as number | undefined };
@@ -527,17 +556,22 @@ const EditNovelModalContent: React.FC<Omit<EditNovelModalProps, 'novel'> & { nov
     }
 
     const selectedTs = fromDatetimeLocalInput(editScheduleInput);
+    const isInheritingNovelSchedule = Boolean(
+      selectedTs &&
+        activeNovelFutureSchedMs > 0 &&
+        Math.floor(selectedTs / 60_000) === Math.floor(activeNovelFutureSchedMs / 60_000)
+    );
     let error = '';
     if (!selectedTs) {
       error = 'Vui lòng chọn ngày giờ hợp lệ.';
-    } else if (prevMaxTs > 0 && selectedTs < prevMaxTs + 60_000) {
+    } else if (!isInheritingNovelSchedule && prevMaxTs > 0 && selectedTs < prevMaxTs + 60_000) {
       error = `Thời gian hẹn giờ phải trễ hơn chương trước ít nhất 1 phút (${formatScheduleFull(prevMaxTs + 60_000)}).`;
-    } else if (nextMinTs < Infinity && selectedTs > nextMinTs - 60_000) {
+    } else if (!isInheritingNovelSchedule && nextMinTs < Infinity && selectedTs > nextMinTs - 60_000) {
       error = `Thời gian hẹn giờ phải sớm hơn chương sau ít nhất 1 phút (${formatScheduleFull(nextMinTs - 60_000)}).`;
     }
 
     return { prevMaxTs, nextMinTs, error, selectedTs };
-  }, [editingChapter, chapters, editScheduleMode, editScheduleInput]);
+  }, [editingChapter, chapters, editScheduleMode, editScheduleInput, activeNovelFutureSchedMs]);
 
   const handleAutoFixEditSchedule = () => {
     const { prevMaxTs, nextMinTs } = editScheduleBounds;
@@ -557,14 +591,20 @@ const EditNovelModalContent: React.FC<Omit<EditNovelModalProps, 'novel'> & { nov
     setEditScheduleInput(toDatetimeLocalInput(suggested));
   };
 
-  // Open Chapter Editor for new chapter
+  // Open Chapter Editor for new chapter (tự động kế thừa lịch hẹn tương lai của bộ truyện nếu có)
   const handleAddNewChapter = () => {
     const safeChaps = Array.isArray(chapters) ? chapters : [];
     const nextNumber = (safeChaps?.length || 0) > 0 ? Math.max(...safeChaps.map((c) => c.number || 0)) + 1 : 1;
     const { isVip, priceXu } = calculateChapterVip(nextNumber, novel.totalChapters || safeChaps?.length || 100);
     const maxExistingTs = getNovelLatestPublishAt(novel, safeChaps);
-    setEditScheduleMode('immediate');
-    setEditScheduleInput(toDatetimeLocalInput(Math.max(Date.now() + 30 * 60_000, maxExistingTs + 60_000)));
+    const inheritSchedMs = activeNovelFutureSchedMs > 0 ? activeNovelFutureSchedMs : undefined;
+    if (inheritSchedMs) {
+      setEditScheduleMode('scheduled');
+      setEditScheduleInput(toDatetimeLocalInput(inheritSchedMs));
+    } else {
+      setEditScheduleMode('immediate');
+      setEditScheduleInput(toDatetimeLocalInput(Math.max(Date.now() + 30 * 60_000, maxExistingTs + 60_000)));
+    }
     
     setEditingChapter({
       id: `${novel.id}-c${nextNumber}-${Date.now()}`,
@@ -576,6 +616,9 @@ const EditNovelModalContent: React.FC<Omit<EditNovelModalProps, 'novel'> & { nov
       publishedDate: new Date().toISOString().split('T')[0],
       isVip,
       priceXu,
+      ...(inheritSchedMs
+        ? { publishAt: inheritSchedMs, scheduledPublishAt: inheritSchedMs }
+        : {}),
     });
     setIsNewChapter(true);
   };
@@ -677,8 +720,10 @@ const EditNovelModalContent: React.FC<Omit<EditNovelModalProps, 'novel'> & { nov
 
     const nowSaveTs = Date.now();
     const origNovelSchedMs = getNovelScheduledAtMs(novel);
-    const parsedInputSchedMs = novelScheduledInput.trim()
-      ? fromDatetimeLocalInput(novelScheduledInput)
+    const origNovelSchedInput = origNovelSchedMs ? toDatetimeLocalInput(origNovelSchedMs) : '';
+    const trimmedInputSched = novelScheduledInput.trim();
+    const parsedInputSchedMs = trimmedInputSched
+      ? fromDatetimeLocalInput(trimmedInputSched)
       : undefined;
     // Giữ nguyên vẹn mốc hẹn giờ nếu Admin không chủ động xóa lịch
     const effectiveNovelSchedMs = novelScheduleCleared
@@ -700,6 +745,44 @@ const EditNovelModalContent: React.FC<Omit<EditNovelModalProps, 'novel'> & { nov
         },
         nowSaveTs
       );
+
+    // So sánh theo độ phân giải phút của datetime-local để tránh đọc/ghi thừa khi Admin chỉ sửa tên, văn án, ảnh bìa
+    const scheduleChanged =
+      (novelScheduleCleared && origNovelSchedMs !== undefined) ||
+      trimmedInputSched !== origNovelSchedInput;
+
+    const shouldSyncScheduleDown = scheduleChanged;
+
+    const syncedChaptersForSave = shouldSyncScheduleDown
+      ? (chapters || []).map((ch) => {
+          if (effectiveNovelSchedMs === null) {
+            const nextCh: Chapter = { ...ch };
+            delete (nextCh as any).publishAt;
+            delete (nextCh as any).scheduledPublishAt;
+            delete (nextCh as any).scheduledAt;
+            delete (nextCh as any).releaseAt;
+            return nextCh;
+          }
+          return {
+            ...ch,
+            publishAt: effectiveNovelSchedMs,
+            scheduledPublishAt: effectiveNovelSchedMs,
+          };
+        })
+      : chapters;
+
+    const syncedVisibleChaps = syncedChaptersForSave.filter((c) => isChapterVisibleToReader(c, false));
+    const syncedPublicLatestChap =
+      syncedVisibleChaps.length > 0
+        ? syncedVisibleChaps[syncedVisibleChaps.length - 1]
+        : chapsLen > 0
+        ? syncedChaptersForSave[chapsLen - 1]
+        : null;
+    const syncedLatestChapterTitle = syncedPublicLatestChap?.title
+      ? (syncedPublicLatestChap.title.startsWith('Chương')
+          ? syncedPublicLatestChap.title
+          : `Chương ${syncedPublicLatestChap.number}: ${syncedPublicLatestChap.title}`)
+      : 'Chưa có chương';
 
     const updatedNovel: Novel = {
       ...novel,
@@ -727,9 +810,11 @@ const EditNovelModalContent: React.FC<Omit<EditNovelModalProps, 'novel'> & { nov
       description: description.trim(),
       categories: selectedGenres,
       totalChapters: effectiveTotal,
-      latestChapterTitle,
-      latestChapterNumber: publicLatestChap?.number || 0,
-      latestPublishAt,
+      latestChapterTitle: shouldSyncScheduleDown ? syncedLatestChapterTitle : latestChapterTitle,
+      latestChapterNumber: (shouldSyncScheduleDown ? syncedPublicLatestChap?.number : publicLatestChap?.number) || 0,
+      latestPublishAt: shouldSyncScheduleDown
+        ? (getNovelLatestPublishAt(undefined, syncedChaptersForSave) || undefined)
+        : latestPublishAt,
       scheduledPublishAt: effectiveNovelSchedMs,
       ...(novelScheduleCleared
         ? { scheduledAt: null, publishAt: null, releaseAt: null }
@@ -738,12 +823,16 @@ const EditNovelModalContent: React.FC<Omit<EditNovelModalProps, 'novel'> & { nov
       ...(chapsLen > 0 ? audioCounts : {}),
       fullBookPriceXu: effectiveListedPrice,
       fullBookDiscountPriceXu: effectiveDiscountPrice,
-      chapters,
-      updatedAt: !isFutureScheduledNow && hasChapterChanges ? nowSaveTs : (novel.updatedAt || nowSaveTs),
-      lastChapterUpdatedAt: !isFutureScheduledNow && hasChapterChanges ? nowSaveTs : (novel.lastChapterUpdatedAt ?? novel.updatedAt),
+      chapters: syncedChaptersForSave,
+      updatedAt: !isFutureScheduledNow && (hasChapterChanges || (shouldSyncScheduleDown && effectiveNovelSchedMs === null))
+        ? nowSaveTs
+        : (novel.updatedAt || nowSaveTs),
+      lastChapterUpdatedAt: !isFutureScheduledNow && (hasChapterChanges || (shouldSyncScheduleDown && effectiveNovelSchedMs === null))
+        ? nowSaveTs
+        : (novel.lastChapterUpdatedAt ?? novel.updatedAt),
       lastUpdated: isFutureScheduledNow
         ? 'Đang hẹn giờ'
-        : hasChapterChanges
+        : hasChapterChanges || (shouldSyncScheduleDown && effectiveNovelSchedMs === null)
         ? 'Vừa xong'
         : (novel.lastUpdated || 'Vừa chỉnh sửa xong'),
     };
@@ -761,14 +850,35 @@ const EditNovelModalContent: React.FC<Omit<EditNovelModalProps, 'novel'> & { nov
 
     try {
       if (modifiedChaptersMapRef.current.size > 0) {
-        await saveEditedChaptersToSubcollection(
-          novel.id,
-          Array.from(modifiedChaptersMapRef.current.values())
-        );
+        const editedList = Array.from(modifiedChaptersMapRef.current.values()).map((ch) => {
+          if (!shouldSyncScheduleDown) return ch;
+          if (effectiveNovelSchedMs === null) {
+            const nextCh: Chapter = { ...ch };
+            delete (nextCh as any).publishAt;
+            delete (nextCh as any).scheduledPublishAt;
+            delete (nextCh as any).scheduledAt;
+            delete (nextCh as any).releaseAt;
+            return nextCh;
+          }
+          return { ...ch, publishAt: effectiveNovelSchedMs, scheduledPublishAt: effectiveNovelSchedMs };
+        });
+        await saveEditedChaptersToSubcollection(novel.id, editedList);
         modifiedChaptersMapRef.current.clear();
       }
+      let syncedCount = 0;
+      if (shouldSyncScheduleDown) {
+        const syncRes = await syncNovelScheduleToChaptersInFirestore(novel.id, effectiveNovelSchedMs);
+        syncedCount = syncRes.syncedCount;
+        setChapters(syncedChaptersForSave);
+      }
       await onSaveNovel(updatedNovel);
-      setSaveSuccessMsg('Đã lưu thành công tất cả thay đổi của truyện và các chương!');
+      setSaveSuccessMsg(
+        shouldSyncScheduleDown
+          ? effectiveNovelSchedMs === null
+            ? `Đã lưu thay đổi và gỡ lịch hẹn cho ${syncedCount} chương!`
+            : `Đã lưu thay đổi và đồng bộ lịch hẹn cho ${syncedCount} chương!`
+          : 'Đã lưu thành công tất cả thay đổi của truyện và các chương!'
+      );
       setTimeout(() => {
         setSaveSuccessMsg('');
         onClose();
@@ -780,6 +890,37 @@ const EditNovelModalContent: React.FC<Omit<EditNovelModalProps, 'novel'> & { nov
       clearTimeout(watchdog);
       savingRef.current = false;
       setIsSaving(false);
+    }
+  };
+
+  // Xử lý bấm "Đăng ngay" trọn gói (khóa chống bấm đúp ref + state, không retry tự động)
+  const handleConfirmPublishNovelNow = async () => {
+    if (isPublishingNowRef.current || isPublishingNow || !novel?.id) return;
+    isPublishingNowRef.current = true;
+    setIsPublishingNow(true);
+    setSaveErrorMsg('');
+    setSaveSuccessMsg('');
+    try {
+      const res = await publishNovelNowInFirestore(novel.id, { ...novel, chapters });
+      modifiedChaptersMapRef.current.clear();
+      setChapters(res.chapters);
+      setIsHidden(false);
+      setNovelScheduledInput('');
+      setNovelScheduleCleared(true);
+      setHasChapterChanges(false);
+      setShowPublishNowConfirm(false);
+      onNovelPublishedNow?.(novel.id, res.novelPatch);
+      setSaveSuccessMsg(
+        `Đã đăng ngay bộ truyện và gỡ lịch hẹn cho ${res.publishedChapterCount} chương!`
+      );
+      setTimeout(() => setSaveSuccessMsg(''), 4000);
+    } catch (err: any) {
+      console.error('Lỗi khi đăng ngay bộ truyện:', err);
+      setShowPublishNowConfirm(false);
+      setSaveErrorMsg(err?.message || 'Không thể đăng ngay bộ truyện. Vui lòng thử lại sau!');
+    } finally {
+      isPublishingNowRef.current = false;
+      setIsPublishingNow(false);
     }
   };
 
@@ -1115,8 +1256,9 @@ const EditNovelModalContent: React.FC<Omit<EditNovelModalProps, 'novel'> & { nov
                           type="datetime-local"
                           value={novelScheduledInput}
                           onChange={(e) => {
-                            setNovelScheduledInput(e.target.value);
-                            setNovelScheduleCleared(e.target.value.trim() === '');
+                            const nextVal = e.target.value;
+                            setNovelScheduledInput(nextVal);
+                            setNovelScheduleCleared(nextVal.trim() === '');
                           }}
                           className="flex-1 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 rounded-xl px-3 py-2 text-xs sm:text-sm font-semibold text-slate-900 dark:text-slate-100 focus:outline-none focus:border-amber-500"
                         />
@@ -1132,8 +1274,40 @@ const EditNovelModalContent: React.FC<Omit<EditNovelModalProps, 'novel'> & { nov
                             Xóa lịch
                           </button>
                         )}
+                        {hasAnyActiveSchedule && (
+                          <button
+                            type="button"
+                            disabled={isPublishingNow || isSaving}
+                            onClick={() => setShowPublishNowConfirm(true)}
+                            className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-extrabold cursor-pointer transition whitespace-nowrap flex items-center justify-center gap-1.5 shadow-sm disabled:opacity-50 disabled:cursor-not-allowed"
+                          >
+                            {isPublishingNow ? (
+                              <>
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                <span>Đang đăng...</span>
+                              </>
+                            ) : (
+                              <>
+                                <Send className="w-3.5 h-3.5" />
+                                <span>Đăng ngay</span>
+                              </>
+                            )}
+                          </button>
+                        )}
                       </div>
-                      <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1.5">
+                      <p className={`text-[11px] font-medium mt-2 ${
+                        isFuturePreview
+                          ? 'text-amber-900/90 dark:text-amber-200/90'
+                          : 'text-slate-600 dark:text-slate-300'
+                      }`}>
+                        Khi bấm <strong>Lưu Thay Đổi</strong> hoặc <strong>Xóa lịch</strong>, lịch hẹn sẽ tự động đồng bộ xuống toàn bộ chương bên trong.
+                      </p>
+                      {pendingScheduledChaptersCount > 0 && !isFuturePreview && (
+                        <p className="text-[11px] font-semibold text-amber-800 dark:text-amber-300 mt-1">
+                          Hiện vẫn còn <strong>{pendingScheduledChaptersCount}</strong> chương bên trong đang hẹn giờ — bấm <strong>Đăng ngay</strong> để gỡ lịch đồng loạt.
+                        </p>
+                      )}
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
                         Khi đang hẹn giờ tương lai, truyện sẽ tự ẩn khỏi Trang chủ (kể cả khi bạn cập nhật MP3) và tự động hiện ra đúng phút hẹn.
                       </p>
                     </div>
@@ -1539,6 +1713,23 @@ const EditNovelModalContent: React.FC<Omit<EditNovelModalProps, 'novel'> & { nov
                       <span>Xóa {selectedChapterIds?.length || 0} chương</span>
                     </button>
                   </>
+                )}
+
+                {pendingScheduledChaptersCount > 0 && (
+                  <button
+                    type="button"
+                    disabled={isPublishingNow || isSaving}
+                    onClick={() => setShowPublishNowConfirm(true)}
+                    className="px-3.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs flex items-center gap-1.5 shadow-sm cursor-pointer transition disabled:opacity-50 disabled:cursor-not-allowed"
+                    title="Gỡ lịch hẹn của toàn bộ chương và đưa truyện lên Trang chủ ngay"
+                  >
+                    {isPublishingNow ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Send className="w-3.5 h-3.5" />
+                    )}
+                    <span>Đăng ngay tất cả chương hẹn ({pendingScheduledChaptersCount})</span>
+                  </button>
                 )}
 
                 <button
@@ -2084,6 +2275,52 @@ const EditNovelModalContent: React.FC<Omit<EditNovelModalProps, 'novel'> & { nov
                 className="px-4 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold cursor-pointer transition"
               >
                 Xóa Chương
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {showPublishNowConfirm && (
+        <div className="fixed inset-0 z-[135] bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl max-w-md w-full p-5 sm:p-6 shadow-2xl border border-emerald-200 space-y-4">
+            <h4 className="font-black text-slate-900 text-sm sm:text-base flex items-center gap-2">
+              <Send className="w-5 h-5 text-emerald-600 flex-shrink-0" />
+              Xác Nhận Đăng Ngay
+            </h4>
+            <p className="text-xs sm:text-sm text-slate-700 leading-relaxed">
+              Đăng ngay bộ truyện <strong>&ldquo;{novel.title}&rdquo;</strong> và gỡ lịch hẹn của toàn bộ{' '}
+              <strong>{Math.max(chapters?.length || 0, Number(novel.totalChapters || 0))} chương</strong> để hiển thị lên Trang chủ?
+            </p>
+            <p className="text-[11px] text-slate-500">
+              Nội dung chữ, giá Xu/VIP và toàn bộ link MP3 (Nam Minh / Hằng Nga) sẽ được giữ nguyên 100%.
+            </p>
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                disabled={isPublishingNow}
+                onClick={() => setShowPublishNowConfirm(false)}
+                className="px-4 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold cursor-pointer transition disabled:opacity-50"
+              >
+                Hủy
+              </button>
+              <button
+                type="button"
+                disabled={isPublishingNow}
+                onClick={handleConfirmPublishNovelNow}
+                className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-extrabold cursor-pointer transition flex items-center gap-1.5 shadow-sm disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                {isPublishingNow ? (
+                  <>
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    <span>Đang xuất bản...</span>
+                  </>
+                ) : (
+                  <>
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    <span>Xác nhận Đăng ngay</span>
+                  </>
+                )}
               </button>
             </div>
           </div>

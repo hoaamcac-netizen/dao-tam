@@ -255,10 +255,15 @@ export async function withTimeout<T>(
  */
 export function cleanUndefinedFields<T extends Record<string, any>>(obj: T): T {
   if (!obj || typeof obj !== 'object') return obj;
+  if (obj instanceof Date) return obj;
   if (Array.isArray(obj)) {
     return (obj || [])
       .filter((item) => item !== undefined)
       .map((item) => (item && typeof item === 'object' ? cleanUndefinedFields(item) : (typeof item === 'number' && Number.isNaN(item) ? 0 : item))) as any;
+  }
+  const proto = Object.getPrototypeOf(obj);
+  if (proto !== null && proto !== Object.prototype) {
+    return obj;
   }
   const cleaned: any = {};
   for (const [key, val] of Object.entries(obj)) {
@@ -5443,6 +5448,17 @@ export async function saveNovelToFirestore(
     delete payloadData.isYoutubeVipLocked;
   }
 
+  // Nếu người dùng chủ động xóa lịch hẹn cấp bộ truyện -> gỡ sạch các trường alias trên Firestore
+  if ((novel as any).scheduledAt === null) {
+    payloadData.scheduledAt = deleteField();
+  }
+  if ((novel as any).publishAt === null) {
+    payloadData.publishAt = deleteField();
+  }
+  if ((novel as any).releaseAt === null) {
+    payloadData.releaseAt = deleteField();
+  }
+
   const payload = cleanUndefinedFields(payloadData);
   const validChapterNumbers = new Set<number>((chapters || []).map((c) => Number(c.number)));
 
@@ -6410,6 +6426,264 @@ export async function saveEditedChaptersToSubcollection(
     chapters.map((c) => ({ id: c.id, number: c.number }))
   );
   invalidateAllNovelAndChapterMemoryCaches(novelId);
+}
+
+const PUBLISH_SCHEDULE_BATCH_LIMIT = 100;
+
+/**
+ * Đồng bộ mốc hẹn giờ phát hành (hoặc xóa lịch khi scheduledMs === null) xuống toàn bộ chương của ĐÚNG 1 bộ truyện.
+ * Dùng vòng lặp for hữu hạn chia lô tối đa 100 document / writeBatch, tuyệt đối không retry tự động.
+ */
+export async function syncNovelScheduleToChaptersInFirestore(
+  novelId: string,
+  scheduledMs: number | null
+): Promise<{ syncedCount: number }> {
+  if (!novelId) {
+    throw new Error('Không xác định được mã bộ truyện cần đồng bộ lịch.');
+  }
+  const nowTs = Date.now();
+  const chaptersCol = collection(db, 'novels', novelId, 'chapters');
+  const snap = await withTimeout(
+    getDocs(chaptersCol),
+    20000,
+    'Đọc danh sách chương để đồng bộ lịch'
+  );
+  const docs = snap?.docs || [];
+  if (docs.length === 0) {
+    return { syncedCount: 0 };
+  }
+
+  const isClearing = scheduledMs === null || !Number.isFinite(scheduledMs) || scheduledMs <= 0;
+  for (let i = 0; i < docs.length; i += PUBLISH_SCHEDULE_BATCH_LIMIT) {
+    const chunk = docs.slice(i, i + PUBLISH_SCHEDULE_BATCH_LIMIT);
+    const batch = writeBatch(db);
+    chunk.forEach((docSnap) => {
+      const patch: Record<string, any> = isClearing
+        ? {
+            publishAt: deleteField(),
+            scheduledPublishAt: deleteField(),
+            scheduledAt: deleteField(),
+            releaseAt: deleteField(),
+            updatedAt: nowTs,
+          }
+        : {
+            publishAt: scheduledMs,
+            scheduledPublishAt: scheduledMs,
+            scheduledAt: deleteField(),
+            releaseAt: deleteField(),
+            updatedAt: nowTs,
+          };
+      batch.set(docSnap.ref, patch, { merge: true });
+    });
+    await withTimeout(
+      batch.commit(),
+      25000,
+      `Đồng bộ lịch lô chương ${Math.floor(i / PUBLISH_SCHEDULE_BATCH_LIMIT) + 1}`
+    );
+  }
+
+  invalidateAllNovelAndChapterMemoryCaches(novelId);
+  return { syncedCount: docs.length };
+}
+
+export interface PublishNovelNowResult {
+  publishedChapterCount: number;
+  novelPatch: Partial<Novel>;
+  chapters: Chapter[];
+}
+
+/**
+ * Xuất bản ngay lập tức 1 bộ truyện đang hẹn giờ:
+ * - Gỡ sạch lịch hẹn trên root doc novels/{novelId} VÀ toàn bộ chương trong subcollection chapters.
+ * - Mở lại isHidden: false, isDraft: false trên cả truyện lẫn chương.
+ * - Cập nhật ngày đăng hiển thị (YYYY-MM-DD) về hôm nay (giờ Việt Nam).
+ * - Giữ nguyên 100% nội dung chương, giá Xu/VIP và toàn bộ link MP3 (Nam Minh / Hằng Nga).
+ * - Đồng bộ lại totalChapters / publicChapterCount / latestChapterTitle / latestChapterNumber / updatedAt để lên ngay Trang chủ.
+ * - Chia lô hữu hạn tối đa 100 document / writeBatch, không retry tự động khi lỗi.
+ */
+export async function publishNovelNowInFirestore(
+  novelId: string,
+  knownNovel?: Partial<Novel> | null
+): Promise<PublishNovelNowResult> {
+  if (!novelId) {
+    throw new Error('Không xác định được mã bộ truyện cần đăng ngay.');
+  }
+
+  const nowTs = Date.now();
+  const todayVn = getVietnamDateKey(nowTs);
+  const novelRef = doc(db, 'novels', novelId);
+  const chaptersCol = collection(db, 'novels', novelId, 'chapters');
+
+  const [novelSnap, chaptersSnap] = await Promise.all([
+    withTimeout(getDoc(novelRef), 15000, 'Đọc thông tin bộ truyện'),
+    withTimeout(getDocs(chaptersCol), 20000, 'Đọc danh sách chương của bộ truyện'),
+  ]);
+
+  if (!novelSnap.exists()) {
+    throw new Error('Không tìm thấy bộ truyện trên hệ thống.');
+  }
+
+  const docData = (novelSnap.data() || {}) as Record<string, any>;
+  const chapterDocs = chaptersSnap?.docs || [];
+
+  // 1. Gỡ lịch & mở hiển thị toàn bộ chương trong subcollection (vòng lặp for hữu hạn, tối đa 100 docs / batch)
+  for (let i = 0; i < chapterDocs.length; i += PUBLISH_SCHEDULE_BATCH_LIMIT) {
+    const chunk = chapterDocs.slice(i, i + PUBLISH_SCHEDULE_BATCH_LIMIT);
+    const batch = writeBatch(db);
+    chunk.forEach((docSnap) => {
+      batch.set(
+        docSnap.ref,
+        {
+          publishAt: deleteField(),
+          scheduledPublishAt: deleteField(),
+          scheduledAt: deleteField(),
+          releaseAt: deleteField(),
+          isHidden: false,
+          isDraft: false,
+          publishedDate: todayVn,
+          updatedAt: nowTs,
+        },
+        { merge: true }
+      );
+    });
+    await withTimeout(
+      batch.commit(),
+      25000,
+      `Đăng ngay lô chương ${Math.floor(i / PUBLISH_SCHEDULE_BATCH_LIMIT) + 1}`
+    );
+  }
+
+  // 2. Dựng lại danh mục chương nhẹ (metadata-only, giữ nguyên 100% MP3, VIP, giá Xu) cho root doc novels/{novelId}
+  const sourceChapters: any[] =
+    chapterDocs.length > 0
+      ? chapterDocs.map((d) => ({ ...(d.data() || {}), id: (d.data() as any)?.id || d.id }))
+      : Array.isArray(docData.chapters) && docData.chapters.length > 0
+      ? docData.chapters
+      : Array.isArray(knownNovel?.chapters)
+      ? knownNovel.chapters
+      : [];
+
+  const cleanedStrippedChapters: Chapter[] = sourceChapters
+    .filter((c) => c && (Number(c.number) > 0 || c.title || c.id))
+    .map((c) => {
+      const next: Record<string, any> = {
+        ...c,
+        id: c.id || `${novelId}-c${c.number}`,
+        number: Number(c.number) || 0,
+        title: c.title
+          ? String(c.title).startsWith('Chương')
+            ? String(c.title)
+            : `Chương ${c.number}: ${c.title}`
+          : `Chương ${c.number}`,
+        slug: c.slug || `chuong-${c.number}`,
+        publishedDate: todayVn,
+        isVip: Boolean(c.isVip),
+        priceXu: c.priceXu ? Number(c.priceXu) : 0,
+        wordCount:
+          Number(c.wordCount || 0) ||
+          (typeof c.content === 'string' && c.content.trim()
+            ? c.content.split(/\s+/).filter(Boolean).length
+            : 0),
+        isHidden: false,
+        isDraft: false,
+        content: '',
+        ...extractChapterAudioFields(c),
+      };
+      delete next.publishAt;
+      delete next.scheduledPublishAt;
+      delete next.scheduledAt;
+      delete next.releaseAt;
+      return cleanUndefinedFields(next) as Chapter;
+    })
+    .sort((a, b) => Number(a.number || 0) - Number(b.number || 0));
+
+  const maxNumberInChaps = cleanedStrippedChapters.reduce(
+    (max, c) => Math.max(max, Number(c.number) || 0),
+    0
+  );
+  const effectiveTotal = Math.max(
+    cleanedStrippedChapters.length,
+    maxNumberInChaps,
+    Number(docData.totalChapters || knownNovel?.totalChapters || 0)
+  );
+  const latestChap =
+    cleanedStrippedChapters.length > 0
+      ? cleanedStrippedChapters[cleanedStrippedChapters.length - 1]
+      : null;
+  const latestChapterNumber = latestChap?.number || effectiveTotal;
+  const latestChapterTitle = latestChap?.title
+    ? latestChap.title
+    : effectiveTotal > 0
+    ? `Chương ${effectiveTotal}`
+    : 'Chưa có chương';
+
+  const audioFlags = computeNovelAudioFlags(cleanedStrippedChapters, {
+    ...docData,
+    ...knownNovel,
+  });
+
+  // 3. Cập nhật document bộ truyện novels/{novelId}
+  const rootFirestorePayload: Record<string, any> = cleanUndefinedFields({
+    scheduledPublishAt: null,
+    scheduledAt: deleteField(),
+    publishAt: deleteField(),
+    releaseAt: deleteField(),
+    isHidden: false,
+    publishStatus: 'published',
+    publicChapterCount: effectiveTotal,
+    totalChapters: effectiveTotal,
+    latestChapterTitle,
+    latestChapterNumber,
+    updatedAt: nowTs,
+    lastChapterUpdatedAt: nowTs,
+    latestPublicUpdate: nowTs,
+    latestPublishAt: nowTs,
+    lastUpdated: 'Vừa xong',
+    chapters: cleanedStrippedChapters,
+    hasAudio: audioFlags.hasAudio,
+    hasMaleAudio: audioFlags.hasMaleAudio,
+    hasFemaleAudio: audioFlags.hasFemaleAudio,
+    mp3NamMinhCount: audioFlags.mp3NamMinhCount,
+    mp3HangNgaCount: audioFlags.mp3HangNgaCount,
+  });
+
+  await withTimeout(
+    setDoc(novelRef, rootFirestorePayload, { merge: true }),
+    15000,
+    'Cập nhật trạng thái đăng ngay cho bộ truyện'
+  );
+
+  invalidateAllNovelAndChapterMemoryCaches(novelId);
+
+  const novelPatch: Partial<Novel> = {
+    scheduledPublishAt: null,
+    scheduledAt: null,
+    publishAt: null,
+    releaseAt: null,
+    isHidden: false,
+    publishStatus: 'published',
+    publicChapterCount: effectiveTotal,
+    totalChapters: effectiveTotal,
+    latestChapterTitle,
+    latestChapterNumber,
+    updatedAt: nowTs,
+    lastChapterUpdatedAt: nowTs,
+    latestPublicUpdate: nowTs,
+    latestPublishAt: nowTs,
+    lastUpdated: 'Vừa xong',
+    chapters: cleanedStrippedChapters,
+    hasAudio: audioFlags.hasAudio,
+    hasMaleAudio: audioFlags.hasMaleAudio,
+    hasFemaleAudio: audioFlags.hasFemaleAudio,
+    mp3NamMinhCount: audioFlags.mp3NamMinhCount,
+    mp3HangNgaCount: audioFlags.mp3HangNgaCount,
+  };
+
+  return {
+    publishedChapterCount: Math.max(chapterDocs.length, cleanedStrippedChapters.length),
+    novelPatch,
+    chapters: cleanedStrippedChapters,
+  };
 }
 
 /**
