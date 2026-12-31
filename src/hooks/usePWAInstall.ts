@@ -5,10 +5,16 @@ export interface BeforeInstallPromptEvent extends Event {
   userChoice: Promise<{ outcome: 'accepted' | 'dismissed'; platform: string }>;
 }
 
-const SW_RELOAD_FLAG = 'daotam_sw_reloaded_v3';
+export const APP_BUILD_VERSION = '2026-12-31-vip-patch-v4';
+const SW_RELOAD_FLAG = `daotam_reloaded_for_${APP_BUILD_VERSION}`;
+const VERSION_CHECK_THROTTLE_MS = 5 * 60 * 1000;
 
-// Đảm bảo chỉ đăng ký & gắn controllerchange 1 lần duy nhất toàn ứng dụng kể cả khi nhiều component dùng hook này
+// Đảm bảo chỉ đăng ký & gắn listener SW 1 lần duy nhất toàn ứng dụng kể cả khi nhiều component dùng hook này
 let swLifecycleRegistered = false;
+let activeSwRegistration: ServiceWorkerRegistration | null = null;
+let sharedUpdateListeners = new Set<(version: string) => void>();
+let lastGlobalVersionCheckAt = 0;
+let pendingUpdateVersion: string | null = null;
 
 function isPreviewOrLocalEnvironment(): boolean {
   if (typeof window === 'undefined') return true;
@@ -22,13 +28,82 @@ function isPreviewOrLocalEnvironment(): boolean {
   return host === 'localhost' || host === '127.0.0.1' || host === '::1';
 }
 
+async function clearAllBrowserCaches(): Promise<void> {
+  if (typeof window === 'undefined' || !('caches' in window)) return;
+  try {
+    const keys = await window.caches.keys();
+    await Promise.all(keys.map((key) => window.caches.delete(key).catch(() => false)));
+  } catch {}
+}
+
+function trySafeSingleReloadForVersion(version: string): boolean {
+  if (isPreviewOrLocalEnvironment()) return false;
+  const flagKey = `daotam_reloaded_for_${version}`;
+  try {
+    if (window.sessionStorage.getItem(flagKey)) return false;
+    window.sessionStorage.setItem(flagKey, '1');
+    window.location.reload();
+    return true;
+  } catch {
+    // Trình duyệt chặn sessionStorage -> tuyệt đối không tự reload lặp, chuyển sang nút cập nhật thủ công
+    return false;
+  }
+}
+
+function notifyUpdateListeners(version: string): void {
+  pendingUpdateVersion = version;
+  sharedUpdateListeners.forEach((cb) => {
+    try {
+      cb(version);
+    } catch {}
+  });
+}
+
+async function checkRemoteAppVersion(force = false): Promise<void> {
+  if (typeof window === 'undefined') return;
+  if (isPreviewOrLocalEnvironment() || !import.meta.env.PROD) return;
+
+  const now = Date.now();
+  if (!force && lastGlobalVersionCheckAt > 0 && now - lastGlobalVersionCheckAt < VERSION_CHECK_THROTTLE_MS) {
+    return;
+  }
+  lastGlobalVersionCheckAt = now;
+
+  try {
+    if (activeSwRegistration) {
+      activeSwRegistration.update().catch(() => {});
+    }
+    const res = await fetch('/version.json', { cache: 'no-store' });
+    if (!res.ok) return;
+    const data = await res.json();
+    const remoteVersion = typeof data?.version === 'string' ? data.version.trim() : '';
+    if (!remoteVersion || remoteVersion === APP_BUILD_VERSION) return;
+
+    await clearAllBrowserCaches();
+    if (activeSwRegistration) {
+      await activeSwRegistration.update().catch(() => {});
+    }
+
+    const reloaded = trySafeSingleReloadForVersion(remoteVersion);
+    if (!reloaded) {
+      notifyUpdateListeners(remoteVersion);
+    }
+  } catch {
+    // Không retry lặp khi mất mạng hoặc lỗi tải version.json
+  }
+}
+
 export function usePWAInstall() {
   const [deferredPrompt, setDeferredPrompt] = useState<BeforeInstallPromptEvent | null>(null);
   const [isInstalled, setIsInstalled] = useState(false);
   const [isIOS, setIsIOS] = useState(false);
   const [isMobile, setIsMobile] = useState(false);
   const [installError, setInstallError] = useState<string | null>(null);
+  const [updateAvailableVersion, setUpdateAvailableVersion] = useState<string | null>(
+    () => pendingUpdateVersion
+  );
   const swInitAttemptedRef = useRef(false);
+  const lastVisibilityCheckRef = useRef(0);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -50,8 +125,16 @@ export function usePWAInstall() {
       window.innerWidth < 768;
     setIsMobile(isMobileDevice);
 
+    // Lắng nghe thông báo có bản cập nhật mới từ global version check
+    const onUpdateDetected = (version: string) => {
+      setUpdateAvailableVersion(version);
+    };
+    sharedUpdateListeners.add(onUpdateDetected);
+
     // 3. Đăng ký & kiểm tra cập nhật Service Worker đúng 1 lần, an toàn chống vòng lặp reload
     let handleControllerChange: (() => void) | null = null;
+    let handleVisibilityChange: (() => void) | null = null;
+
     if ('serviceWorker' in navigator && !swInitAttemptedRef.current && !swLifecycleRegistered) {
       swInitAttemptedRef.current = true;
       swLifecycleRegistered = true;
@@ -63,23 +146,35 @@ export function usePWAInstall() {
         handleControllerChange = () => {
           if (!hadController) return;
           try {
-            if (window.sessionStorage.getItem(SW_RELOAD_FLAG)) return;
+            if (window.sessionStorage.getItem(SW_RELOAD_FLAG)) {
+              notifyUpdateListeners(APP_BUILD_VERSION);
+              return;
+            }
             window.sessionStorage.setItem(SW_RELOAD_FLAG, '1');
             window.location.reload();
           } catch {
-            // Bỏ qua nếu trình duyệt chặn sessionStorage để tuyệt đối không lặp reload
+            notifyUpdateListeners(APP_BUILD_VERSION);
           }
         };
         navigator.serviceWorker.addEventListener('controllerchange', handleControllerChange);
+
+        handleVisibilityChange = () => {
+          if (document.visibilityState !== 'visible') return;
+          const now = Date.now();
+          if (now - lastVisibilityCheckRef.current < VERSION_CHECK_THROTTLE_MS) return;
+          lastVisibilityCheckRef.current = now;
+          checkRemoteAppVersion(false).catch(() => {});
+        };
+        document.addEventListener('visibilitychange', handleVisibilityChange);
       }
 
       navigator.serviceWorker
         .register('/sw.js', { updateViaCache: 'none' })
         .then((reg) => {
-          console.log('[PWA] Service Worker đã đăng ký thành công:', reg.scope);
-          // Chỉ gọi update() đúng 1 lần khi chạy production (không setInterval lặp)
+          activeSwRegistration = reg;
           if (!isRestrictedEnv && import.meta.env.PROD) {
             reg.update().catch(() => {});
+            checkRemoteAppVersion(true).catch(() => {});
           }
         })
         .catch((err) => {
@@ -98,19 +193,32 @@ export function usePWAInstall() {
       setIsInstalled(true);
       setDeferredPrompt(null);
       setInstallError(null);
-      console.log('[PWA] Ứng dụng Đạo Tâm đã được cài đặt thành công!');
     };
 
     window.addEventListener('beforeinstallprompt', handleBeforeInstallPrompt);
     window.addEventListener('appinstalled', handleAppInstalled);
 
     return () => {
+      sharedUpdateListeners.delete(onUpdateDetected);
       window.removeEventListener('beforeinstallprompt', handleBeforeInstallPrompt);
       window.removeEventListener('appinstalled', handleAppInstalled);
       if (handleControllerChange && 'serviceWorker' in navigator) {
         navigator.serviceWorker.removeEventListener('controllerchange', handleControllerChange);
       }
+      if (handleVisibilityChange) {
+        document.removeEventListener('visibilitychange', handleVisibilityChange);
+      }
     };
+  }, []);
+
+  const applyUpdateNow = useCallback(async () => {
+    await clearAllBrowserCaches();
+    if (activeSwRegistration) {
+      await activeSwRegistration.update().catch(() => {});
+    }
+    if (typeof window !== 'undefined') {
+      window.location.reload();
+    }
   }, []);
 
   // Hàm kích hoạt quá trình cài đặt
@@ -164,6 +272,9 @@ export function usePWAInstall() {
     isIOS,
     isMobile,
     installError,
+    updateAvailable: Boolean(updateAvailableVersion),
+    updateAvailableVersion,
+    applyUpdateNow,
     promptInstall,
     clearError,
   };
