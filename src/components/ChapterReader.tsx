@@ -3,6 +3,9 @@ import { Novel, Chapter, ReaderSettings, ReadingProgress, UserProfile } from '..
 import { 
   normalizeEdgeVoiceId,
   checkIsChapterUnlocked,
+  canAccessChapterAudio,
+  isChapterVip,
+  getChapterPriceXu,
   formatXu,
   getNovelVoiceAvailability,
   resolveEffectiveVoiceForNovel,
@@ -361,12 +364,14 @@ export const ChapterReader: React.FC<ChapterReaderProps> = ({
     }
   }, [novel?.id, chapter?.id, user?.id, user?.email, isAdmin]);
 
-  // Kiểm tra quyền mở khóa chương VIP (Quyền Admin, Mua trọn bộ, và Mở khóa lẻ)
+  // Kiểm tra quyền mở khóa chương VIP (Quyền Admin, Tác giả, Mua trọn bộ, và Mở khóa lẻ — fail-closed)
   const isFullBookUnlocked = Boolean(user?.unlockedFullBooks?.includes(novel?.id));
   const isChapterUnlocked = checkIsChapterUnlocked(user, novel?.id, chapter);
+  const canListenChapterAudio = canAccessChapterAudio(chapter, { user, novel });
 
-  // Giá chương lẻ chuẩn (mặc định 5 Xu hoặc thiết lập trong chương)
-  const chapterPrice = typeof chapter.priceXu === 'number' ? chapter.priceXu : 5;
+  // Giá chương lẻ chuẩn (hỗ trợ số thập phân như 0.01, 0.35, 0.86)
+  const rawDetectedPrice = getChapterPriceXu(chapter);
+  const chapterPrice = rawDetectedPrice > 0 ? rawDetectedPrice : (typeof chapter.priceXu === 'number' ? chapter.priceXu : 5);
   // Tổng số dư Xu khả dụng thực tế của người dùng
   const totalSpendableXu = (user?.xuBalance || 0) + (user?.authorEarnedXu || 0);
 
@@ -1036,9 +1041,13 @@ export const ChapterReader: React.FC<ChapterReaderProps> = ({
     readerVoiceAvailability,
   ]);
 
-  // Điều phối các hành động Audio qua AudioContext
+  // Điều phối các hành động Audio qua AudioContext (khóa chặt quyền VIP fail-closed)
   const playTts = useCallback(async (startIndex?: number) => {
     if (isAccessBlocked) return;
+    if (!canListenChapterAudio || (!isChapterUnlocked && isChapterVip(chapter))) {
+      onOpenVipPurchase(novel, chapter);
+      return;
+    }
     safeSetItem('daotam_audio_bar_visible', 'true');
     safeSetItem('daotam_audio_active', 'true');
     audioContext.setIsBarVisible(true);
@@ -1049,7 +1058,7 @@ export const ChapterReader: React.FC<ChapterReaderProps> = ({
         startChunkIndex: startIndex,
       });
     }
-  }, [isAccessBlocked, isCurrentChapterAudio, audioContext, novel, chapter, safeChapters]);
+  }, [isAccessBlocked, canListenChapterAudio, isChapterUnlocked, onOpenVipPurchase, isCurrentChapterAudio, audioContext, novel, chapter, safeChapters]);
 
   const pauseTts = useCallback(() => {
     audioContext.pause();
@@ -1057,6 +1066,10 @@ export const ChapterReader: React.FC<ChapterReaderProps> = ({
 
   const toggleTtsPlay = useCallback(() => {
     if (isAccessBlocked) return;
+    if (!canListenChapterAudio || (!isChapterUnlocked && isChapterVip(chapter))) {
+      onOpenVipPurchase(novel, chapter);
+      return;
+    }
     safeSetItem('daotam_audio_bar_visible', 'true');
     audioContext.setIsBarVisible(true);
     if (isCurrentChapterAudio && ((audioContext?.chunks?.length || 0) > 0 || audioContext.isDirectMp3)) {
@@ -1064,7 +1077,7 @@ export const ChapterReader: React.FC<ChapterReaderProps> = ({
     } else {
       audioContext.playChapter(novel, chapter, true, safeChapters, true);
     }
-  }, [isAccessBlocked, isCurrentChapterAudio, audioContext, novel, chapter, safeChapters]);
+  }, [isAccessBlocked, canListenChapterAudio, isChapterUnlocked, onOpenVipPurchase, isCurrentChapterAudio, audioContext, novel, chapter, safeChapters]);
 
   const stopTts = useCallback(() => {
     audioContext.stop();
@@ -1072,6 +1085,10 @@ export const ChapterReader: React.FC<ChapterReaderProps> = ({
 
   const seekToChunk = useCallback(async (index: number) => {
     if (isAccessBlocked) return;
+    if (!canListenChapterAudio || (!isChapterUnlocked && isChapterVip(chapter))) {
+      onOpenVipPurchase(novel, chapter);
+      return;
+    }
     if (isCurrentChapterAudio && (audioContext?.chunks?.length || 0) > 0) {
       await audioContext.seekToChunk(index);
     } else {
@@ -1079,7 +1096,7 @@ export const ChapterReader: React.FC<ChapterReaderProps> = ({
         startChunkIndex: index,
       });
     }
-  }, [isAccessBlocked, isCurrentChapterAudio, audioContext, novel, chapter, safeChapters]);
+  }, [isAccessBlocked, canListenChapterAudio, isChapterUnlocked, onOpenVipPurchase, isCurrentChapterAudio, audioContext, novel, chapter, safeChapters]);
 
   const skipNextTts = useCallback(async () => {
     await audioContext.skipNext();
@@ -1452,6 +1469,11 @@ export const ChapterReader: React.FC<ChapterReaderProps> = ({
         safeSetItem('daotam_reader_settings', JSON.stringify(updated));
         return updated;
       });
+    }
+
+    if (!canListenChapterAudio || (!isChapterUnlocked && isChapterVip(chapter))) {
+      onOpenVipPurchase(novel, chapter);
+      return;
     }
 
     if (isCurrentChapterAudio) {
