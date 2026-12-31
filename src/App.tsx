@@ -4099,6 +4099,7 @@ function DaoTamApp() {
 
   // Cập nhật ngay lập tức state & cache localStorage sau khi Admin bấm "Đăng ngay"
   const handleNovelPublishedNow = (novelId: string, novelPatch: Partial<Novel>) => {
+    invalidateChapterPageCacheForNovel(novelId);
     setNovels((prev) => {
       const next = (prev || []).map((n) => (n.id === novelId ? { ...n, ...novelPatch } : n));
       saveNovelsToStorage(next);

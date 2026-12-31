@@ -600,7 +600,7 @@ Nội dung chương 3 viết ở đây...`;
           isVip: pc.isVip,
           priceXu: pc.isVip ? Number((pc.priceXu || 0).toFixed(2)) : 0,
           ...(scheduledMs
-            ? { publishAt: scheduledMs, publishedAt: scheduledMs, scheduledPublishAt: scheduledMs }
+            ? { publishAt: scheduledMs, scheduledPublishAt: scheduledMs }
             : {}),
         };
       });

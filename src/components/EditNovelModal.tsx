@@ -640,6 +640,13 @@ const EditNovelModalContent: React.FC<Omit<EditNovelModalProps, 'novel'> & { nov
       publishAt: effectivePublishAt,
       scheduledPublishAt: effectivePublishAt,
     };
+    delete (updatedChapter as any).scheduledAt;
+    delete (updatedChapter as any).releaseAt;
+    delete (updatedChapter as any).publishedAt;
+    if (!effectivePublishAt) {
+      delete (updatedChapter as any).publishAt;
+      delete (updatedChapter as any).scheduledPublishAt;
+    }
 
     modifiedChaptersMapRef.current.set(updatedChapter.id, updatedChapter);
 
@@ -761,13 +768,18 @@ const EditNovelModalContent: React.FC<Omit<EditNovelModalProps, 'novel'> & { nov
             delete (nextCh as any).scheduledPublishAt;
             delete (nextCh as any).scheduledAt;
             delete (nextCh as any).releaseAt;
+            delete (nextCh as any).publishedAt;
             return nextCh;
           }
-          return {
+          const nextCh: Chapter = {
             ...ch,
             publishAt: effectiveNovelSchedMs,
             scheduledPublishAt: effectiveNovelSchedMs,
           };
+          delete (nextCh as any).scheduledAt;
+          delete (nextCh as any).releaseAt;
+          delete (nextCh as any).publishedAt;
+          return nextCh;
         })
       : chapters;
 
@@ -858,9 +870,14 @@ const EditNovelModalContent: React.FC<Omit<EditNovelModalProps, 'novel'> & { nov
             delete (nextCh as any).scheduledPublishAt;
             delete (nextCh as any).scheduledAt;
             delete (nextCh as any).releaseAt;
+            delete (nextCh as any).publishedAt;
             return nextCh;
           }
-          return { ...ch, publishAt: effectiveNovelSchedMs, scheduledPublishAt: effectiveNovelSchedMs };
+          const nextCh: Chapter = { ...ch, publishAt: effectiveNovelSchedMs, scheduledPublishAt: effectiveNovelSchedMs };
+          delete (nextCh as any).scheduledAt;
+          delete (nextCh as any).releaseAt;
+          delete (nextCh as any).publishedAt;
+          return nextCh;
         });
         await saveEditedChaptersToSubcollection(novel.id, editedList);
         modifiedChaptersMapRef.current.clear();
@@ -915,9 +932,16 @@ const EditNovelModalContent: React.FC<Omit<EditNovelModalProps, 'novel'> & { nov
       );
       setTimeout(() => setSaveSuccessMsg(''), 4000);
     } catch (err: any) {
-      console.error('Lỗi khi đăng ngay bộ truyện:', err);
+      const code = typeof err?.code === 'string' && err.code.trim() ? err.code.trim() : '';
+      const msg = err?.message || 'Không thể đăng ngay bộ truyện. Vui lòng thử lại sau!';
+      console.error('[EditNovelModal] Lỗi khi đăng ngay bộ truyện:', {
+        novelId: novel?.id,
+        code,
+        message: msg,
+        err,
+      });
       setShowPublishNowConfirm(false);
-      setSaveErrorMsg(err?.message || 'Không thể đăng ngay bộ truyện. Vui lòng thử lại sau!');
+      setSaveErrorMsg(code && !msg.includes(`[${code}]`) ? `[${code}] ${msg}` : msg);
     } finally {
       isPublishingNowRef.current = false;
       setIsPublishingNow(false);

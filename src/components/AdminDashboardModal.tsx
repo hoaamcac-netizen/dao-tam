@@ -274,11 +274,18 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
         text: `Đã đăng ngay bộ truyện "${target.title}" và gỡ lịch hẹn cho ${res.publishedChapterCount} chương!`,
       });
     } catch (err: any) {
-      console.error('[AdminDashboardModal] Lỗi đăng ngay bộ truyện:', err);
+      const code = typeof err?.code === 'string' && err.code.trim() ? err.code.trim() : '';
+      const msg = err?.message || 'Không thể đăng ngay bộ truyện. Vui lòng thử lại sau!';
+      console.error('[AdminDashboardModal] Lỗi đăng ngay bộ truyện:', {
+        novelId: target?.id,
+        code,
+        message: msg,
+        err,
+      });
       setPublishNowConfirmNovel(null);
       setPublishNowNotice({
         type: 'error',
-        text: err?.message || 'Không thể đăng ngay bộ truyện. Vui lòng thử lại sau!',
+        text: code && !msg.includes(`[${code}]`) ? `[${code}] ${msg}` : msg,
       });
     } finally {
       isPublishingNowRef.current = false;
