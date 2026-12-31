@@ -56,10 +56,12 @@ const PLAYBACK_SPEEDS = [0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0];
 
 interface EdgeTTSFloatingAudioBarProps {
   onOpenReader?: (novel: any, chapter: any) => void;
+  onOpenVipPurchase?: (novel: any, chapter: any) => void;
 }
 
 export const EdgeTTSFloatingAudioBar: React.FC<EdgeTTSFloatingAudioBarProps> = ({
   onOpenReader,
+  onOpenVipPurchase,
 }) => {
   const {
     activeNovel,
@@ -101,6 +103,8 @@ export const EdgeTTSFloatingAudioBar: React.FC<EdgeTTSFloatingAudioBarProps> = (
     setIsMinimized,
     clearAudioError,
     clearFallbackNotice,
+    vipBlockedTarget,
+    clearVipBlockedTarget,
     closeBar,
   } = useAudio();
 
@@ -264,14 +268,32 @@ export const EdgeTTSFloatingAudioBar: React.FC<EdgeTTSFloatingAudioBarProps> = (
                   </button>
                 </div>
                 <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => retryCurrentChunk()}
-                    className="min-h-[44px] sm:min-h-[38px] px-3.5 py-2 rounded-xl bg-pink-600 hover:bg-pink-700 active:scale-[0.98] text-white font-bold text-xs inline-flex items-center justify-center gap-1.5 shadow-xs transition cursor-pointer"
-                  >
-                    <RefreshCw className="w-3.5 h-3.5 shrink-0" />
-                    <span>Thử lại</span>
-                  </button>
+                  {vipBlockedTarget ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const target = vipBlockedTarget;
+                        if (onOpenVipPurchase) {
+                          onOpenVipPurchase(target.novel, target.chapter);
+                        } else if (onOpenReader) {
+                          onOpenReader(target.novel, target.chapter);
+                        }
+                        clearVipBlockedTarget();
+                      }}
+                      className="min-h-[44px] sm:min-h-[38px] px-3.5 py-2 rounded-xl bg-amber-500 hover:bg-amber-600 active:scale-[0.98] text-slate-900 font-bold text-xs inline-flex items-center justify-center gap-1.5 shadow-xs transition cursor-pointer"
+                    >
+                      <span>Mở khóa chương VIP</span>
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => retryCurrentChunk()}
+                      className="min-h-[44px] sm:min-h-[38px] px-3.5 py-2 rounded-xl bg-pink-600 hover:bg-pink-700 active:scale-[0.98] text-white font-bold text-xs inline-flex items-center justify-center gap-1.5 shadow-xs transition cursor-pointer"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5 shrink-0" />
+                      <span>Thử lại</span>
+                    </button>
+                  )}
                 </div>
               </div>
             )}
