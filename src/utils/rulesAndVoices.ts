@@ -681,18 +681,118 @@ export function filterOutDummyChapters<T extends { title?: string; content?: str
   return chapters.filter((c) => !isDummyChapter(c));
 }
 
+export const VIP_AUDIO_BLOCKED_MESSAGE =
+  'Chương tiếp theo là chương VIP. Vui lòng mua lẻ chương này hoặc mua combo để nghe tiếp.';
+
+export const VIP_AUDIO_CURRENT_LOCKED_MESSAGE =
+  'Đây là chương VIP. Vui lòng mua lẻ chương này hoặc mua combo để nghe.';
+
+/**
+ * Lấy giá Xu chính xác của chương (hỗ trợ số thập phân như 0.01, 0.35, 0.86 — tuyệt đối không parseInt/Math.floor)
+ */
+export function getChapterPriceXu(chapter?: {
+  price?: unknown;
+  priceXu?: unknown;
+  xuPrice?: unknown;
+} | null): number {
+  if (!chapter) return 0;
+  const raw = chapter.price ?? chapter.priceXu ?? chapter.xuPrice ?? 0;
+  const num = Number(raw);
+  if (!Number.isFinite(num) || num <= 0) return 0;
+  return num;
+}
+
+/**
+ * Xác định chương VIP theo đúng quy tắc bảo mật doanh thu:
+ * VIP nếu isVip === true HOẶC giá Xu (price / priceXu / xuPrice) > 0
+ */
+export function isChapterVip(chapter?: {
+  isVip?: boolean;
+  price?: unknown;
+  priceXu?: unknown;
+  xuPrice?: unknown;
+} | null): boolean {
+  if (!chapter) return false;
+  return chapter.isVip === true || getChapterPriceXu(chapter) > 0;
+}
+
+export interface AudioAccessContext {
+  user: any | null;
+  novel?: any | null;
+  novelId?: string;
+  isLoadingPermissions?: boolean;
+  permissionError?: boolean;
+}
+
+/**
+ * Hàm kiểm tra quyền nghe Audio duy nhất (FAIL-CLOSED — mặc định chặn)
+ */
+export function canAccessChapterAudio(
+  chapter?: {
+    id?: string;
+    number?: number;
+    isVip?: boolean;
+    slug?: string;
+    price?: unknown;
+    priceXu?: unknown;
+    xuPrice?: unknown;
+  } | null,
+  accessContext?: AudioAccessContext | null
+): boolean {
+  if (!chapter) return false;
+
+  // Chương miễn phí (không gắn VIP và giá <= 0) -> luôn cho phép nghe
+  if (!isChapterVip(chapter)) return true;
+
+  // Chương VIP -> fail-closed khi thiếu context, đang tải quyền hoặc lỗi kiểm tra quyền
+  if (!accessContext || accessContext.isLoadingPermissions || accessContext.permissionError) {
+    return false;
+  }
+
+  const user = accessContext.user;
+  if (!user || user.isLoggedIn !== true || !user.id || user.id === 'guest') {
+    return false;
+  }
+
+  // (a) Admin toàn quyền
+  if (user.role === 'admin' || checkIsAdmin(user.email)) {
+    return true;
+  }
+
+  // (b) Tác giả / chủ sở hữu đúng bộ truyện này
+  if (accessContext.novel && isUserOwnerOrAdmin(user, accessContext.novel)) {
+    return true;
+  }
+
+  const targetNovelId = String(accessContext.novelId || accessContext.novel?.id || '').trim();
+  if (!targetNovelId) {
+    return false;
+  }
+
+  // (c) Combo / trọn bộ hoặc (d) mua lẻ đúng chapter.id của đúng novelId
+  return checkIsChapterUnlocked(user, targetNovelId, chapter);
+}
+
 /**
  * Kiểm tra xem độc giả đã mở khóa chương này chưa
- * Hỗ trợ so khớp đa tầng: Cờ VIP, Quyền Admin, Mua trọn bộ, chapter.id, chapter.number, chapter.slug
+ * Hỗ trợ so khớp đa tầng: Cờ VIP/giá Xu, Quyền Admin, Mua trọn bộ, chapter.id, chapter.number, chapter.slug
  */
 export function checkIsChapterUnlocked(
   user: any,
   novelId: string,
-  chapter?: { id?: string; number?: number; isVip?: boolean; slug?: string } | null
+  chapter?: {
+    id?: string;
+    number?: number;
+    isVip?: boolean;
+    slug?: string;
+    price?: unknown;
+    priceXu?: unknown;
+    xuPrice?: unknown;
+  } | null
 ): boolean {
-  if (!chapter) return true;
-  if (!chapter.isVip) return true;
-  if (!user) return false;
+  if (!chapter) return false;
+  if (!isChapterVip(chapter)) return true;
+  if (!user || user.isLoggedIn === false || user.id === 'guest') return false;
 
   // 0. Quản trị viên (Admin) có toàn quyền đọc truyện và tự động mở khóa toàn bộ chương VIP
   if (user.role === 'admin' || checkIsAdmin(user.email)) return true;
@@ -759,7 +859,7 @@ export function checkIsChapterUnlocked(
         return false;
       }
 
-      // Admin cấp riêng chapterId hoặc slug
+      // Admin cấp riêng chapterId hoặc slug (chỉ so khớp chính xác, tuyệt đối không lan sang chương kế cận)
       if (chapIdLower && lower === chapIdLower) return true;
       if (chapSlugLower && lower === chapSlugLower) return true;
       return false;
@@ -805,7 +905,7 @@ export function checkIsChapterUnlocked(
                           cleanPNovel === `story-${cleanId}` || 
                           (cleanId.startsWith('story-') && cleanPNovel === cleanId.replace(/^story-/, ''));
         if (!sameNovel) return false;
-        if (p.chapterId && chapter.id && p.chapterId === chapter.id) return true;
+        if (p.chapterId && chapter.id && String(p.chapterId).trim().toLowerCase() === String(chapter.id).trim().toLowerCase()) return true;
         if (p.chapterNumber !== undefined && chapter.number !== undefined && Number(p.chapterNumber) === Number(chapter.number)) return true;
         return false;
       });
@@ -813,7 +913,7 @@ export function checkIsChapterUnlocked(
     }
   }
 
-  // 3. Kiểm tra danh sách chương mở khóa theo novelId
+  // 3. Kiểm tra danh sách chương mở khóa theo novelId (so khớp chính xác ID/số chương/slug)
   const chapsForNovel = user.unlockedChapters?.[targetNovelId] || 
     user.unlockedChapters?.[`story-${targetNovelId}`] ||
     user.unlockedChapters?.[targetNovelId.replace(/^story-/, '')];
@@ -840,8 +940,7 @@ export function checkIsChapterUnlocked(
     if (chapNumStr && (
       cleanId.endsWith(`-c${chapNumStr}`) || 
       cleanId.endsWith(`_c${chapNumStr}`) || 
-      cleanId.endsWith(`-${chapNumStr}`) || 
-      cleanId.endsWith(`chuong-${chapNumStr}`)
+      cleanId.endsWith(`-chuong-${chapNumStr}`)
     )) return true;
     return false;
   });
@@ -1820,5 +1919,3 @@ export function getNovelMp3Counts(novel?: Partial<Novel> | null): {
     hangNgaCount,
   };
 }
-
-
