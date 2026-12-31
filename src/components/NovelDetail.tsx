@@ -9,6 +9,9 @@ import {
 import {
   filterOutDummyChapters,
   checkIsChapterUnlocked,
+  canAccessChapterAudio,
+  isChapterVip,
+  getChapterPriceXu,
   formatXu,
   isUserOwnerOrAdmin,
   isChapterVisibleToReader,
@@ -937,6 +940,10 @@ export const NovelDetail: React.FC<NovelDetailProps> = ({
                 {targetAudioChapter && (
                   <button
                     onClick={() => {
+                      if (!canAccessChapterAudio(targetAudioChapter, { user, novel })) {
+                        onOpenVipPurchase({ ...novel, chapters: safeChapters }, targetAudioChapter, 'all');
+                        return;
+                      }
                       safeSetItem('daotam_audio_bar_visible', 'true');
                       safeSetItem('daotam_audio_active', 'true');
                       audio.setIsBarVisible(true);
@@ -1410,14 +1417,14 @@ export const NovelDetail: React.FC<NovelDetailProps> = ({
                         </span>
                       )}
 
-                      {chapter.isVip && (
+                      {isChapterVip(chapter) && (
                         <span className={`text-[11px] px-2 py-0.5 rounded-md flex items-center gap-1 font-bold ${
                           isUnlocked
                             ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300 border border-emerald-200'
                             : 'light-yellow-notice bg-amber-100 text-amber-900 dark:bg-amber-100 dark:text-amber-900 border border-amber-300'
                         }`}>
                           {isUnlocked ? <Unlock className="w-3 h-3" /> : <Lock className="w-3 h-3" />}
-                          {isUnlocked ? 'Đã mở' : `${formatXu(chapter.priceXu)} Xu`}
+                          {isUnlocked ? 'Đã mở' : `${formatXu(getChapterPriceXu(chapter) || chapter.priceXu)} Xu`}
                         </span>
                       )}
 
